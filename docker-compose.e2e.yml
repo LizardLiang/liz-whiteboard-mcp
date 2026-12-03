@@ -1,6 +1,6 @@
 # E2E verification override for the canvas MCP suite (e2e/canvas-mcp.spec.ts).
 #
-# Four deviations from docker-compose.yml, all explained:
+# Five deviations from docker-compose.yml, all explained:
 #
 # 1. PROXY PORT. Host port 8080 is unbindable in this WSL2 environment (Docker
 #    Desktop answers "/forwards/expose returned 500"), so the published port
@@ -29,6 +29,13 @@
 #    every upstream round trip and a failed request on the Caddy→MCP hop names
 #    its cause in `docker logs lizverify-proxy-1`. Production keeps INFO.
 #
+# 5. PRIVATE IMAGE FETCH ALLOWED. add_canvas_image refuses to fetch a url that
+#    resolves to a private, loopback or link-local address (SSRF guard, checked
+#    at dial time). e2e/canvas-image-mcp.spec.ts fetches its fixture image from
+#    the app container (http://app:3000/logo192.png), which is a private address
+#    on the compose network, so the mcp service sets LIZ_IMAGE_FETCH_ALLOW_PRIVATE=1
+#    here. Production compose must never set it.
+#
 # Bring the e2e stack up (from this directory):
 #   PUBLIC_ORIGIN=http://localhost:18080 \
 #     docker compose -p lizverify -f docker-compose.yml -f docker-compose.e2e.yml up -d --build
@@ -42,6 +49,10 @@ services:
         VITE_E2E_HOOKS: "1"
     volumes:
       - ../liz-whiteboard/e2e:/app/e2e:ro
+
+  mcp:
+    environment:
+      LIZ_IMAGE_FETCH_ALLOW_PRIVATE: "1"
 
   # The renderer is what e2e/board-image-mcp.spec.ts drives through the MCP
   # tools. It builds from the same context as docker-compose.yml; it is restated

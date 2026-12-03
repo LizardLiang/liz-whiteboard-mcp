@@ -205,3 +205,14 @@ func TestFormatCanvasSummary_TableCapsTotalPreviewLength(t *testing.T) {
 	assert.Contains(t, got, "more rows", "a long preview is cut before the row cap")
 	assert.Less(t, len([]rune(got)), 1800)
 }
+
+// An image is a normal element line: kind, position, size. Its assetId lives in
+// props, which the summary never prints.
+func TestFormatCanvasSummary_ListsImageElements(t *testing.T) {
+	img := canvasElem("e1", "image", 10, 20, 400, 300, nil)
+	img.Props = data.JSONText(`{"kind":"image","assetId":"asset-id-should-not-appear","naturalWidth":800,"naturalHeight":600}`)
+	out := FormatCanvasSummary(canvasBoard("Pics", img), 1)
+	assert.Contains(t, out, "ELEMENTS 1 (image=1)")
+	assert.Contains(t, out, "image @(10,20) 400x300")
+	assert.NotContains(t, out, "asset-id-should-not-appear")
+}

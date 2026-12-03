@@ -76,6 +76,7 @@ var toolToolset = map[string]Toolset{
 	"create_canvas_table":     ToolsetCanvas,
 	"edit_canvas_table":       ToolsetCanvas,
 	"get_canvas_board_image":  ToolsetCanvas,
+	"add_canvas_image":        ToolsetCanvas,
 
 	// manage: lifecycle of projects, folders and boards.
 	"create_project":      ToolsetManage,
@@ -108,6 +109,7 @@ func RegisterAll(s *mcp.Server) {
 	RegisterCanvasWriteTools(s)
 	RegisterCanvasConnectorTools(s)
 	RegisterCanvasTableTools(s)
+	RegisterCanvasImageTools(s)
 	RegisterCanvasBoardTools(s)
 	RegisterProjectTools(s)
 	RegisterFolderTools(s)

@@ -16,7 +16,7 @@ This is the **AI integration layer** for [liz-whiteboard](https://github.com/Liz
 ## Table of contents
 
 - [What it does](#what-it-does)
-- [The 54 MCP tools](#the-54-mcp-tools)
+- [The 55 MCP tools](#the-55-mcp-tools)
 - [Toolsets and token cost](#toolsets-and-token-cost)
 - [How it works](#how-it-works)
 - [How to install & run](#how-to-install--run)
@@ -41,7 +41,7 @@ Exposes the liz-whiteboard ER diagram as **MCP tools** so an LLM agent can:
 
 Reads go straight to the app's SQLite database; writes are sent to the live collaboration server over Socket.IO and broadcast to every connected user in real time. Every request is scoped to the authenticated user (project-membership checks).
 
-## The 54 MCP tools
+## The 55 MCP tools
 
 | Group | Tools |
 |---|---|
@@ -59,6 +59,7 @@ Reads go straight to the app's SQLite database; writes are sent to the live coll
 | Canvas elements | `create_canvas_element`, `update_canvas_element`, `delete_canvas_element` |
 | Canvas connectors | `create_canvas_connector`, `update_canvas_connector` |
 | Canvas tables | `create_canvas_table`, `edit_canvas_table` |
+| Canvas images | `add_canvas_image` |
 | Canvas boards | `create_canvas_board`, `update_canvas_board`, `delete_canvas_board` |
 | Projects | `create_project`, `update_project`, `delete_project` |
 | Folders | `create_folder`, `update_folder`, `delete_folder` |
@@ -96,7 +97,7 @@ Every session receives the tool list before it does any work, so the list is the
 |---|---|
 | `core` (always on) | `list_projects`, `get_project_tree`, `list_folders`, `list_whiteboards`, `list_canvas_boards`, `get_tool_guide` |
 | `er` | ER whiteboard reads and writes: tables, columns, relationships, positions, areas, references, DDL, `batch_schema_update`, `get_board_image` |
-| `canvas` | `get_canvas_board`, `get_canvas_summary`, elements, connectors, canvas tables, `get_canvas_board_image` |
+| `canvas` | `get_canvas_board`, `get_canvas_summary`, elements, connectors, canvas tables, `add_canvas_image`, `get_canvas_board_image` |
 | `manage` | create, update and delete for projects, folders, whiteboards and canvas boards |
 
 Claude Desktop custom connectors cannot send this header (custom header names need Anthropic approval), so Desktop always gets all tools. A proxy that strips the header also gives all tools.
@@ -107,10 +108,10 @@ Size of `tools/list` (JSON characters; `TestToolsListBudgets` pins the limits):
 
 | Header | Tools | Before | After |
 |---|---|---|---|
-| none or `all` | 54 | 45,023 | 28,789 |
+| none or `all` | 55 | 45,023 | 28,789 |
 | `core` | 6 | 1,867 | 1,668 |
 | `er` | 32 | 20,436 | 14,156 |
-| `canvas` | 16 | 18,065 | 11,355 |
+| `canvas` | 17 | 18,065 | 11,355 |
 | `manage` | 18 | 10,256 | 6,614 |
 
 "Before" is the same tools at commit `bcf4e70`, before slimming. Before the header existed, every client received 45,023 characters whatever it needed. A new tool must be tagged in `internal/tools/toolsets.go`; `TestEveryToolHasOneToolset` fails otherwise.
@@ -141,6 +142,8 @@ Connectors carry two further rules, both checked before anything is written. Eac
 Canvas tables have two tools. `create_canvas_table` takes `rows`, `columns` (at most 500 cells), and optional starting `cells` (row-major), `headerRow` (default true), and `columnWidths`. `edit_canvas_table` takes an ordered list of `changes` (1 to 200): `setText`, `insertRow`, `removeRow`, `insertColumn`, `removeColumn`, `resizeRow`, `resizeColumn`, `setHeaderRow`, `setFill`, and `setAlign`. Rows, columns, and cells are named by 0-based number, and the numbers are resolved against the stored table before each change. Only the browser can measure text, so the server estimates the row height a cell needs (CJK counted as wide), rounds up, and grows the row; it never shrinks one, and `resizeRow` fixes an estimate that is a line short. The list stops at the first refused change and returns `applied`, `failed`, and `skipped`; earlier changes stay applied. `get_canvas_summary` prints a table's header and the first 10 rows of cell text.
 
 Board lifecycle takes a different transport from element writes. `create_canvas_board`, `update_canvas_board`, and `delete_canvas_board` call the app's `POST /api/canvas-boards` route over HTTP (set `LIZ_CANVAS_BOARD_API_URL`), authenticated with the same collaboration JWT the socket path uses. Element writes stay on Socket.IO because open clients must re-render live; board creation has no co-viewing client to broadcast to. One consequence: `update_canvas_board` can move a board into a folder but cannot move it back to the project root, because an omitted `folderId` means "leave it where it is".
+
+`add_canvas_image` adds a PNG, JPEG, WebP or GIF from a `url` or from `base64` (raw, or a `data:image/...;base64,` URL), at most 10 MB. The server fetches a `url` itself, behind an SSRF guard: only `http` and `https`, at most 3 redirects, 20 seconds, and a refusal at dial time of loopback, private, link-local, CGNAT and other internal addresses (so DNS rebinding cannot get past it). The bytes then go to the app's `POST /api/canvas-assets` route with the collaboration JWT, and the app re-draws the image so only pixels are stored. `width` sets the element width and the height follows the image aspect; without it the element has the natural size, scaled down so the longest side is at most 800. `update_canvas_element` can move or resize an image but does not keep its aspect.
 
 Server-owned fields are never accepted from a caller. The collaboration server assigns each element's `id`, computes `zIndex` as `MAX(zIndex) + 1` on create, and forces `rotation` to 0. Use `update_canvas_element`'s `zIndex` argument (range -1,000,000 to 1,000,000) to restack an element; there is no separate bring-to-front tool. Every canvas write requires the EDITOR role or higher, checked here and again by the collaboration server.
 
@@ -271,6 +274,8 @@ No API keys or copied cookies required.
 | `MCP_CLIENT_ID` / `MCP_CLIENT_SECRET` | Confidential-client credentials used to mint collaboration tokens from the AS (`MCP_CLIENT_ID` defaults to `mcp-server`). |
 | `COLLAB_TOKEN_URL` / `COLLAB_RESOURCE_URI` | AS collab-token endpoint and the collaboration token audience. |
 | `LIZ_CANVAS_BOARD_API_URL` | App route for canvas board create / rename / delete (default `http://localhost:3000/api/canvas-boards`). Only the three `*_canvas_board` tools use it. |
+| `LIZ_CANVAS_ASSET_API_URL` | App route for canvas image upload (default `http://localhost:3000/api/canvas-assets`). Only `add_canvas_image` uses it. The app must carry the Bearer upload; deploy the app before this server. |
+| `LIZ_IMAGE_FETCH_ALLOW_PRIVATE` | Set to `1` to let `add_canvas_image` fetch a `url` from private, loopback or link-local addresses. Off by default; only the e2e compose override sets it. Never set it in production. |
 | `LIZ_MCP_LIFECYCLE_API_URL` | App route for project, folder and ER whiteboard create / update / delete (default `http://localhost:3000/api/mcp-lifecycle`). The nine `*_project`, `*_folder` and `*_whiteboard` lifecycle tools use it. The app must carry this route; deploy the app before this server. |
 | `LIZ_RENDER_CDP_URL`, `LIZ_RENDER_APP_URL`, `LIZ_RENDER_TOKEN_URL` | Board image tools; see [Board images](#board-images). |
 | `LIZ_MCP_TABLE_REFERENCE_API_URL` | App route for cross-file table references (default `http://localhost:3000/api/table-references`). The four `*_table_reference` tools use it. The app must carry this route; deploy the app before this server. |

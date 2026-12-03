@@ -278,7 +278,7 @@ func buildCanvasStyle(in *canvasStyleInput) (map[string]any, *mcperr.McpError) {
 func buildCanvasElementCreatePayload(in createCanvasElementInput) (map[string]any, *mcperr.McpError) {
 	if !schema.IsValidCanvasElementKind(in.Kind) {
 		return nil, mcperr.NewField(mcperr.ValidationError,
-			fmt.Sprintf("kind must be one of: %v. Use create_canvas_connector for connectors; groups are not supported.",
+			fmt.Sprintf("kind must be one of: %v. Use create_canvas_connector for connectors; groups are not supported. Images: add_canvas_image.",
 				schema.CanvasElementKinds), "kind")
 	}
 	if e := checkCanvasCoord("positionX", in.PositionX); e != nil {
