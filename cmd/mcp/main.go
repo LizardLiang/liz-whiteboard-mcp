@@ -59,6 +59,8 @@ import (
 	"github.com/LizardLiang/liz-whiteboard-mcp/internal/auth"
 	"github.com/LizardLiang/liz-whiteboard-mcp/internal/db"
 	"github.com/LizardLiang/liz-whiteboard-mcp/internal/socket"
+	"github.com/LizardLiang/liz-whiteboard-mcp/internal/tools"
+	"github.com/LizardLiang/liz-whiteboard-mcp/internal/uploadstore"
 )
 
 func main() {
@@ -166,6 +168,11 @@ func main() {
 	mux.Handle(prmPath, sdkauth.ProtectedResourceMetadataHandler(prm))
 	// MCP endpoint — bearer-protected.
 	mux.Handle("/mcp", protectedMCPHandler)
+	// Image upload by file: no OAuth, the one-time id in the path is the
+	// credential (see uploadHandler). Public base is MCP_RESOURCE_URI.
+	mux.Handle(uploadsPrefix, uploadHandler(uploadstore.Default))
+	tools.SetUploadBaseURL(resourceURI)
+	go sweepUploads(ctx, uploadstore.Default, time.Minute)
 
 	// Configurable listen address; defaults to localhost-only (no TLS in Phase 2).
 	// TLS is a Phase 5 hardening item per the oauth-remote-mcp tactical plan.

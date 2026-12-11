@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -13,6 +14,7 @@ import (
 	"github.com/LizardLiang/liz-whiteboard-mcp/internal/appapi"
 	"github.com/LizardLiang/liz-whiteboard-mcp/internal/data"
 	"github.com/LizardLiang/liz-whiteboard-mcp/internal/socket"
+	"github.com/LizardLiang/liz-whiteboard-mcp/internal/uploadstore"
 )
 
 type fakeImageEnv struct {
@@ -115,7 +117,7 @@ func TestAddCanvasImage_ExactlyOneSource(t *testing.T) {
 		env := newImageEnv(10, 10)
 		res, _, _ := addCanvasImage(t.Context(), env.fns(), in)
 		require.True(t, res.IsError, name)
-		assert.Contains(t, textOf(res), "exactly one of url or base64", name)
+		assert.Contains(t, textOf(res), "exactly one of url, base64 or uploadId", name)
 		assert.Empty(t, env.order, name)
 	}
 }
@@ -209,4 +211,175 @@ func TestCanvasImageSize(t *testing.T) {
 	assert.InDelta(t, 800, h, 1e-9)
 	w, h = canvasImageSize(200, 100, f64Ptr(50))
 	assert.Equal(t, [2]float64{50, 25}, [2]float64{w, h})
+}
+
+// uploadEnv wires an upload store (with a movable clock) into the image fns.
+type uploadEnv struct {
+	*fakeImageEnv
+	store *uploadstore.Store
+	now   time.Time
+}
+
+func newUploadEnv() *uploadEnv {
+	e := &uploadEnv{fakeImageEnv: newImageEnv(40, 20), now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	e.store = uploadstore.NewWithClock(func() time.Time { return e.now })
+	return e
+}
+
+func (e *uploadEnv) uploadFns() canvasImageFns {
+	f := e.fns()
+	f.takeUpload = e.store.Take
+	return f
+}
+
+// put creates an entry for user-1 on the test board and PUTs data to it.
+func (e *uploadEnv) put(t *testing.T, userID, boardID string, data []byte) string {
+	t.Helper()
+	id, _, err := e.store.Create(userID, boardID)
+	require.NoError(t, err)
+	require.NoError(t, e.store.BeginPut(id))
+	require.NoError(t, e.store.FinishPut(id, data))
+	return id
+}
+
+func TestAddCanvasImage_UploadIDHappyPath(t *testing.T) {
+	env := newUploadEnv()
+	id := env.put(t, "user-1", canvasTestBoardID, []byte("PUT-BYTES"))
+
+	res, _, _ := addCanvasImage(t.Context(), env.uploadFns(), addCanvasImageInput{
+		CanvasBoardID: canvasTestBoardID, UploadID: sp(id), Filename: sp("shot.webp"), PositionX: 3,
+	})
+	require.False(t, res.IsError, textOf(res))
+	assert.Equal(t, []string{"authorize", "upload", "emit"}, env.order, "no fetch; the gate runs first")
+	assert.Equal(t, []byte("PUT-BYTES"), env.uploaded[0])
+	assert.Equal(t, []string{"shot.webp"}, env.names)
+	assert.Equal(t, 40.0, env.payloads[0]["width"])
+
+	res, _, _ = addCanvasImage(t.Context(), env.uploadFns(), addCanvasImageInput{CanvasBoardID: canvasTestBoardID, UploadID: sp(id)})
+	require.True(t, res.IsError, "an uploadId works once")
+	assert.Len(t, env.uploaded, 1)
+}
+
+func TestAddCanvasImage_UploadIDGateBeforeTake(t *testing.T) {
+	env := newUploadEnv()
+	id := env.put(t, "user-1", canvasTestBoardID, []byte("x"))
+	env.authFail = errors.New("denied")
+
+	res, _, _ := addCanvasImage(t.Context(), env.uploadFns(), addCanvasImageInput{CanvasBoardID: canvasTestBoardID, UploadID: sp(id)})
+	require.True(t, res.IsError)
+	assert.Equal(t, []string{"authorize"}, env.order)
+
+	env.authFail = nil
+	res, _, _ = addCanvasImage(t.Context(), env.uploadFns(), addCanvasImageInput{CanvasBoardID: canvasTestBoardID, UploadID: sp(id)})
+	assert.False(t, res.IsError, "a denied caller did not consume the entry: "+textOf(res))
+}
+
+func TestAddCanvasImage_UploadIDMismatchDoesNotConsume(t *testing.T) {
+	env := newUploadEnv()
+	const otherBoard = "99999999-9999-4999-8999-999999999999"
+	forOtherUser := env.put(t, "someone-else", canvasTestBoardID, []byte("x"))
+	forOtherBoard := env.put(t, "user-1", otherBoard, []byte("y"))
+
+	for name, id := range map[string]string{"other user": forOtherUser, "other board": forOtherBoard} {
+		res, _, _ := addCanvasImage(t.Context(), env.uploadFns(), addCanvasImageInput{CanvasBoardID: canvasTestBoardID, UploadID: sp(id)})
+		require.True(t, res.IsError, name)
+		assert.Contains(t, textOf(res), "unknown, expired, already used, or belongs to another board", name)
+	}
+	assert.Empty(t, env.uploaded)
+	assert.Equal(t, 2, env.store.Len(), "a mismatch must not consume either entry")
+
+	_, err := env.store.Take(forOtherBoard, "user-1", otherBoard)
+	assert.NoError(t, err, "the real owner can still take it")
+}
+
+func TestAddCanvasImage_UploadIDExpiredMissingAndNotYetPut(t *testing.T) {
+	env := newUploadEnv()
+	expired := env.put(t, "user-1", canvasTestBoardID, []byte("x"))
+	pending, _, _ := env.store.Create("user-1", canvasTestBoardID)
+
+	res, _, _ := addCanvasImage(t.Context(), env.uploadFns(), addCanvasImageInput{CanvasBoardID: canvasTestBoardID, UploadID: sp(pending)})
+	require.True(t, res.IsError)
+	assert.Contains(t, textOf(res), "PUT the file to the uploadUrl first")
+
+	env.now = env.now.Add(uploadstore.TTL)
+	for name, id := range map[string]string{"expired": expired, "missing": "no-such-id"} {
+		res, _, _ := addCanvasImage(t.Context(), env.uploadFns(), addCanvasImageInput{CanvasBoardID: canvasTestBoardID, UploadID: sp(id)})
+		require.True(t, res.IsError, name)
+		assert.Contains(t, textOf(res), "unknown, expired", name)
+	}
+	assert.Empty(t, env.uploaded)
+	assert.NotContains(t, env.order, "emit")
+}
+
+func TestAddCanvasImage_UploadIDCountsAsASource(t *testing.T) {
+	env := newUploadEnv()
+	res, _, _ := addCanvasImage(t.Context(), env.uploadFns(), addCanvasImageInput{
+		CanvasBoardID: canvasTestBoardID, UploadID: sp("abc"), URL: sp("https://x.test/a.png"),
+	})
+	require.True(t, res.IsError)
+	assert.Contains(t, textOf(res), "exactly one of url, base64 or uploadId")
+	assert.Empty(t, env.order)
+}
+
+func TestCreateCanvasImageUpload(t *testing.T) {
+	store := uploadstore.New()
+	var order []string
+	fns := canvasImageUploadFns{
+		authorize: func(context.Context, string) (string, error) {
+			order = append(order, "authorize")
+			return "user-1", nil
+		},
+		create: func(u, b string) (string, time.Time, error) {
+			order = append(order, "create")
+			return store.Create(u, b)
+		},
+		baseURL: func() string { return "https://mcp.example.test/mcp" },
+	}
+	res, _, _ := createCanvasImageUpload(t.Context(), fns, createCanvasImageUploadInput{CanvasBoardID: canvasTestBoardID})
+	require.False(t, res.IsError, textOf(res))
+	assert.Equal(t, []string{"authorize", "create"}, order)
+	body := textOf(res)
+	assert.Contains(t, body, `"uploadUrl":"https://mcp.example.test/mcp/uploads/`)
+	assert.Contains(t, body, `"uploadId":`)
+	assert.Contains(t, body, `"expiresAt":`)
+	assert.Equal(t, 1, store.Len())
+}
+
+func TestCreateCanvasImageUpload_DeniedCreatesNothing(t *testing.T) {
+	store := uploadstore.New()
+	fns := canvasImageUploadFns{
+		authorize: func(context.Context, string) (string, error) { return "", errors.New("denied") },
+		create:    store.Create,
+		baseURL:   func() string { return "https://h/mcp" },
+	}
+	res, _, _ := createCanvasImageUpload(t.Context(), fns, createCanvasImageUploadInput{CanvasBoardID: canvasTestBoardID})
+	require.True(t, res.IsError)
+	assert.Zero(t, store.Len())
+}
+
+func TestCreateCanvasImageUpload_FullStoreAndNoBase(t *testing.T) {
+	store := uploadstore.New()
+	for i := 0; i < uploadstore.MaxPerUser; i++ {
+		_, _, err := store.Create("user-1", canvasTestBoardID)
+		require.NoError(t, err)
+	}
+	fns := canvasImageUploadFns{
+		authorize: func(context.Context, string) (string, error) { return "user-1", nil },
+		create:    store.Create,
+		baseURL:   func() string { return "https://h/mcp" },
+	}
+	res, _, _ := createCanvasImageUpload(t.Context(), fns, createCanvasImageUploadInput{CanvasBoardID: canvasTestBoardID})
+	require.True(t, res.IsError)
+	assert.Contains(t, textOf(res), "Too many uploads")
+
+	fns.baseURL = func() string { return "" }
+	res, _, _ = createCanvasImageUpload(t.Context(), fns, createCanvasImageUploadInput{CanvasBoardID: canvasTestBoardID})
+	require.True(t, res.IsError)
+	assert.Equal(t, 8, store.Len(), "no entry is created without a public base")
+}
+
+func TestSetUploadBaseURL_TrimsTrailingSlash(t *testing.T) {
+	t.Cleanup(func() { SetUploadBaseURL("") })
+	SetUploadBaseURL(" https://h/mcp/ ")
+	assert.Equal(t, "https://h/mcp", currentUploadBaseURL())
 }

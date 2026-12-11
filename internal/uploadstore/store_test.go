@@ -1,0 +1,185 @@
+package uploadstore
+
+import (
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type clock struct{ t time.Time }
+
+func (c *clock) now() time.Time { return c.t }
+
+func newTestStore() (*Store, *clock) {
+	c := &clock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	return NewWithClock(c.now), c
+}
+
+func putBytes(t *testing.T, s *Store, id string, b []byte) {
+	t.Helper()
+	require.NoError(t, s.BeginPut(id))
+	require.NoError(t, s.FinishPut(id, b))
+}
+
+func TestCreate_TokenIsRandomURLSafeAnd32Bytes(t *testing.T) {
+	s, c := newTestStore()
+	a, exp, err := s.Create("u", "b")
+	require.NoError(t, err)
+	b, _, err := s.Create("u", "b")
+	require.NoError(t, err)
+	assert.NotEqual(t, a, b)
+	assert.Len(t, a, 43, "32 bytes in unpadded base64url")
+	assert.Regexp(t, `^[A-Za-z0-9_-]+$`, a)
+	assert.Equal(t, c.t.Add(TTL), exp)
+}
+
+func TestTake_HappyPathIsSingleUse(t *testing.T) {
+	s, _ := newTestStore()
+	id, _, _ := s.Create("u", "b")
+	putBytes(t, s, id, []byte("PNG"))
+
+	got, err := s.Take(id, "u", "b")
+	require.NoError(t, err)
+	assert.Equal(t, "PNG", string(got))
+
+	_, err = s.Take(id, "u", "b")
+	assert.ErrorIs(t, err, ErrNotFound, "a taken entry is gone")
+	assert.ErrorIs(t, s.BeginPut(id), ErrNotFound)
+	assert.Zero(t, s.Len())
+}
+
+func TestTake_NotReadyKeepsEntry(t *testing.T) {
+	s, _ := newTestStore()
+	id, _, _ := s.Create("u", "b")
+	_, err := s.Take(id, "u", "b")
+	assert.ErrorIs(t, err, ErrNotReady)
+
+	putBytes(t, s, id, []byte("x"))
+	_, err = s.Take(id, "u", "b")
+	assert.NoError(t, err)
+}
+
+func TestTake_MismatchDoesNotConsume(t *testing.T) {
+	s, _ := newTestStore()
+	id, _, _ := s.Create("u", "b")
+	putBytes(t, s, id, []byte("x"))
+
+	_, err := s.Take(id, "other-user", "b")
+	assert.ErrorIs(t, err, ErrMismatch)
+	_, err = s.Take(id, "u", "other-board")
+	assert.ErrorIs(t, err, ErrMismatch)
+
+	got, err := s.Take(id, "u", "b")
+	require.NoError(t, err)
+	assert.Equal(t, "x", string(got))
+}
+
+func TestTTL_ExpiredEntryIsGoneForPutAndTake(t *testing.T) {
+	s, c := newTestStore()
+	id, _, _ := s.Create("u", "b")
+	putBytes(t, s, id, []byte("x"))
+
+	c.t = c.t.Add(TTL - time.Second)
+	_, err := s.Take(id, "other", "b")
+	assert.ErrorIs(t, err, ErrMismatch, "still alive just before the TTL")
+
+	c.t = c.t.Add(time.Second)
+	_, err = s.Take(id, "u", "b")
+	assert.ErrorIs(t, err, ErrNotFound)
+
+	id2, _, _ := s.Create("u", "b")
+	c.t = c.t.Add(TTL)
+	assert.ErrorIs(t, s.BeginPut(id2), ErrNotFound)
+}
+
+func TestSweep_DeletesOnlyExpired(t *testing.T) {
+	s, c := newTestStore()
+	s.Create("u", "b")
+	c.t = c.t.Add(TTL / 2)
+	s.Create("u", "b")
+	assert.Equal(t, 2, s.Len())
+
+	c.t = c.t.Add(TTL / 2)
+	assert.Equal(t, 1, s.Sweep())
+	assert.Equal(t, 1, s.Len())
+}
+
+func TestPut_SecondPutIsRefused(t *testing.T) {
+	s, _ := newTestStore()
+	id, _, _ := s.Create("u", "b")
+	require.NoError(t, s.BeginPut(id))
+	assert.ErrorIs(t, s.BeginPut(id), ErrAlreadyPut, "a PUT is running")
+	require.NoError(t, s.FinishPut(id, []byte("one")))
+	assert.ErrorIs(t, s.BeginPut(id), ErrAlreadyPut, "the file is held")
+
+	got, err := s.Take(id, "u", "b")
+	require.NoError(t, err)
+	assert.Equal(t, "one", string(got), "the second PUT did not replace the file")
+}
+
+func TestPut_ConcurrentClaimHasOneWinner(t *testing.T) {
+	s, _ := newTestStore()
+	id, _, _ := s.Create("u", "b")
+	var wins int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if s.BeginPut(id) == nil {
+				mu.Lock()
+				wins++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	assert.Equal(t, 1, wins)
+}
+
+func TestPut_AbortReleasesClaim(t *testing.T) {
+	s, _ := newTestStore()
+	id, _, _ := s.Create("u", "b")
+	require.NoError(t, s.BeginPut(id))
+	s.AbortPut(id)
+	assert.NoError(t, s.BeginPut(id))
+}
+
+func TestFinishPut_SizeCapAndEmpty(t *testing.T) {
+	s, _ := newTestStore()
+	id, _, _ := s.Create("u", "b")
+
+	require.NoError(t, s.BeginPut(id))
+	assert.ErrorIs(t, s.FinishPut(id, make([]byte, MaxBytes+1)), ErrTooLarge)
+	require.NoError(t, s.BeginPut(id), "the claim is released after a refusal")
+	assert.ErrorIs(t, s.FinishPut(id, nil), ErrEmpty)
+
+	require.NoError(t, s.BeginPut(id))
+	assert.NoError(t, s.FinishPut(id, make([]byte, MaxBytes)), "exactly the cap is accepted")
+}
+
+func TestCreate_PendingCaps(t *testing.T) {
+	s, c := newTestStore()
+	for i := 0; i < MaxPerUser; i++ {
+		_, _, err := s.Create("u", "b")
+		require.NoError(t, err)
+	}
+	_, _, err := s.Create("u", "b")
+	assert.ErrorIs(t, err, ErrFull, "per-user cap")
+
+	for i := 0; s.Len() < MaxPending; i++ {
+		_, _, err := s.Create(fmt.Sprintf("user-%d", i), "b")
+		require.NoError(t, err)
+	}
+	_, _, err = s.Create("fresh", "b")
+	assert.ErrorIs(t, err, ErrFull, "global cap")
+
+	c.t = c.t.Add(TTL)
+	_, _, err = s.Create("fresh", "b")
+	assert.NoError(t, err, "expired entries free their slots")
+}

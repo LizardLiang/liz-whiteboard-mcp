@@ -1,5 +1,6 @@
-// add_canvas_image: put a PNG, JPEG, WebP or GIF on a canvas board from a URL
-// or from base64 data.
+// add_canvas_image: put a PNG, JPEG, WebP or GIF on a canvas board from a URL,
+// from base64 data, or from a file the client already PUT to the upload route
+// (see create_canvas_image_upload).
 //
 // The tool never writes pixels itself. It gets the bytes (a guarded fetch or a
 // base64 decode), uploads them through the app's POST /api/canvas-assets route,
@@ -7,13 +8,15 @@
 // creates the element over the collaboration socket, the same path every other
 // canvas write takes, so open browsers re-render live.
 //
-// Order matters: the EDITOR gate runs BEFORE the fetch, so a caller without
-// edit rights cannot make this server fetch an arbitrary URL.
+// Order matters: the EDITOR gate runs BEFORE the fetch or the upload take, so a
+// caller without edit rights cannot make this server fetch an arbitrary URL or
+// consume an upload.
 package tools
 
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -22,6 +25,7 @@ import (
 	"github.com/LizardLiang/liz-whiteboard-mcp/internal/appapi"
 	mcperr "github.com/LizardLiang/liz-whiteboard-mcp/internal/errors"
 	"github.com/LizardLiang/liz-whiteboard-mcp/internal/imagefetch"
+	"github.com/LizardLiang/liz-whiteboard-mcp/internal/uploadstore"
 )
 
 const (
@@ -38,8 +42,9 @@ const (
 
 type addCanvasImageInput struct {
 	CanvasBoardID string   `json:"canvasBoardId"`
-	URL           *string  `json:"url,omitempty" jsonschema:"http(s) URL of the image. Give exactly one of url or base64"`
-	Base64        *string  `json:"base64,omitempty" jsonschema:"Image bytes as base64, raw or a data:image/...;base64, URL; at most 10 MB decoded. Give exactly one of url or base64"`
+	URL           *string  `json:"url,omitempty" jsonschema:"http(s) URL of the image. Give exactly one of url, base64 or uploadId"`
+	Base64        *string  `json:"base64,omitempty" jsonschema:"Image bytes as base64, raw or a data:image/...;base64, URL; at most 10 MB decoded. Give exactly one of url, base64 or uploadId"`
+	UploadID      *string  `json:"uploadId,omitempty" jsonschema:"Id from create_canvas_image_upload after the file was PUT to its uploadUrl; works once. Give exactly one of url, base64 or uploadId"`
 	PositionX     float64  `json:"positionX,omitempty" jsonschema:"Left edge; default 0"`
 	PositionY     float64  `json:"positionY,omitempty" jsonschema:"Top edge; default 0"`
 	Width         *float64 `json:"width,omitempty" jsonschema:"Greater than 0, at most 100000; height follows the image aspect. Default: natural size, longest side at most 800"`
@@ -51,6 +56,8 @@ type canvasImageFns struct {
 	canvasTableFns
 	fetch  func(ctx context.Context, rawURL string) ([]byte, error)
 	upload func(ctx context.Context, userID, boardID string, data []byte, filename string) (*appapi.CanvasAsset, error)
+	// takeUpload returns the bytes PUT for uploadId and consumes the entry.
+	takeUpload func(uploadID, userID, boardID string) ([]byte, error)
 }
 
 func prodCanvasImageFns() canvasImageFns {
@@ -58,6 +65,7 @@ func prodCanvasImageFns() canvasImageFns {
 		canvasTableFns: prodCanvasTableFns(),
 		fetch:          imagefetch.Fetch,
 		upload:         appapi.UploadCanvasAsset,
+		takeUpload:     uploadstore.Default.Take,
 	}
 }
 
@@ -100,6 +108,18 @@ func decodeImageBase64(s string) ([]byte, *mcperr.McpError) {
 	return raw, nil
 }
 
+// uploadTakeError maps a store refusal to a tool error. An unknown, expired and
+// foreign id read the same, so a caller cannot probe which ids exist.
+func uploadTakeError(err error) (*mcp.CallToolResult, any, error) {
+	switch {
+	case errors.Is(err, uploadstore.ErrNotReady):
+		return validationError("No file has been uploaded to this uploadId yet. PUT the file to the uploadUrl first, then call add_canvas_image again.", "uploadId")
+	case errors.Is(err, uploadstore.ErrNotFound), errors.Is(err, uploadstore.ErrMismatch):
+		return validationError("uploadId is unknown, expired, already used, or belongs to another board. Call create_canvas_image_upload again.", "uploadId")
+	}
+	return fail(err)
+}
+
 // canvasImageSize returns the element size for an image of natural size
 // nw x nh. With no width the image keeps its natural size, scaled down so its
 // longest side is at most canvasImageDefaultMaxSide. With a width the height is
@@ -119,8 +139,15 @@ func canvasImageSize(nw, nh int, width *float64) (float64, float64) {
 func addCanvasImage(ctx context.Context, fns canvasImageFns, in addCanvasImageInput) (*mcp.CallToolResult, any, error) {
 	hasURL := in.URL != nil && strings.TrimSpace(*in.URL) != ""
 	hasB64 := in.Base64 != nil && strings.TrimSpace(*in.Base64) != ""
-	if hasURL == hasB64 {
-		return validationError("Give exactly one of url or base64.", "url")
+	hasUpload := in.UploadID != nil && strings.TrimSpace(*in.UploadID) != ""
+	sources := 0
+	for _, has := range []bool{hasURL, hasB64, hasUpload} {
+		if has {
+			sources++
+		}
+	}
+	if sources != 1 {
+		return validationError("Give exactly one of url, base64 or uploadId.", "url")
 	}
 	if e := checkCanvasCoord("positionX", in.PositionX); e != nil {
 		return fail(e)
@@ -152,6 +179,12 @@ func addCanvasImage(ctx context.Context, fns canvasImageFns, in addCanvasImageIn
 	userID, err := fns.authorize(ctx, in.CanvasBoardID)
 	if err != nil {
 		return fail(err)
+	}
+
+	if hasUpload {
+		if data, err = fns.takeUpload(strings.TrimSpace(*in.UploadID), userID, in.CanvasBoardID); err != nil {
+			return uploadTakeError(err)
+		}
 	}
 
 	if hasURL {
@@ -203,7 +236,7 @@ func addCanvasImage(ctx context.Context, fns canvasImageFns, in addCanvasImageIn
 func RegisterCanvasImageTools(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "add_canvas_image",
-		Description: "Add a PNG, JPEG, WebP or GIF image to a canvas board from a URL or base64 data (max 10 MB). Guide: get_tool_guide.",
+		Description: "Add a PNG, JPEG, WebP or GIF image to a canvas board from a URL, base64 data, or a file uploaded with create_canvas_image_upload (max 10 MB). Guide: get_tool_guide.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in addCanvasImageInput) (*mcp.CallToolResult, any, error) {
 		return addCanvasImage(ctx, prodCanvasImageFns(), in)
 	})

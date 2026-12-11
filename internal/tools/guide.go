@@ -39,14 +39,23 @@ var toolGuides = map[string]string{
 		"- To change a connector use update_canvas_connector.",
 
 	"add_canvas_image": "add_canvas_image puts a picture on a canvas board. The tool needs the EDITOR role on the board's project.\n" +
-		"- Give exactly one of url or base64.\n" +
+		"- Give exactly one of url, base64 or uploadId.\n" +
+		"- uploadId (for a local file): 3 steps. (1) create_canvas_image_upload {canvasBoardId} returns uploadId, uploadUrl and expiresAt. (2) Send the file with an HTTP PUT, for example: curl -T image.webp <uploadUrl>. A 204 answer means the server holds the file. (3) add_canvas_image with that uploadId and the same canvasBoardId. The file bytes never pass through the model.\n" +
+		"- An uploadId works once, only for the same user and board, and expires 10 minutes after step 1. A second PUT to the same uploadUrl is refused. If add_canvas_image fails after it took the file, repeat all 3 steps.\n" +
 		"- url: an http or https address the server can reach from the internet. Private, LAN and loopback addresses are refused. At most 3 redirects, 20 seconds, 10 MB.\n" +
-		"- base64: raw base64 or a data:image/...;base64, URL. At most 10 MB once decoded.\n" +
+		"- base64: raw base64 or a data:image/...;base64, URL. At most 10 MB once decoded. For a file on disk prefer uploadId: typing 20-60K characters of base64 breaks on one wrong character.\n" +
 		"- Formats: PNG, JPEG, WebP, GIF. The type is read from the bytes. SVG is refused. The app re-draws every image, so metadata and hidden data do not survive. A GIF board shows its first frame.\n" +
 		"- positionX and positionY default to 0. width sets the element width and the height follows the image aspect. Without width the element has the natural size, scaled down so the longest side is at most 800.\n" +
 		"- Images wider or taller than 20000 px are refused.\n" +
 		"- update_canvas_element can move or resize an image, but it does not keep the aspect: send width and height together in the right ratio.\n" +
 		"- create_canvas_element does not accept kind image.",
+
+	"create_canvas_image_upload": "create_canvas_image_upload is step 1 of adding a local image file to a canvas board. The tool needs the EDITOR role on the board's project.\n" +
+		"- It returns uploadId, uploadUrl and expiresAt (10 minutes).\n" +
+		"- Step 2: send the file with an HTTP PUT to uploadUrl, for example: curl -T image.webp <uploadUrl>. The URL itself is the credential: do not share it. The answer is 204 on success, 413 over 10 MB, 409 if a file was already sent, 404 if the URL is unknown, expired or used.\n" +
+		"- Step 3: call add_canvas_image with the uploadId, the same canvasBoardId, and the position and width you want.\n" +
+		"- Each upload takes one file and is used once. The server keeps a small number of pending uploads; finish or let old ones expire if it refuses a new one.\n" +
+		"- Formats and limits are those of add_canvas_image.",
 
 	"create_canvas_connector": "A connector joins two ends. Each end is EITHER attached to an element (sourceElementId, targetElementId) OR pinned to a free board coordinate (sourcePoint, targetPoint). Supply exactly one form per end.\n" +
 		"- A connector cannot join an element to itself.\n" +
