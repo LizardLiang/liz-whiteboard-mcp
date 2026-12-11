@@ -22,9 +22,10 @@
 // map. Bytes are bounded by ByteBudget: an entry that is receiving a body
 // counts MaxBytes, a ready entry counts len(data), and BeginPut refuses with
 // ErrBudget when the claim would pass the budget. The stored bytes therefore
-// never pass ByteBudget. A body of unknown length is read with growth, which
-// can hold about twice its size in memory while it is read, so the transient
-// peak is up to 2 x ByteBudget. Create and Sweep delete every expired entry,
+// never pass ByteBudget: FinishPut keeps an exact-size copy, so spare capacity
+// from a body of unknown length is not retained. Reading such a body with
+// growth, and that copy, can hold about twice its size in memory for a moment,
+// so the transient peak is up to 2 x ByteBudget. Create and Sweep delete every expired entry,
 // and a lookup deletes the expired entry it names. The server runs Sweep on a
 // timer.
 package uploadstore
@@ -201,8 +202,8 @@ func (e *entry) release() {
 
 // BeginPut claims the entry for one PUT, before the body is read, so a second
 // PUT to the same id is refused with ErrAlreadyPut while the first is running.
-// It returns ErrBudget, and leaves the entry pending, when MaxBytes more would
-// pass ByteBudget. Call FinishPut or AbortPut afterwards.
+// It returns ErrBudget, and leaves the entry pending with a fresh PendingTTL,
+// when MaxBytes more would pass ByteBudget; expired entries are swept first. Call FinishPut or AbortPut afterwards.
 func (s *Store) BeginPut(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -213,7 +214,11 @@ func (s *Store) BeginPut(id string) error {
 	if e.state != statePending {
 		return ErrAlreadyPut
 	}
+	s.sweepLocked()
 	if s.bytesLocked()+MaxBytes > ByteBudget {
+		// The client is told to retry, so the entry must outlive the wait.
+		e.pendingExpires = s.now().Add(PendingTTL)
+		e.expires = e.pendingExpires
 		return ErrBudget
 	}
 	e.state = stateReceiving
@@ -250,6 +255,9 @@ func (s *Store) FinishPut(id string, data []byte) error {
 	if len(data) > MaxBytes {
 		e.release()
 		return ErrTooLarge
+	}
+	if cap(data) > len(data) {
+		data = append(make([]byte, 0, len(data)), data...)
 	}
 	e.data = data
 	e.state = stateReady

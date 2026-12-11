@@ -263,3 +263,32 @@ func TestPendingTTL_PutStartsTheReadyWindow(t *testing.T) {
 	_, err = s.Take(id2, "u", "b")
 	assert.ErrorIs(t, err, ErrNotFound)
 }
+
+func TestBudget_ExpiredReadyEntriesDoNotCountAndRefusalKeepsEntryAlive(t *testing.T) {
+	s, c := newTestStore()
+	for i := 0; i < ByteBudget/MaxBytes; i++ {
+		id, _, _ := s.Create(fmt.Sprintf("user-%d", i), "b")
+		putBytes(t, s, id, make([]byte, MaxBytes))
+	}
+	late, _, _ := s.Create("late", "b")
+	assert.ErrorIs(t, s.BeginPut(late), ErrBudget)
+
+	c.t = c.t.Add(PendingTTL - time.Second)
+	assert.ErrorIs(t, s.BeginPut(late), ErrBudget, "the refusal restarted the pending window")
+	c.t = c.t.Add(TTL - PendingTTL + time.Second - time.Second)
+	late2, _, err := s.Create("late2", "b")
+	require.NoError(t, err)
+	c.t = c.t.Add(PendingTTL - time.Second)
+	assert.NoError(t, s.BeginPut(late2), "expired files free the budget without a sweep")
+}
+
+func TestFinishPut_KeepsExactSizeCopy(t *testing.T) {
+	s, _ := newTestStore()
+	id, _, _ := s.Create("u", "b")
+	require.NoError(t, s.BeginPut(id))
+	buf := make([]byte, 3, 100)
+	require.NoError(t, s.FinishPut(id, buf))
+	got, err := s.Take(id, "u", "b")
+	require.NoError(t, err)
+	assert.Equal(t, 3, cap(got))
+}
