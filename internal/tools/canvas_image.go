@@ -69,6 +69,12 @@ func prodCanvasImageFns() canvasImageFns {
 	}
 }
 
+// imageTooLargeText is the refusal for an image over the cap, with the limit
+// taken from canvasImageMaxBytes.
+func imageTooLargeText() string {
+	return fmt.Sprintf("The image is larger than %d MB.", canvasImageMaxBytes>>20)
+}
+
 // decodeImageBase64 decodes raw base64 or a data:image/...;base64, URL. It
 // refuses before decoding when the text alone proves the result is over the cap.
 func decodeImageBase64(s string) ([]byte, *mcperr.McpError) {
@@ -84,7 +90,7 @@ func decodeImageBase64(s string) ([]byte, *mcperr.McpError) {
 	// Four base64 characters make three bytes. Whitespace inside the text is
 	// still counted, which only makes this refusal early, never wrong.
 	if len(s)/4*3 > canvasImageMaxBytes+3 {
-		return nil, mcperr.NewField(mcperr.ValidationError, "The image is larger than 10 MB.", "base64")
+		return nil, mcperr.NewField(mcperr.ValidationError, imageTooLargeText(), "base64")
 	}
 	s = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == ' ' || r == '\t' {
@@ -103,7 +109,7 @@ func decodeImageBase64(s string) ([]byte, *mcperr.McpError) {
 		return nil, mcperr.NewField(mcperr.ValidationError, "base64 decoded to no data.", "base64")
 	}
 	if len(raw) > canvasImageMaxBytes {
-		return nil, mcperr.NewField(mcperr.ValidationError, "The image is larger than 10 MB.", "base64")
+		return nil, mcperr.NewField(mcperr.ValidationError, imageTooLargeText(), "base64")
 	}
 	return raw, nil
 }
@@ -118,6 +124,19 @@ func uploadTakeError(err error) (*mcp.CallToolResult, any, error) {
 		return validationError("uploadId is unknown, expired, already used, or belongs to another board. Call create_canvas_image_upload again.", "uploadId")
 	}
 	return fail(err)
+}
+
+// uploadUsedNote tells the caller that a failure came after the upload entry
+// was taken, so the same uploadId cannot be tried again.
+const uploadUsedNote = "This upload was used; call create_canvas_image_upload and PUT the file again."
+
+// withUploadUsedNote returns the result of a step that ran after the upload
+// entry was taken. A failure carries uploadUsedNote as an added text block.
+func withUploadUsedNote(res *mcp.CallToolResult, out any, err error) (*mcp.CallToolResult, any, error) {
+	if res != nil && res.IsError {
+		res.Content = append(res.Content, &mcp.TextContent{Text: uploadUsedNote})
+	}
+	return res, out, err
 }
 
 // canvasImageSize returns the element size for an image of natural size
@@ -193,22 +212,30 @@ func addCanvasImage(ctx context.Context, fns canvasImageFns, in addCanvasImageIn
 		}
 	}
 
+	// From here an upload entry, if the source was one, is already consumed.
+	done := func(res *mcp.CallToolResult, out any, err error) (*mcp.CallToolResult, any, error) {
+		if hasUpload {
+			return withUploadUsedNote(res, out, err)
+		}
+		return res, out, err
+	}
+
 	asset, err := fns.upload(ctx, userID, in.CanvasBoardID, data, filename)
 	if err != nil {
-		return fail(err)
+		return done(fail(err))
 	}
 	if asset.Width > canvasImageNaturalMax || asset.Height > canvasImageNaturalMax {
-		return validationError(fmt.Sprintf(
+		return done(validationError(fmt.Sprintf(
 			"The image is %dx%d px; at most %d px on a side is supported.",
-			asset.Width, asset.Height, canvasImageNaturalMax), "url")
+			asset.Width, asset.Height, canvasImageNaturalMax), "url"))
 	}
 
 	w, h := canvasImageSize(asset.Width, asset.Height, in.Width)
 	if e := checkCanvasSize("width", w); e != nil {
-		return fail(e)
+		return done(fail(e))
 	}
 	if e := checkCanvasSize("height", h); e != nil {
-		return fail(e)
+		return done(fail(e))
 	}
 
 	payload := map[string]any{
@@ -227,7 +254,7 @@ func addCanvasImage(ctx context.Context, fns canvasImageFns, in addCanvasImageIn
 	entity, res := emitCreateWithID(ctx, fns.canvasTableFns, userID, in.CanvasBoardID, payload,
 		"Server rejected canvas image creation.")
 	if res != nil {
-		return res, nil, nil
+		return done(res, nil, nil)
 	}
 	return success(entity)
 }

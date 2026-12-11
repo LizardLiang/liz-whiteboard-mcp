@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -101,4 +103,56 @@ func TestUploadHandler_EmptyBodyIs400(t *testing.T) {
 	store := uploadstore.New()
 	id, _, _ := store.Create("u", "b")
 	assert.Equal(t, http.StatusBadRequest, doUpload(uploadHandler(store), http.MethodPut, id, nil).Code)
+}
+
+func TestUploadHandler_BudgetFullIs503AndEntryStaysPending(t *testing.T) {
+	store := uploadstore.New()
+	for i := 0; i < uploadstore.ByteBudget/uploadstore.MaxBytes; i++ {
+		id, _, err := store.Create(fmt.Sprintf("user-%d", i), "b")
+		require.NoError(t, err)
+		require.NoError(t, store.BeginPut(id))
+	}
+	id, _, _ := store.Create("late", "b")
+	h := uploadHandler(store)
+
+	rec := doUpload(h, http.MethodPut, id, []byte("IMG"))
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.Contains(t, rec.Body.String(), "too many uploads")
+	assert.NotEmpty(t, rec.Header().Get("Retry-After"))
+	_, err := store.Take(id, "late", "b")
+	assert.ErrorIs(t, err, uploadstore.ErrNotReady, "a refused PUT leaves the entry pending")
+}
+
+func TestUploadHandler_DeclaredOversizeIsRefusedBeforeClaiming(t *testing.T) {
+	store := uploadstore.New()
+	id, _, _ := store.Create("u", "b")
+	req := httptest.NewRequest(http.MethodPut, uploadsPrefix+id, strings.NewReader("x"))
+	req.ContentLength = uploadstore.MaxBytes + 1
+	rec := httptest.NewRecorder()
+	uploadHandler(store).ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	assert.Contains(t, rec.Body.String(), "10 MB")
+	assert.NoError(t, store.BeginPut(id), "the entry was never claimed")
+}
+
+func TestUploadHandler_KnownLengthBodyIsReadWhole(t *testing.T) {
+	store := uploadstore.New()
+	id, _, _ := store.Create("u", "b")
+	body := bytes.Repeat([]byte("ab"), 5000)
+	require.Equal(t, http.StatusNoContent, doUpload(uploadHandler(store), http.MethodPut, id, body).Code)
+	got, err := store.Take(id, "u", "b")
+	require.NoError(t, err)
+	assert.Equal(t, body, got)
+}
+
+func TestUploadHandler_BodyShorterThanDeclaredIs400AndCanRetry(t *testing.T) {
+	store := uploadstore.New()
+	id, _, _ := store.Create("u", "b")
+	h := uploadHandler(store)
+	req := httptest.NewRequest(http.MethodPut, uploadsPrefix+id, strings.NewReader("abc"))
+	req.ContentLength = 10
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, http.StatusNoContent, doUpload(h, http.MethodPut, id, []byte("abc")).Code)
 }

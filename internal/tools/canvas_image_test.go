@@ -11,6 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/LizardLiang/liz-whiteboard-mcp/internal/appapi"
 	"github.com/LizardLiang/liz-whiteboard-mcp/internal/data"
 	"github.com/LizardLiang/liz-whiteboard-mcp/internal/socket"
@@ -28,6 +30,7 @@ type fakeImageEnv struct {
 	authFail error
 	fetchErr error
 	upErr    error
+	emitErr  error
 }
 
 func (f *fakeImageEnv) fns() canvasImageFns {
@@ -42,6 +45,9 @@ func (f *fakeImageEnv) fns() canvasImageFns {
 				f.order = append(f.order, "emit")
 				f.events = append(f.events, event)
 				f.payloads = append(f.payloads, p)
+				if f.emitErr != nil {
+					return nil, f.emitErr
+				}
 				return socket.AckResult{"ok": true, "entity": map[string]any{"id": "el-1"}}, nil
 			},
 		},
@@ -301,7 +307,7 @@ func TestAddCanvasImage_UploadIDExpiredMissingAndNotYetPut(t *testing.T) {
 	require.True(t, res.IsError)
 	assert.Contains(t, textOf(res), "PUT the file to the uploadUrl first")
 
-	env.now = env.now.Add(uploadstore.TTL)
+	env.now = env.now.Add(uploadstore.TTL + uploadstore.PendingTTL)
 	for name, id := range map[string]string{"expired": expired, "missing": "no-such-id"} {
 		res, _, _ := addCanvasImage(t.Context(), env.uploadFns(), addCanvasImageInput{CanvasBoardID: canvasTestBoardID, UploadID: sp(id)})
 		require.True(t, res.IsError, name)
@@ -333,7 +339,7 @@ func TestCreateCanvasImageUpload(t *testing.T) {
 			order = append(order, "create")
 			return store.Create(u, b)
 		},
-		baseURL: func() string { return "https://mcp.example.test/mcp" },
+		baseURL: func() string { return "https://mcp.example.test" },
 	}
 	res, _, _ := createCanvasImageUpload(t.Context(), fns, createCanvasImageUploadInput{CanvasBoardID: canvasTestBoardID})
 	require.False(t, res.IsError, textOf(res))
@@ -378,8 +384,47 @@ func TestCreateCanvasImageUpload_FullStoreAndNoBase(t *testing.T) {
 	assert.Equal(t, 8, store.Len(), "no entry is created without a public base")
 }
 
-func TestSetUploadBaseURL_TrimsTrailingSlash(t *testing.T) {
+func TestSetUploadBaseURL_KeepsSchemeAndHostOnly(t *testing.T) {
 	t.Cleanup(func() { SetUploadBaseURL("") })
 	SetUploadBaseURL(" https://h/mcp/ ")
-	assert.Equal(t, "https://h/mcp", currentUploadBaseURL())
+	assert.Equal(t, "https://h", currentUploadBaseURL())
+	SetUploadBaseURL("http://localhost:8080/some/other/path")
+	assert.Equal(t, "http://localhost:8080", currentUploadBaseURL())
+	SetUploadBaseURL("not a url")
+	assert.Empty(t, currentUploadBaseURL())
+}
+
+func TestAddCanvasImage_UploadIDFailureAfterTakeSaysUploadWasUsed(t *testing.T) {
+	const note = "This upload was used; call create_canvas_image_upload and PUT the file again."
+	run := func(t *testing.T, env *uploadEnv, src addCanvasImageInput) *mcp.CallToolResult {
+		t.Helper()
+		src.CanvasBoardID = canvasTestBoardID
+		res, _, _ := addCanvasImage(t.Context(), env.uploadFns(), src)
+		require.True(t, res.IsError)
+		return res
+	}
+	t.Run("app upload error", func(t *testing.T) {
+		env := newUploadEnv()
+		env.upErr = errors.New("415")
+		id := env.put(t, "user-1", canvasTestBoardID, []byte("x"))
+		assert.Contains(t, textOf(run(t, env, addCanvasImageInput{UploadID: sp(id)})), note)
+	})
+	t.Run("pixel size", func(t *testing.T) {
+		env := newUploadEnv()
+		env.asset.Width = 25000
+		id := env.put(t, "user-1", canvasTestBoardID, []byte("x"))
+		assert.Contains(t, textOf(run(t, env, addCanvasImageInput{UploadID: sp(id)})), note)
+	})
+	t.Run("emit", func(t *testing.T) {
+		env := newUploadEnv()
+		env.emitErr = errors.New("socket down")
+		id := env.put(t, "user-1", canvasTestBoardID, []byte("x"))
+		assert.Contains(t, textOf(run(t, env, addCanvasImageInput{UploadID: sp(id)})), note)
+	})
+	t.Run("take error stays ambiguous and other sources get no note", func(t *testing.T) {
+		env := newUploadEnv()
+		assert.NotContains(t, textOf(run(t, env, addCanvasImageInput{UploadID: sp("nope")})), note)
+		env.upErr = errors.New("415")
+		assert.NotContains(t, textOf(run(t, env, addCanvasImageInput{Base64: b64("x")})), note)
+	})
 }

@@ -34,7 +34,7 @@ func TestCreate_TokenIsRandomURLSafeAnd32Bytes(t *testing.T) {
 	assert.NotEqual(t, a, b)
 	assert.Len(t, a, 43, "32 bytes in unpadded base64url")
 	assert.Regexp(t, `^[A-Za-z0-9_-]+$`, a)
-	assert.Equal(t, c.t.Add(TTL), exp)
+	assert.Equal(t, c.t.Add(PendingTTL), exp)
 }
 
 func TestTake_HappyPathIsSingleUse(t *testing.T) {
@@ -99,11 +99,11 @@ func TestTTL_ExpiredEntryIsGoneForPutAndTake(t *testing.T) {
 func TestSweep_DeletesOnlyExpired(t *testing.T) {
 	s, c := newTestStore()
 	s.Create("u", "b")
-	c.t = c.t.Add(TTL / 2)
+	c.t = c.t.Add(PendingTTL / 2)
 	s.Create("u", "b")
 	assert.Equal(t, 2, s.Len())
 
-	c.t = c.t.Add(TTL / 2)
+	c.t = c.t.Add(PendingTTL / 2)
 	assert.Equal(t, 1, s.Sweep())
 	assert.Equal(t, 1, s.Len())
 }
@@ -163,23 +163,103 @@ func TestFinishPut_SizeCapAndEmpty(t *testing.T) {
 	assert.NoError(t, s.FinishPut(id, make([]byte, MaxBytes)), "exactly the cap is accepted")
 }
 
-func TestCreate_PendingCaps(t *testing.T) {
+func TestCreate_FifthUserIsNotLockedOutByEmptyPendingEntries(t *testing.T) {
+	s, _ := newTestStore()
+	for u := 0; u < 4; u++ {
+		for i := 0; i < MaxPerUser; i++ {
+			_, _, err := s.Create(fmt.Sprintf("user-%d", u), "b")
+			require.NoError(t, err)
+		}
+	}
+	_, _, err := s.Create("user-5", "b")
+	assert.NoError(t, err, "pending entries hold no bytes and must not use up the shared budget")
+}
+
+func TestCreate_EntryCapBoundsTheMap(t *testing.T) {
+	s, _ := newTestStore()
+	for i := 0; s.Len() < MaxEntries; i++ {
+		_, _, err := s.Create(fmt.Sprintf("user-%d", i), "b")
+		require.NoError(t, err)
+	}
+	_, _, err := s.Create("fresh", "b")
+	assert.ErrorIs(t, err, ErrFull)
+}
+
+func TestCreate_PerUserCap(t *testing.T) {
 	s, c := newTestStore()
 	for i := 0; i < MaxPerUser; i++ {
 		_, _, err := s.Create("u", "b")
 		require.NoError(t, err)
 	}
 	_, _, err := s.Create("u", "b")
-	assert.ErrorIs(t, err, ErrFull, "per-user cap")
+	assert.ErrorIs(t, err, ErrFull)
 
-	for i := 0; s.Len() < MaxPending; i++ {
-		_, _, err := s.Create(fmt.Sprintf("user-%d", i), "b")
-		require.NoError(t, err)
-	}
-	_, _, err = s.Create("fresh", "b")
-	assert.ErrorIs(t, err, ErrFull, "global cap")
-
-	c.t = c.t.Add(TTL)
-	_, _, err = s.Create("fresh", "b")
+	c.t = c.t.Add(PendingTTL)
+	_, _, err = s.Create("u", "b")
 	assert.NoError(t, err, "expired entries free their slots")
+}
+
+func TestBudget_ReceivingEntriesCountMaxBytesAndRefuseWhenFull(t *testing.T) {
+	s, _ := newTestStore()
+	slots := ByteBudget / MaxBytes
+	var ids []string
+	for i := 0; i < slots+1; i++ {
+		id, _, err := s.Create(fmt.Sprintf("user-%d", i), "b")
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+	for i := 0; i < slots; i++ {
+		require.NoError(t, s.BeginPut(ids[i]))
+	}
+	assert.ErrorIs(t, s.BeginPut(ids[slots]), ErrBudget)
+
+	require.NoError(t, s.FinishPut(ids[0], []byte("tiny")))
+	assert.ErrorIs(t, s.BeginPut(ids[slots]), ErrBudget, "one tiny file leaves less than MaxBytes free")
+	require.NoError(t, s.FinishPut(ids[1], []byte("tiny")))
+	assert.NoError(t, s.BeginPut(ids[slots]), "ready entries count their real size, which frees budget")
+	assert.ErrorIs(t, s.BeginPut(ids[0]), ErrAlreadyPut)
+}
+
+func TestBudget_ReadyEntriesCountTheirLength(t *testing.T) {
+	s, _ := newTestStore()
+	slots := ByteBudget / MaxBytes
+	for i := 0; i < slots; i++ {
+		id, _, err := s.Create(fmt.Sprintf("user-%d", i), "b")
+		require.NoError(t, err)
+		putBytes(t, s, id, make([]byte, MaxBytes))
+	}
+	id, _, _ := s.Create("next", "b")
+	assert.ErrorIs(t, s.BeginPut(id), ErrBudget)
+}
+
+func TestPendingTTL_UnputEntryExpiresAfterTwoMinutes(t *testing.T) {
+	s, c := newTestStore()
+	id, exp, err := s.Create("u", "b")
+	require.NoError(t, err)
+	assert.Equal(t, c.t.Add(PendingTTL), exp)
+	assert.Equal(t, 2*time.Minute, PendingTTL)
+
+	c.t = c.t.Add(PendingTTL - time.Second)
+	require.NoError(t, s.BeginPut(id))
+	s.AbortPut(id)
+
+	c.t = c.t.Add(time.Second)
+	assert.ErrorIs(t, s.BeginPut(id), ErrNotFound, "an aborted PUT does not extend the pending window")
+}
+
+func TestPendingTTL_PutStartsTheReadyWindow(t *testing.T) {
+	s, c := newTestStore()
+	id, _, _ := s.Create("u", "b")
+	c.t = c.t.Add(PendingTTL - time.Second)
+	putBytes(t, s, id, []byte("x"))
+
+	c.t = c.t.Add(TTL - time.Second)
+	_, err := s.Take(id, "u", "b")
+	assert.NoError(t, err, "TTL counts from the PUT")
+
+	id2, _, _ := s.Create("u", "b")
+	putBytes(t, s, id2, []byte("x"))
+	c.t = c.t.Add(TTL)
+	_, err = s.Take(id2, "u", "b")
+	assert.ErrorIs(t, err, ErrNotFound)
 }

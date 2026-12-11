@@ -10,6 +10,8 @@ package tools
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -25,13 +27,22 @@ var (
 	uploadBaseURL string
 )
 
-// SetUploadBaseURL sets the public base of the upload route. Pass the
-// canonical MCP resource URI (MCP_RESOURCE_URI, e.g. https://host/mcp): the
-// upload URL is that value + "/uploads/" + id.
+// UploadsRoutePrefix is the path the server mounts the upload handler on. The
+// upload URL is the public origin + this prefix + the id, whatever path the
+// resource URI carries.
+const UploadsRoutePrefix = "/mcp/uploads/"
+
+// SetUploadBaseURL sets the public origin of the upload route from the
+// canonical MCP resource URI (MCP_RESOURCE_URI, e.g. https://host/mcp): only its
+// scheme and host are kept. A value with no scheme or host leaves the origin
+// empty, and create_canvas_image_upload then reports the missing address.
 func SetUploadBaseURL(resourceURI string) {
 	uploadBaseMu.Lock()
 	defer uploadBaseMu.Unlock()
-	uploadBaseURL = strings.TrimRight(strings.TrimSpace(resourceURI), "/")
+	uploadBaseURL = ""
+	if u, err := url.Parse(strings.TrimSpace(resourceURI)); err == nil && u.Scheme != "" && u.Host != "" {
+		uploadBaseURL = u.Scheme + "://" + u.Host
+	}
 }
 
 func currentUploadBaseURL() string {
@@ -65,6 +76,25 @@ func prodCanvasImageUploadFns() canvasImageUploadFns {
 	}
 }
 
+// uploadCreateError maps a store refusal at create time to a tool error.
+func uploadCreateError(err error) (*mcp.CallToolResult, any, error) {
+	if errors.Is(err, uploadstore.ErrFull) {
+		return validationError(fmt.Sprintf(
+			"Too many uploads are waiting. Finish them, or wait: an upload that has no file expires after %s, one that has a file after %s. Then retry.",
+			minutesText(uploadstore.PendingTTL), minutesText(uploadstore.TTL)), "canvasBoardId")
+	}
+	return fail(err)
+}
+
+// minutesText writes d as a count of minutes, for example "2 minutes".
+func minutesText(d time.Duration) string {
+	n := int(d / time.Minute)
+	if n == 1 {
+		return "1 minute"
+	}
+	return fmt.Sprintf("%d minutes", n)
+}
+
 func createCanvasImageUpload(ctx context.Context, fns canvasImageUploadFns, in createCanvasImageUploadInput) (*mcp.CallToolResult, any, error) {
 	userID, err := fns.authorize(ctx, in.CanvasBoardID)
 	if err != nil {
@@ -76,15 +106,11 @@ func createCanvasImageUpload(ctx context.Context, fns canvasImageUploadFns, in c
 	}
 	id, expires, err := fns.create(userID, in.CanvasBoardID)
 	if err != nil {
-		if errors.Is(err, uploadstore.ErrFull) {
-			return mcpError(mcperr.ValidationError,
-				"Too many uploads are waiting. Finish or wait out the pending ones (10 minutes), then retry.")
-		}
-		return fail(err)
+		return uploadCreateError(err)
 	}
 	return success(canvasImageUploadResult{
 		UploadID:  id,
-		UploadURL: base + "/uploads/" + id,
+		UploadURL: base + UploadsRoutePrefix + id,
 		ExpiresAt: expires.UTC().Format(time.RFC3339),
 	})
 }

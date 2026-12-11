@@ -8,15 +8,25 @@
 // The store is in memory and local to one MCP process. A restart drops every
 // pending upload; the client creates a new one.
 //
-// Each entry is bound to one user and one board, lives for TTL, accepts one
-// PUT and is taken at most once. The id is a 32-byte random value, which is
-// the capability for the PUT route: knowing it is the only credential there.
+// Each entry is bound to one user and one board and is taken at most once. The
+// id is a 32-byte random value, which is the capability for the PUT route:
+// knowing it is the only credential there.
 //
-// Memory bound: at most MaxPending entries exist at once, at most MaxPerUser of
-// them per user, and each holds at most MaxBytes. Worst case is therefore
-// MaxPending x MaxBytes (320 MiB). Create and Sweep delete every expired
-// entry, and a lookup deletes the expired entry it names. The server runs Sweep
-// on a timer.
+// Lifetime: an entry that has not been PUT lives PendingTTL from creation. A
+// PUT that starts claims the entry and restarts its clock: from then on it
+// lives TTL from the start of that PUT. A PUT that fails returns the entry to
+// its original pending expiry.
+//
+// Memory bound: pending entries hold no bytes, so they count against two
+// count caps only: MaxPerUser per user and MaxEntries overall, which bounds the
+// map. Bytes are bounded by ByteBudget: an entry that is receiving a body
+// counts MaxBytes, a ready entry counts len(data), and BeginPut refuses with
+// ErrBudget when the claim would pass the budget. The stored bytes therefore
+// never pass ByteBudget. A body of unknown length is read with growth, which
+// can hold about twice its size in memory while it is read, so the transient
+// peak is up to 2 x ByteBudget. Create and Sweep delete every expired entry,
+// and a lookup deletes the expired entry it names. The server runs Sweep on a
+// timer.
 package uploadstore
 
 import (
@@ -31,12 +41,18 @@ import (
 )
 
 const (
-	// TTL is how long an entry lives from creation, whether or not it holds bytes.
+	// PendingTTL is how long an entry lives from creation while no PUT has
+	// started. It is short because the client PUTs right after create.
+	PendingTTL = 2 * time.Minute
+	// TTL is how long an entry lives from the start of its PUT.
 	TTL = 10 * time.Minute
 	// MaxBytes is the largest upload; it mirrors the app's 10 MiB image cap.
 	MaxBytes = imagefetch.MaxBytes
-	// MaxPending caps the entries held at once, across all users.
-	MaxPending = 32
+	// ByteBudget caps the bytes held, or being received, across all users.
+	ByteBudget = 12 * MaxBytes
+	// MaxEntries caps the entries held at once, across all users. It bounds
+	// the map; bytes are bounded by ByteBudget.
+	MaxEntries = 256
 	// MaxPerUser caps the entries one user holds at once.
 	MaxPerUser = 8
 )
@@ -54,8 +70,10 @@ var (
 	ErrTooLarge = errors.New("upload too large")
 	// ErrEmpty: the file has no bytes.
 	ErrEmpty = errors.New("upload is empty")
-	// ErrFull: the store is at MaxPending, or the user is at MaxPerUser.
+	// ErrFull: the store is at MaxEntries, or the user is at MaxPerUser.
 	ErrFull = errors.New("too many pending uploads")
+	// ErrBudget: the files held and being received leave no room under ByteBudget.
+	ErrBudget = errors.New("upload memory is full")
 )
 
 type state int
@@ -69,6 +87,7 @@ const (
 type entry struct {
 	userID, boardID string
 	expires         time.Time
+	pendingExpires  time.Time // expiry while no PUT holds the entry
 	state           state
 	data            []byte
 }
@@ -129,7 +148,7 @@ func (s *Store) Create(userID, boardID string) (string, time.Time, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sweepLocked()
-	if len(s.entries) >= MaxPending {
+	if len(s.entries) >= MaxEntries {
 		return "", time.Time{}, ErrFull
 	}
 	owned := 0
@@ -141,8 +160,8 @@ func (s *Store) Create(userID, boardID string) (string, time.Time, error) {
 	if owned >= MaxPerUser {
 		return "", time.Time{}, ErrFull
 	}
-	expires := s.now().Add(TTL)
-	s.entries[id] = &entry{userID: userID, boardID: boardID, expires: expires}
+	expires := s.now().Add(PendingTTL)
+	s.entries[id] = &entry{userID: userID, boardID: boardID, expires: expires, pendingExpires: expires}
 	return id, expires, nil
 }
 
@@ -159,9 +178,31 @@ func (s *Store) lookupLocked(id string) (*entry, bool) {
 	return e, true
 }
 
+// bytesLocked returns the bytes held or reserved: MaxBytes for each receiving
+// entry and len(data) for each ready one. The caller holds s.mu.
+func (s *Store) bytesLocked() int {
+	total := 0
+	for _, e := range s.entries {
+		switch e.state {
+		case stateReceiving:
+			total += MaxBytes
+		case stateReady:
+			total += len(e.data)
+		}
+	}
+	return total
+}
+
+// release returns a receiving entry to pending, with its pending expiry.
+func (e *entry) release() {
+	e.state = statePending
+	e.expires = e.pendingExpires
+}
+
 // BeginPut claims the entry for one PUT, before the body is read, so a second
 // PUT to the same id is refused with ErrAlreadyPut while the first is running.
-// Call FinishPut or AbortPut afterwards.
+// It returns ErrBudget, and leaves the entry pending, when MaxBytes more would
+// pass ByteBudget. Call FinishPut or AbortPut afterwards.
 func (s *Store) BeginPut(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -172,7 +213,11 @@ func (s *Store) BeginPut(id string) error {
 	if e.state != statePending {
 		return ErrAlreadyPut
 	}
+	if s.bytesLocked()+MaxBytes > ByteBudget {
+		return ErrBudget
+	}
 	e.state = stateReceiving
+	e.expires = s.now().Add(TTL)
 	return nil
 }
 
@@ -181,7 +226,7 @@ func (s *Store) AbortPut(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e, ok := s.lookupLocked(id); ok && e.state == stateReceiving {
-		e.state = statePending
+		e.release()
 	}
 }
 
@@ -199,11 +244,11 @@ func (s *Store) FinishPut(id string, data []byte) error {
 		return ErrAlreadyPut
 	}
 	if len(data) == 0 {
-		e.state = statePending
+		e.release()
 		return ErrEmpty
 	}
 	if len(data) > MaxBytes {
-		e.state = statePending
+		e.release()
 		return ErrTooLarge
 	}
 	e.data = data
