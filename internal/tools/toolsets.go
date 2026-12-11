@@ -66,17 +66,18 @@ var toolToolset = map[string]Toolset{
 	"get_board_image":        ToolsetER,
 
 	// canvas: freeform canvas boards.
-	"get_canvas_board":        ToolsetCanvas,
-	"get_canvas_summary":      ToolsetCanvas,
-	"create_canvas_element":   ToolsetCanvas,
-	"update_canvas_element":   ToolsetCanvas,
-	"delete_canvas_element":   ToolsetCanvas,
-	"create_canvas_connector": ToolsetCanvas,
-	"update_canvas_connector": ToolsetCanvas,
-	"create_canvas_table":     ToolsetCanvas,
-	"edit_canvas_table":       ToolsetCanvas,
-	"get_canvas_board_image":  ToolsetCanvas,
-	"add_canvas_image":        ToolsetCanvas,
+	"get_canvas_board":           ToolsetCanvas,
+	"get_canvas_summary":         ToolsetCanvas,
+	"create_canvas_element":      ToolsetCanvas,
+	"update_canvas_element":      ToolsetCanvas,
+	"delete_canvas_element":      ToolsetCanvas,
+	"create_canvas_connector":    ToolsetCanvas,
+	"update_canvas_connector":    ToolsetCanvas,
+	"create_canvas_table":        ToolsetCanvas,
+	"edit_canvas_table":          ToolsetCanvas,
+	"get_canvas_board_image":     ToolsetCanvas,
+	"add_canvas_image":           ToolsetCanvas,
+	"create_canvas_image_upload": ToolsetCanvas,
 
 	// manage: lifecycle of projects, folders and boards.
 	"create_project":      ToolsetManage,
@@ -110,6 +111,7 @@ func RegisterAll(s *mcp.Server) {
 	RegisterCanvasConnectorTools(s)
 	RegisterCanvasTableTools(s)
 	RegisterCanvasImageTools(s)
+	RegisterCanvasImageUploadTools(s)
 	RegisterCanvasBoardTools(s)
 	RegisterProjectTools(s)
 	RegisterFolderTools(s)

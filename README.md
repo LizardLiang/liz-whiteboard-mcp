@@ -16,7 +16,7 @@ This is the **AI integration layer** for [liz-whiteboard](https://github.com/Liz
 ## Table of contents
 
 - [What it does](#what-it-does)
-- [The 55 MCP tools](#the-55-mcp-tools)
+- [The 56 MCP tools](#the-56-mcp-tools)
 - [Toolsets and token cost](#toolsets-and-token-cost)
 - [How it works](#how-it-works)
 - [How to install & run](#how-to-install--run)
@@ -41,7 +41,7 @@ Exposes the liz-whiteboard ER diagram as **MCP tools** so an LLM agent can:
 
 Reads go straight to the app's SQLite database; writes are sent to the live collaboration server over Socket.IO and broadcast to every connected user in real time. Every request is scoped to the authenticated user (project-membership checks).
 
-## The 55 MCP tools
+## The 56 MCP tools
 
 | Group | Tools |
 |---|---|
@@ -59,7 +59,7 @@ Reads go straight to the app's SQLite database; writes are sent to the live coll
 | Canvas elements | `create_canvas_element`, `update_canvas_element`, `delete_canvas_element` |
 | Canvas connectors | `create_canvas_connector`, `update_canvas_connector` |
 | Canvas tables | `create_canvas_table`, `edit_canvas_table` |
-| Canvas images | `add_canvas_image` |
+| Canvas images | `create_canvas_image_upload`, `add_canvas_image` |
 | Canvas boards | `create_canvas_board`, `update_canvas_board`, `delete_canvas_board` |
 | Projects | `create_project`, `update_project`, `delete_project` |
 | Folders | `create_folder`, `update_folder`, `delete_folder` |
@@ -97,7 +97,7 @@ Every session receives the tool list before it does any work, so the list is the
 |---|---|
 | `core` (always on) | `list_projects`, `get_project_tree`, `list_folders`, `list_whiteboards`, `list_canvas_boards`, `get_tool_guide` |
 | `er` | ER whiteboard reads and writes: tables, columns, relationships, positions, areas, references, DDL, `batch_schema_update`, `get_board_image` |
-| `canvas` | `get_canvas_board`, `get_canvas_summary`, elements, connectors, canvas tables, `add_canvas_image`, `get_canvas_board_image` |
+| `canvas` | `get_canvas_board`, `get_canvas_summary`, elements, connectors, canvas tables, `create_canvas_image_upload`, `add_canvas_image`, `get_canvas_board_image` |
 | `manage` | create, update and delete for projects, folders, whiteboards and canvas boards |
 
 Claude Desktop custom connectors cannot send this header (custom header names need Anthropic approval), so Desktop always gets all tools. A proxy that strips the header also gives all tools.
@@ -108,10 +108,10 @@ Size of `tools/list` (JSON characters; `TestToolsListBudgets` pins the limits):
 
 | Header | Tools | Before | After |
 |---|---|---|---|
-| none or `all` | 55 | 45,023 | 28,789 |
+| none or `all` | 56 | 45,023 | 30,372 |
 | `core` | 6 | 1,867 | 1,668 |
 | `er` | 32 | 20,436 | 14,156 |
-| `canvas` | 17 | 18,065 | 11,355 |
+| `canvas` | 18 | 18,065 | 12,938 |
 | `manage` | 18 | 10,256 | 6,614 |
 
 "Before" is the same tools at commit `bcf4e70`, before slimming. Before the header existed, every client received 45,023 characters whatever it needed. A new tool must be tagged in `internal/tools/toolsets.go`; `TestEveryToolHasOneToolset` fails otherwise.
@@ -143,7 +143,7 @@ Canvas tables have two tools. `create_canvas_table` takes `rows`, `columns` (at 
 
 Board lifecycle takes a different transport from element writes. `create_canvas_board`, `update_canvas_board`, and `delete_canvas_board` call the app's `POST /api/canvas-boards` route over HTTP (set `LIZ_CANVAS_BOARD_API_URL`), authenticated with the same collaboration JWT the socket path uses. Element writes stay on Socket.IO because open clients must re-render live; board creation has no co-viewing client to broadcast to. One consequence: `update_canvas_board` can move a board into a folder but cannot move it back to the project root, because an omitted `folderId` means "leave it where it is".
 
-`add_canvas_image` adds a PNG, JPEG, WebP or GIF from a `url` or from `base64` (raw, or a `data:image/...;base64,` URL), at most 10 MB. The server fetches a `url` itself, behind an SSRF guard: only `http` and `https`, at most 3 redirects, 20 seconds, and a refusal at dial time of loopback, private, link-local, CGNAT and other internal addresses (so DNS rebinding cannot get past it). The bytes then go to the app's `POST /api/canvas-assets` route with the collaboration JWT, and the app re-draws the image so only pixels are stored. `width` sets the element width and the height follows the image aspect; without it the element has the natural size, scaled down so the longest side is at most 800. `update_canvas_element` can move or resize an image but does not keep its aspect.
+`add_canvas_image` adds a PNG, JPEG, WebP or GIF from a `url`, from `base64` (raw, or a `data:image/...;base64,` URL), or from a local file through an `uploadId`, at most 10 MB. The `uploadId` path keeps the file bytes out of the model: (1) `create_canvas_image_upload {canvasBoardId}` checks the EDITOR role and returns `uploadId`, `uploadUrl` (`<scheme>://<host of MCP_RESOURCE_URI>/mcp/uploads/<token>`) and `expiresAt`; (2) the client runs `curl -T image.webp <uploadUrl>` (a `PUT`, no OAuth, the token in the URL is the credential); (3) `add_canvas_image` with the `uploadId` takes the file. A token is 32 random bytes, bound to the user and board, accepts one `PUT` and is used once. An upload with no file expires after 2 minutes; once the `PUT` starts, the file stays for 10 minutes from the start of that `PUT`. The server keeps files in memory under a 120 MiB byte budget: a `PUT` in progress counts 10 MiB and a stored file counts its size, and a `PUT` that would pass the budget gets `503`. Entries with no file hold no bytes, so they count only against 8 per user and 256 overall. Reading a body of unknown length can briefly use about twice its size, so peak memory is up to about 240 MiB. A restart drops pending uploads. Never log or share the `uploadUrl`. The server fetches a `url` itself, behind an SSRF guard: only `http` and `https`, at most 3 redirects, 20 seconds, and a refusal at dial time of loopback, private, link-local, CGNAT and other internal addresses (so DNS rebinding cannot get past it). The bytes then go to the app's `POST /api/canvas-assets` route with the collaboration JWT, and the app re-draws the image so only pixels are stored. `width` sets the element width and the height follows the image aspect; without it the element has the natural size, scaled down so the longest side is at most 800. `update_canvas_element` can move or resize an image but does not keep its aspect.
 
 Server-owned fields are never accepted from a caller. The collaboration server assigns each element's `id`, computes `zIndex` as `MAX(zIndex) + 1` on create, and forces `rotation` to 0. Use `update_canvas_element`'s `zIndex` argument (range -1,000,000 to 1,000,000) to restack an element; there is no separate bring-to-front tool. Every canvas write requires the EDITOR role or higher, checked here and again by the collaboration server.
 
