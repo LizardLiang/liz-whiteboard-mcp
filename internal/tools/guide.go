@@ -57,6 +57,16 @@ var toolGuides = map[string]string{
 		"- Each upload takes one file and is used once. Each user can hold 8 uploads at once; finish them or let them expire if the server refuses a new one.\n" +
 		"- Formats and limits are those of add_canvas_image.",
 
+	"issue_add": "Issue boards track work as issues. Tools: list_issue_boards, create_issue_board, issue_add, issue_list, issue_update, issue_complete, issue_delete, issue_states, issue_labels.\n" +
+		"- Identity: a person says SIP-01, the app keys the issue by uuid. Every issue in a result has ref \"SIP-01 (uuid)\". Tools that target one issue take issueId (uuid) or code (SIP-01, case and zero padding ignored). A code also needs boardId or projectId, because codes are unique per project only. Writes resolve to the uuid first.\n" +
+		"- Read one issue with issue_list {issueId} or {code, boardId}. The list form (boardId, optional tab all/active/done/ai, state, label, parent, limit, offset) leaves out the notes.\n" +
+		"- issue_add: state is a state name or id (default: the board's default state). labels are names; a name the board lacks is created. parent is an issue id or code on the same board. priority 0 none, 1 urgent, 2 high, 3 medium, 4 low. Dates are YYYY-MM-DD; dueDate is not before startDate. Issues made here are marked as AI; sourceLabel names the agent.\n" +
+		"- issue_update: send only the fields to change. An empty string clears milestone, startDate, dueDate and parent. labels replaces the whole list. Pass expectedRevision (the revision from a read) to refuse the write when someone else edited first.\n" +
+		"- issue_complete moves the issue into the board's completed state. issue_delete needs confirmTitle, the exact title; sub-issues become top-level.\n" +
+		"- issue_states and issue_labels take an action: list, create, rename, delete. Deleting a state that holds issues needs reassignTo. The default and completed states cannot be deleted. Deleting a label that issues carry needs reassignTo or force.\n" +
+		"- create_issue_board: key is 2-5 letters or digits starting with a letter, unique in the project. Without it the key is the first 3 letters of the name. Codes widen with the board: SIP-01 to SIP-99, then SIP-001.\n" +
+		"- Roles: VIEWER reads, EDITOR writes.",
+
 	"create_canvas_connector": "A connector joins two ends. Each end is EITHER attached to an element (sourceElementId, targetElementId) OR pinned to a free board coordinate (sourcePoint, targetPoint). Supply exactly one form per end.\n" +
 		"- A connector cannot join an element to itself.\n" +
 		"- routing is straight, elbow, or curved. curvature (-2 to 2) adds an optional bow.\n" +

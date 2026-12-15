@@ -16,7 +16,7 @@ This is the **AI integration layer** for [liz-whiteboard](https://github.com/Liz
 ## Table of contents
 
 - [What it does](#what-it-does)
-- [The 56 MCP tools](#the-56-mcp-tools)
+- [The 65 MCP tools](#the-65-mcp-tools)
 - [Toolsets and token cost](#toolsets-and-token-cost)
 - [How it works](#how-it-works)
 - [How to install & run](#how-to-install--run)
@@ -41,7 +41,7 @@ Exposes the liz-whiteboard ER diagram as **MCP tools** so an LLM agent can:
 
 Reads go straight to the app's SQLite database; writes are sent to the live collaboration server over Socket.IO and broadcast to every connected user in real time. Every request is scoped to the authenticated user (project-membership checks).
 
-## The 56 MCP tools
+## The 65 MCP tools
 
 | Group | Tools |
 |---|---|
@@ -66,6 +66,7 @@ Reads go straight to the app's SQLite database; writes are sent to the live coll
 | Whiteboards | `create_whiteboard`, `update_whiteboard`, `delete_whiteboard` |
 | Table references | `create_table_reference`, `update_table_reference`, `delete_table_reference`, `list_table_references` |
 | Board images | `get_board_image`, `get_canvas_board_image` |
+| Issue boards | `list_issue_boards`, `create_issue_board`, `issue_add`, `issue_list`, `issue_update`, `issue_complete`, `issue_delete`, `issue_states`, `issue_labels` |
 
 ### Board images
 
@@ -91,7 +92,7 @@ Access needs the VIEWER role. The server asks the app for a render token (`POST 
 
 Every session receives the tool list before it does any work, so the list is the fixed cost of a connection. Two measures keep it small.
 
-**Pick toolsets with a header.** Send `X-Liz-Toolsets` on the MCP requests. The value is a comma list of `er`, `canvas`, `manage`, or `all`. No header, an empty value, or `all` gives every tool, so existing client configs keep working. The choice is fixed when the session starts. An unknown name returns HTTP 400 and lists the valid names. The URL does not change, so the OAuth audience is the same.
+**Pick toolsets with a header.** Send `X-Liz-Toolsets` on the MCP requests. The value is a comma list of `er`, `canvas`, `manage`, `issues`, or `all`. No header, an empty value, or `all` gives every tool, so existing client configs keep working. The choice is fixed when the session starts. An unknown name returns HTTP 400 and lists the valid names. The URL does not change, so the OAuth audience is the same.
 
 | Toolset | Tools |
 |---|---|
@@ -99,6 +100,7 @@ Every session receives the tool list before it does any work, so the list is the
 | `er` | ER whiteboard reads and writes: tables, columns, relationships, positions, areas, references, DDL, `batch_schema_update`, `get_board_image` |
 | `canvas` | `get_canvas_board`, `get_canvas_summary`, elements, connectors, canvas tables, `create_canvas_image_upload`, `add_canvas_image`, `get_canvas_board_image` |
 | `manage` | create, update and delete for projects, folders, whiteboards and canvas boards |
+| `issues` | issue boards, issues, states and labels (see [Issue boards](#issue-boards)) |
 
 Claude Desktop custom connectors cannot send this header (custom header names need Anthropic approval), so Desktop always gets all tools. A proxy that strips the header also gives all tools.
 
@@ -108,13 +110,20 @@ Size of `tools/list` (JSON characters; `TestToolsListBudgets` pins the limits):
 
 | Header | Tools | Before | After |
 |---|---|---|---|
-| none or `all` | 56 | 45,023 | 30,372 |
+| none or `all` | 65 | 45,023 (56 tools) | 37,990 |
 | `core` | 6 | 1,867 | 1,668 |
 | `er` | 32 | 20,436 | 14,156 |
 | `canvas` | 18 | 18,065 | 12,938 |
 | `manage` | 18 | 10,256 | 6,614 |
+| `issues` | 15 | n/a (new) | 9,286 |
 
 "Before" is the same tools at commit `bcf4e70`, before slimming. Before the header existed, every client received 45,023 characters whatever it needed. A new tool must be tagged in `internal/tools/toolsets.go`; `TestEveryToolHasOneToolset` fails otherwise.
+
+### Issue boards
+
+The issues toolset manages issue boards (a third board kind beside ER whiteboards and canvas boards): list_issue_boards, create_issue_board, issue_add, issue_list, issue_update, issue_complete, issue_delete, issue_states, issue_labels. Every call goes to the app's POST /api/issue-boards route (set LIZ_ISSUE_BOARD_API_URL) with the collaboration JWT, and the route checks the caller's project role (VIEWER reads, EDITOR writes). The MCP side keeps no copy of the issue tables, so these tools need the app running.
+
+A person says SIP-01; the app keys the issue by uuid. Every issue in a result has ef "SIP-01 (uuid)". Tools that target one issue take issueId (the uuid) or code; a code also needs oardId or projectId. `create_issue_board` takes an optional key (2-5 letters or digits, unique in the project) and prefills it from the name when absent. Issues made through these tools are marked as AI. get_tool_guide {tool: "issue_add"} has the full rules.
 
 ### Cross-file table references
 
@@ -273,6 +282,7 @@ No API keys or copied cookies required.
 | `LIZ_SOCKET_URL` | Collaboration Socket.IO server URL (write path), e.g. `ws://localhost:3010`. |
 | `MCP_CLIENT_ID` / `MCP_CLIENT_SECRET` | Confidential-client credentials used to mint collaboration tokens from the AS (`MCP_CLIENT_ID` defaults to `mcp-server`). |
 | `COLLAB_TOKEN_URL` / `COLLAB_RESOURCE_URI` | AS collab-token endpoint and the collaboration token audience. |
+| `LIZ_ISSUE_BOARD_API_URL` | App route for the issue board tools (default `http://localhost:3000/api/issue-boards`). |
 | `LIZ_CANVAS_BOARD_API_URL` | App route for canvas board create / rename / delete (default `http://localhost:3000/api/canvas-boards`). Only the three `*_canvas_board` tools use it. |
 | `LIZ_CANVAS_ASSET_API_URL` | App route for canvas image upload (default `http://localhost:3000/api/canvas-assets`). Only `add_canvas_image` uses it. The app must carry the Bearer upload; deploy the app before this server. |
 | `LIZ_IMAGE_FETCH_ALLOW_PRIVATE` | Set to `1` to let `add_canvas_image` fetch a `url` from private, loopback or link-local addresses. Off by default; only the e2e compose override sets it. Never set it in production. |

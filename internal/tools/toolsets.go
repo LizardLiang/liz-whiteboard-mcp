@@ -17,10 +17,11 @@ const (
 	ToolsetER     Toolset = "er"
 	ToolsetCanvas Toolset = "canvas"
 	ToolsetManage Toolset = "manage"
+	ToolsetIssues Toolset = "issues"
 )
 
 // SelectableToolsets are the names a client may put in the header, in a stable order.
-var SelectableToolsets = []Toolset{ToolsetER, ToolsetCanvas, ToolsetManage}
+var SelectableToolsets = []Toolset{ToolsetER, ToolsetCanvas, ToolsetManage, ToolsetIssues}
 
 // ToolsetHeader is the request header that selects toolsets.
 const ToolsetHeader = "X-Liz-Toolsets"
@@ -92,6 +93,17 @@ var toolToolset = map[string]Toolset{
 	"create_canvas_board": ToolsetManage,
 	"update_canvas_board": ToolsetManage,
 	"delete_canvas_board": ToolsetManage,
+
+	// issues: issue boards, issues, states and labels.
+	"list_issue_boards":  ToolsetIssues,
+	"create_issue_board": ToolsetIssues,
+	"issue_add":          ToolsetIssues,
+	"issue_list":         ToolsetIssues,
+	"issue_update":       ToolsetIssues,
+	"issue_complete":     ToolsetIssues,
+	"issue_delete":       ToolsetIssues,
+	"issue_states":       ToolsetIssues,
+	"issue_labels":       ToolsetIssues,
 }
 
 // RegisterAll registers every tool on s.
@@ -118,6 +130,7 @@ func RegisterAll(s *mcp.Server) {
 	RegisterWhiteboardTools(s)
 	RegisterTableReferenceTools(s)
 	RegisterBoardImageTools(s)
+	RegisterIssueTools(s)
 	RegisterGuideTools(s)
 }
 

@@ -59,19 +59,19 @@ func TestEveryToolHasOneToolset(t *testing.T) {
 }
 
 func TestParseToolsets(t *testing.T) {
-	assert.Equal(t, "canvas,er,manage", mustParse(t, "").Key())
-	assert.Equal(t, "canvas,er,manage", mustParse(t, " , ").Key())
-	assert.Equal(t, "canvas,er,manage", mustParse(t, "all").Key())
+	assert.Equal(t, "canvas,er,issues,manage", mustParse(t, "").Key())
+	assert.Equal(t, "canvas,er,issues,manage", mustParse(t, " , ").Key())
+	assert.Equal(t, "canvas,er,issues,manage", mustParse(t, "all").Key())
 	assert.Equal(t, "canvas", mustParse(t, "canvas").Key())
 	assert.Equal(t, "canvas,er", mustParse(t, " ER , Canvas, er").Key())
 	assert.Equal(t, "", mustParse(t, "core").Key())
-	assert.Equal(t, "canvas,er,manage", mustParse(t, "core, all").Key())
+	assert.Equal(t, "canvas,er,issues,manage", mustParse(t, "core, all").Key())
 
 	for _, bad := range []string{"canvas,nope", "all,nope", "nope,all"} {
 		_, err := tools.ParseToolsets(bad)
 		require.Error(t, err, "header %q", bad)
 		assert.Contains(t, err.Error(), `"nope"`)
-		assert.Contains(t, err.Error(), "all, core, er, canvas, manage")
+		assert.Contains(t, err.Error(), "all, core, er, canvas, manage, issues")
 	}
 }
 
@@ -162,11 +162,12 @@ func TestToolsListBudgets(t *testing.T) {
 		header string
 		budget int
 	}{
-		{"all", 32000},
+		{"all", 39000},
 		{"core", 2000},
 		{"er", 15000},
 		{"canvas", 14000},
 		{"manage", 8000},
+		{"issues", 10000},
 	}
 	for _, c := range cases {
 		list := listTools(t, mustParse(t, c.header))

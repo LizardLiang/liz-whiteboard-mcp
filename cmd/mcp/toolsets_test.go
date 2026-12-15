@@ -87,7 +87,7 @@ func TestToolsetServersCachePerSet(t *testing.T) {
 func TestToolsetServersConcurrent(t *testing.T) {
 	c := newToolsetServers()
 	headers := []string{"", "er", "canvas", "manage", "er,canvas", "er,manage", "canvas,manage", "core"}
-	assert.Len(t, c.servers, 8)
+	assert.Len(t, c.servers, 16)
 	want := make([]*mcp.Server, len(headers))
 	for i, h := range headers {
 		set, err := tools.ParseToolsets(h)
@@ -117,7 +117,7 @@ func TestToolsetServersConcurrent(t *testing.T) {
 func TestEveryPrebuiltServerRecoversPanics(t *testing.T) {
 	ctx := context.Background()
 	c := newToolsetServers()
-	require.Len(t, c.servers, 8)
+	require.Len(t, c.servers, 16)
 	for key, server := range c.servers {
 		mcp.AddTool(server, &mcp.Tool{Name: "panic_probe", Description: "panics"},
 			func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
