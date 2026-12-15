@@ -11,6 +11,7 @@ name: liz-whiteboard-stack
 
 services:
   app: # liz-whiteboard: web UI + OAuth Authorization Server + collaboration Socket.IO
+    restart: unless-stopped
     build:
       context: ../liz-whiteboard
     environment:
@@ -46,6 +47,7 @@ services:
       retries: 30
 
   mcp: # liz-whiteboard-mcp: OAuth Resource Server (this repo)
+    restart: unless-stopped
     build:
       context: .
     environment:
@@ -79,6 +81,7 @@ services:
       - "3011"
 
   renderer: # headless Chromium + CJK fonts; screenshots the app's /render pages for the MCP image tools
+    restart: unless-stopped
     build:
       context: ./deploy/renderer
     shm_size: 1gb # Chromium needs more than Docker's 64MB /dev/shm for large pages
@@ -86,6 +89,7 @@ services:
       - "9222"  # DevTools: compose network only, never published
 
   proxy: # single public origin
+    restart: unless-stopped
     image: caddy:2
     ports:
       - "127.0.0.1:8080:8080"
