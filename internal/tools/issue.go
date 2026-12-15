@@ -5,7 +5,7 @@
 // Every tool sends one operation to the app's JWT-authenticated
 // POST /api/issue-boards route through internal/appapi. That route is the
 // authorization gate: it resolves the project from the stored row and checks
-// VIEWER (read) or EDITOR (write) before it looks anything up. This layer
+// VIEWER (read) or EDITOR (write) before it returns any data. This layer
 // therefore holds no copy of the issue tables and only checks the shape of the
 // input, so a malformed call fails without a round trip.
 //

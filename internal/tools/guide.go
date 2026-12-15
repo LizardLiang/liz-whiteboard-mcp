@@ -64,7 +64,7 @@ var toolGuides = map[string]string{
 		"- issue_update: send only the fields to change. An empty string clears milestone, startDate, dueDate and parent. labels replaces the whole list. Pass expectedRevision (the revision from a read) to refuse the write when someone else edited first.\n" +
 		"- issue_complete moves the issue into the board's completed state. issue_delete needs confirmTitle, the exact title; sub-issues become top-level.\n" +
 		"- issue_states and issue_labels take an action: list, create, rename, delete. Deleting a state that holds issues needs reassignTo. The default and completed states cannot be deleted. Deleting a label that issues carry needs reassignTo or force.\n" +
-		"- create_issue_board: key is 2-5 letters or digits starting with a letter, unique in the project. Without it the key is the first 3 letters of the name. Codes widen with the board: SIP-01 to SIP-99, then SIP-001.\n" +
+		"- create_issue_board: key is 2-5 letters or digits starting with a letter, unique in the project. Without it the key is the first 3 letters and digits of the name (an I is put in front when it would start with a digit). Codes widen with the board: SIP-01 to SIP-99, then SIP-001.\n" +
 		"- Roles: VIEWER reads, EDITOR writes.",
 
 	"create_canvas_connector": "A connector joins two ends. Each end is EITHER attached to an element (sourceElementId, targetElementId) OR pinned to a free board coordinate (sourcePoint, targetPoint). Supply exactly one form per end.\n" +

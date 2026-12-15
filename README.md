@@ -121,9 +121,9 @@ Size of `tools/list` (JSON characters; `TestToolsListBudgets` pins the limits):
 
 ### Issue boards
 
-The issues toolset manages issue boards (a third board kind beside ER whiteboards and canvas boards): list_issue_boards, create_issue_board, issue_add, issue_list, issue_update, issue_complete, issue_delete, issue_states, issue_labels. Every call goes to the app's POST /api/issue-boards route (set LIZ_ISSUE_BOARD_API_URL) with the collaboration JWT, and the route checks the caller's project role (VIEWER reads, EDITOR writes). The MCP side keeps no copy of the issue tables, so these tools need the app running.
+The `issues` toolset manages issue boards (a third board kind beside ER whiteboards and canvas boards): `list_issue_boards`, `create_issue_board`, `issue_add`, `issue_list`, `issue_update`, `issue_complete`, `issue_delete`, `issue_states`, `issue_labels`. Every call goes to the app's `POST /api/issue-boards` route (set `LIZ_ISSUE_BOARD_API_URL`) with the collaboration JWT, and the route checks the caller's project role (VIEWER reads, EDITOR writes). The MCP side keeps no copy of the issue tables, so these tools need the app running.
 
-A person says SIP-01; the app keys the issue by uuid. Every issue in a result has ef "SIP-01 (uuid)". Tools that target one issue take issueId (the uuid) or code; a code also needs oardId or projectId. `create_issue_board` takes an optional key (2-5 letters or digits, unique in the project) and prefills it from the name when absent. Issues made through these tools are marked as AI. get_tool_guide {tool: "issue_add"} has the full rules.
+A person says `SIP-01`; the app keys the issue by uuid. Every issue in a result has `ref` `"SIP-01 (uuid)"`. Tools that target one issue take `issueId` (the uuid) or `code`; a code also needs `boardId` or `projectId`. `create_issue_board` takes an optional `key` (2-5 letters or digits, unique in the project) and prefills it from the name when absent. Issues made through these tools are marked as AI. `get_tool_guide {tool: "issue_add"}` has the full rules.
 
 ### Cross-file table references
 
