@@ -3,18 +3,25 @@
 {
 	admin off
 	auto_https off
-	# Host nginx (reached via the Docker gateway) is the only peer. Trusting
-	# private ranges lets Caddy believe nginx's X-Forwarded-For when it works out
-	# {client_ip}; the handler below then passes that single address on.
+	# Trust ONLY the edge: the one address the host nginx reaches Caddy from.
+	# Caddy publishes 127.0.0.1:8080, so a request from the host nginx arrives
+	# from the gateway of the compose network (docker-compose.yml pins it:
+	# subnet 10.89.0.0/24, gateway 10.89.0.1). Trusting whole private ranges
+	# made every LAN or VPN client look like a trusted proxy, so all of them
+	# shared one rate-limit key; with a single trusted address a client of any
+	# range is just a client and keeps its own address.
 	#
-	# trusted_proxies_strict makes {client_ip} the right-most entry that is not
-	# a trusted proxy. Without it Caddy takes the LEFT-most entry, which is
-	# whatever the client wrote when nginx appends to the header. The edge nginx
-	# should still overwrite the header (README, "Edge nginx"); this keeps a
-	# misconfigured edge from letting a client choose its own address.
-	# deploy/test-proxy-chain.sh proves both.
+	# EDGE_TRUSTED_PROXY is one or more space-separated addresses or CIDRs.
+	# Change it together with STACK_SUBNET/STACK_GATEWAY, or when the edge
+	# reaches Caddy from another address (Docker Desktop, a rootless Docker,
+	# the edge nginx in a container: README "Edge nginx" shows how to read it).
+	#
+	# trusted_proxies_strict makes {client_ip} the right-most X-Forwarded-For
+	# entry that is not a trusted proxy. The edge nginx must still overwrite the
+	# header (README, "Edge nginx"). deploy/test-proxy-chain.sh proves both for
+	# public, LAN and VPN clients.
 	servers {
-		trusted_proxies static private_ranges
+		trusted_proxies static {$EDGE_TRUSTED_PROXY:10.89.0.1/32}
 		trusted_proxies_strict
 	}
 	# INFO is Caddy's default. The e2e compose override sets
