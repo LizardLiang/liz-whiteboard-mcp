@@ -172,7 +172,8 @@ eq "a quoted IPv6 host_ip is the address" "$CADDY_PUBLISHED_HOST_IP" "2001:db8::
 eq "  and its origin is skipped" "$(probed 'http://[2001:db8:0:0:0:0:0:6]:8080')" ""
 eq "another port is still probed beyond loopback" "$(probed http://203.0.113.9:8443)" "http://203.0.113.9:8443/__edge-probe"
 parse_stack_config "$(published '        host_ip: 127.0.0.1
-' 8080)"echo "== an address of this machine on the edge port is probed: it crosses the edge"
+' 8080)"
+echo "== an address of this machine on the edge port is probed: it crosses the edge"
 for origin in http://192.168.1.5 https://192.168.1.5 http://mylaptop.lan https://dual.example.com http://192.168.1.5:8443; do
   eq "probe for [$origin]" "$(probed "$origin")" "${origin%/}/__edge-probe"
 done
