@@ -63,29 +63,26 @@ config_network_field() { # <field> <compose config text>
   ' <<<"$2"
 }
 
-# What `docker compose config` resolves, with every profile active. Plain
-# `config` leaves out a service under a `profiles:` entry that is not active,
-# yet `docker compose up <name>` starts that service anyway, so the gate must
-# judge it too. When that fails (a profiled service whose env_file is missing
-# on this host), plain `config` is judged instead. When both fail, or print
-# something with no `services:`, this prints compose's error and returns 1:
-# the gate never judges an empty config.
+# What `docker compose --profile '*' config --no-env-resolution` resolves: the
+# one view the gate judges. `--profile '*'` lists every service, including one
+# under a `profiles:` entry that is not active (`docker compose up <name>`
+# starts it anyway). `--no-env-resolution` does not read `env_file` contents,
+# so an env_file missing on this host cannot hide a service; `ports:` never
+# depends on them, and `${VAR}` interpolation still applies. There is no
+# second attempt with a smaller view: when this cannot build the config (a
+# compose without the flag, bad YAML, a missing `extends` file), or the config
+# has no `services:`, it prints compose's error and returns 1.
 stack_compose_config() {
-  local out err_file err
-  err_file="$(mktemp)"
-  if out="$(docker compose --profile '*' config 2>"$err_file")" && grep -q '^services:' <<<"$out"; then
-    rm -f "$err_file"
-    printf '%s\n' "$out"
-    return 0
-  fi
-  if out="$(docker compose config 2>"$err_file")" && grep -q '^services:' <<<"$out"; then
+  local out err err_file
+  err_file="$(mktemp)" || { echo "[run] ERROR: cannot create a temporary file to read the compose config" >&2; return 1; }
+  if out="$(docker compose --profile '*' config --no-env-resolution 2>"$err_file")" && grep -q '^services:' <<<"$out"; then
     rm -f "$err_file"
     printf '%s\n' "$out"
     return 0
   fi
   err="$(cat "$err_file")"
   rm -f "$err_file"
-  echo "[run] ERROR: \`docker compose config\` did not give a readable config, so the ports it publishes cannot be judged:" >&2
+  echo "[run] ERROR: \`docker compose --profile '*' config --no-env-resolution\` did not give a readable config, so the ports it publishes cannot be judged (the flag needs Docker Compose v2.24 or newer):" >&2
   echo "${err:-(no error output, and no services in the config)}" >&2
   return 1
 }
