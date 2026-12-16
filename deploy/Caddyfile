@@ -32,15 +32,20 @@
 }
 
 :8080 {
-	# What deploy/run.sh asks after start: the address Caddy keys this request
-	# by, which is the value it hands the app as the client address. Needs the
-	# header, so a browser or crawler never lands here.
+	# What deploy/run.sh asks after start, through the public URL: whether Caddy
+	# keys this request by an address inside the stack network. That means the
+	# edge was not trusted, so every client would share one rate-limit key. The
+	# answer is a verdict, never an address: "shared" or "ok". Any caller can
+	# ask, so nothing about the stack's addresses is in it. GET and HEAD only,
+	# on exactly this path.
 	@edgeprobe {
-		path /__edge-probe
-		header X-Edge-Probe 1
+		method GET HEAD
+		expression {http.request.orig_uri.path} == "/__edge-probe"
 	}
 	handle @edgeprobe {
-		respond "{client_ip}"
+		@shared client_ip {$STACK_SUBNET:10.89.0.0/24}
+		respond @shared "shared"
+		respond "ok"
 	}
 
 	# MCP Resource Server: the streamable endpoint and its Protected Resource

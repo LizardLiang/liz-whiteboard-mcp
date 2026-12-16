@@ -17,6 +17,8 @@
 # every private range). Exit status is 0 only when every check passes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=deploy/stack-config.sh
+. deploy/stack-config.sh
 # shellcheck source=deploy/edge-probe.sh
 . deploy/edge-probe.sh
 
@@ -63,14 +65,14 @@ docker run -d --name "$P-app" --network "$INNER_NET" --network-alias app \
 
 # The real proxy, with the real Caddyfile.
 docker create --name "$P-proxy" --network "$INNER_NET" \
-  -e "EDGE_TRUSTED_PROXY=$EDGE_TRUSTED_PROXY" caddy:2 >/dev/null
+  -e "EDGE_TRUSTED_PROXY=$EDGE_TRUSTED_PROXY" -e "STACK_SUBNET=$INNER_SUBNET" caddy:2 >/dev/null
 docker cp "$CADDYFILE" "$P-proxy:/etc/caddy/Caddyfile"
 docker start "$P-proxy" >/dev/null
 
 # The same Caddyfile with the wrong trust: it trusts an address that is not the
 # edge's (the failure the app and run.sh must make visible).
 docker create --name "$P-proxy-wrong" --network "$INNER_NET" \
-  -e "EDGE_TRUSTED_PROXY=$INNER_BASE.250/32" caddy:2 >/dev/null
+  -e "EDGE_TRUSTED_PROXY=$INNER_BASE.250/32" -e "STACK_SUBNET=$INNER_SUBNET" caddy:2 >/dev/null
 docker cp "$CADDYFILE" "$P-proxy-wrong:/etc/caddy/Caddyfile"
 docker start "$P-proxy-wrong" >/dev/null
 
@@ -160,32 +162,60 @@ check "direct peer spoofs 6.6.6.6 (its own address wins)" "$P-direct" "$P-proxy:
 check "direct peer sends nothing" "$P-direct" "$P-proxy:8080" "" "$DIRECT_IP"
 
 
-# The probe deploy/run.sh sends after start, asked from the client containers.
-# Caddy answers it itself (header X-Edge-Probe), with the address it keys the
-# request by: the value it hands the app as the rate-limit key.
+# The probe deploy/run.sh sends after start, through the public URL, asked here
+# from the client containers. Caddy answers it itself with a verdict, "ok" or
+# "shared": whether it keys the request by an address inside the stack network.
 echo "-- the edge probe (run.sh): right trust, then wrong trust with the edge at $EDGE_WRONG_IP"
-probe_via() { # <client container> <edge host>
+probe_via() { # <client container>
   PROBE_CLIENT="$1"
-  PROBE_EDGE="$2"
   probe_fetch() {
-    docker exec "$PROBE_CLIENT" wget -q -O- -T 5 --header "X-Edge-Probe: 1" --header "X-Forwarded-For: $2" "$1" 2>/dev/null
+    docker exec "$PROBE_CLIENT" wget -q -O- -T 5 "$1" 2>/dev/null
   }
 }
-probe_via "$P-client-public" "$P-edge-overwrite"
+probe_via "$P-client-public"
 out="$(edge_probe "http://$P-edge-overwrite/__edge-probe" "$INNER_SUBNET" "$EDGE_TRUSTED_PROXY" 2>&1)" && r=ok || r=warned
 if [ "$r" = ok ]; then echo "PASS  right trust: no warning"; else echo "FAIL  right trust warned: $out"; FAILS=$((FAILS + 1)); fi
 echo "        $out"
+probe_via "$P-client-lan10"
+out="$(edge_probe "http://$P-edge-overwrite/__edge-probe" "$INNER_SUBNET" "$EDGE_TRUSTED_PROXY" 2>&1)" && r=ok || r=warned
+if [ "$r" = ok ]; then echo "PASS  right trust, LAN client: no warning"; else echo "FAIL  right trust warned for a LAN client: $out"; FAILS=$((FAILS + 1)); fi
 
-probe_via "$P-client-public" "$P-edge-wrong"
+probe_via "$P-client-public"
 out="$(edge_probe "http://$P-edge-wrong/__edge-probe" "$INNER_SUBNET" "$INNER_BASE.250/32" 2>&1)" && r=ok || r=warned
-if [ "$r" = warned ] && [[ "$out" == *"keyed by $EDGE_WRONG_IP"* ]]; then
-  echo "PASS  wrong trust: the probe warns and names the edge's address $EDGE_WRONG_IP"
+if [ "$r" = warned ] && [[ "$out" == *WARNING* ]]; then
+  echo "PASS  wrong trust: the probe through the edge warns"
 else
   echo "FAIL  wrong trust was not reported: $out"
   FAILS=$((FAILS + 1))
 fi
 echo "        $out" | head -n 2
+# The host path of the old probe: straight to Caddy, as a peer that is not the
+# edge. It is not the edge's view and must not be mistaken for it.
+body="$(probe "$P-direct" "$P-proxy:8080" "" /__edge-probe)"
+echo "        (a peer inside the stack asking Caddy directly gets: $body)"
 
+echo "-- the probe answers a verdict, never an address, and only on its exact path"
+body="$(probe "$P-client-public" "$P-edge-wrong" "" /__edge-probe)"
+if [ "$body" = shared ]; then echo "PASS  wrong trust answers exactly 'shared'"; else echo "FAIL  wrong trust answered [$body]"; FAILS=$((FAILS + 1)); fi
+body="$(probe "$P-client-public" "$P-edge-overwrite" "" /__edge-probe)"
+if [ "$body" = ok ]; then echo "PASS  right trust answers exactly 'ok'"; else echo "FAIL  right trust answered [$body]"; FAILS=$((FAILS + 1)); fi
+for path in //__edge-probe /__edge-probe/ /__edge-probe/x /__EDGE-PROBE /x/../__edge-probe/y; do
+  body="$(probe "$P-client-public" "$P-edge-wrong" "" "$path")"
+  case "$body" in
+    shared | ok) echo "FAIL  $path answered the verdict [$body]"; FAILS=$((FAILS + 1)) ;;
+    *) echo "PASS  $path is not the probe (answered [$body])" ;;
+  esac
+done
+body="$(docker exec "$P-client-public" wget -q -O- -T 5 --post-data=x "http://$P-edge-wrong/__edge-probe" 2>/dev/null || true)"
+case "$body" in
+  shared | ok) echo "FAIL  a POST answered the verdict [$body]"; FAILS=$((FAILS + 1)) ;;
+  *) echo "PASS  a POST is not the probe (answered [$body])" ;;
+esac
+if [[ "$(probe "$P-client-public" "$P-edge-wrong" "" /__edge-probe)" == *"$EDGE_WRONG_IP"* ]]; then
+  echo "FAIL  the probe disclosed the edge's address"; FAILS=$((FAILS + 1))
+else
+  echo "PASS  the probe does not disclose the edge's address $EDGE_WRONG_IP"
+fi
 # Why it matters: with the wrong trust two different clients get one key.
 k1="$(probe "$P-client-public" "$P-edge-wrong")"
 k2="$(probe "$P-client-lan10" "$P-edge-wrong")"

@@ -70,6 +70,8 @@ fi
 # service alias (Caddy answers 502 "no such host"). When the existing network
 # differs from the pinned one, recreate every container (one downtime, once).
 # Read the values the way compose resolves them (see parse_stack_config).
+# shellcheck source=deploy/stack-config.sh
+. "$(dirname "$0")/stack-config.sh"
 # shellcheck source=deploy/edge-probe.sh
 . "$(dirname "$0")/edge-probe.sh"
 parse_stack_config "$(docker compose config 2>/dev/null || true)"
@@ -90,33 +92,32 @@ if [[ -n "$NET_ID" ]]; then
   fi
 fi
 
-# Once the stack answers, send one request through the edge as a stand-in
-# client and print the address Caddy keyed it by next to the one it trusts. A
-# key inside the stack network means the trust is wrong (README, "Edge nginx").
-# Runs beside `docker compose up` and ends by itself.
-probe_when_up() {
-  local i since
-  for i in $(seq 1 120); do
-    if probe_fetch "http://127.0.0.1:8080/__edge-probe" "$PROBE_AS" >/dev/null; then
-      since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-      edge_probe "http://127.0.0.1:8080/__edge-probe" "$WANT_SUBNET" "$WANT_EDGE" || true
-      # The app's own view: one request that reaches its rate limiter, then its
-      # log from this probe on (the app warns once per process, so an older line is not this probe's).
-      curl -s -m 5 -o /dev/null -X POST -H "X-Forwarded-For: $PROBE_AS" http://127.0.0.1:8080/api/collab-token || true
-      sleep 1
-      if docker compose logs --since "$since" --no-log-prefix app 2>/dev/null | grep -F '[rate-limit] a client is keyed by'; then
-        echo "[run] WARNING: the app reports the line above: its clients share one rate-limit key." >&2
-      fi
+# Once the stack answers, ask Caddy through the PUBLIC URL (the way a client
+# reaches it, so the edge in between is part of the test) whether it keys the
+# request by an address inside the stack network. Runs beside
+# `docker compose up` and stops by itself after four minutes. The answer is
+# Caddy's own: no request reaches the app.
+probe_when_up() { # <probe url>
+  local deadline=$((SECONDS + 240))
+  while (( SECONDS < deadline )); do
+    if probe_fetch "$1" >/dev/null; then
+      edge_probe "$1" "$WANT_SUBNET" "$WANT_EDGE" || true
       return 0
     fi
     sleep 2
   done
-  echo "[run] edge probe skipped: http://127.0.0.1:8080 did not answer within 4 minutes"
+  echo "[run] edge probe skipped: $1 did not answer within 4 minutes"
 }
 
+PROBE_URL="$(probe_url "$PUBLIC_URL")"
 echo "[run] stack → http://localhost:8080   (app at /, MCP at /mcp)"
-echo "[run] Caddy trusts $WANT_EDGE as the edge; the app warns when a client is keyed by any address inside $WANT_SUBNET, and this script probes once after start"
-if command -v curl >/dev/null 2>&1; then
-  probe_when_up &
+echo "[run] Caddy trusts $WANT_EDGE as the edge; the app warns when a client is keyed by any address inside $WANT_SUBNET"
+if [[ -z "$PROBE_URL" ]]; then
+  echo "[run] edge probe skipped: PUBLIC_ORIGIN is not set to the edge's public URL (now: ${PUBLIC_URL:-unset}), so there is no edge to test through. Set it in .env to have this script check the trust after start."
+elif ! command -v curl >/dev/null 2>&1; then
+  echo "[run] edge probe skipped: curl is not installed"
+else
+  echo "[run] probing $PROBE_URL once after start"
+  probe_when_up "$PROBE_URL" &
 fi
 exec docker compose up --build ${RECREATE[@]+"${RECREATE[@]}"} "$@"

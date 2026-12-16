@@ -117,6 +117,8 @@ services:
     environment:
       # The one address the edge nginx reaches Caddy from; see deploy/Caddyfile.
       EDGE_TRUSTED_PROXY: ${EDGE_TRUSTED_PROXY:-${STACK_GATEWAY:-10.89.0.1}/32}
+      # The stack network; the edge probe answers "shared" for a client inside it.
+      STACK_SUBNET: ${STACK_SUBNET:-10.89.0.0/24}
       # INFO by default. DEBUG makes `docker compose logs proxy` show the
       # remote_ip Caddy observes (README, "Edge nginx").
       CADDY_LOG_LEVEL: ${CADDY_LOG_LEVEL:-INFO}

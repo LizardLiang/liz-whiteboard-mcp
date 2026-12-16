@@ -5,6 +5,8 @@
 #   bash deploy/test-run-helpers.sh
 set -u
 cd "$(dirname "$0")"
+# shellcheck source=deploy/stack-config.sh
+. ./stack-config.sh
 # shellcheck source=deploy/edge-probe.sh
 . ./edge-probe.sh
 
@@ -47,28 +49,54 @@ eq "an extra IPv6 entry does not make it differ" "$r" match
 network_matches "172.18.0.0/16 172.18.0.1" "$WANT_SUBNET" "$WANT_GATEWAY" && r=match || r=differ
 eq "an auto-assigned subnet differs" "$r" differ
 
-echo "== inside the stack network (R6-2)"
-for ip in 10.89.0.1 10.89.0.50 10.89.0.254; do
-  in_subnet "$ip" 10.89.0.0/24 && r=in || r=out
-  eq "$ip is inside 10.89.0.0/24" "$r" in
-done
-for ip in 203.0.113.9 10.89.1.1 10.88.0.255 not-an-ip 10.89.0.300; do
-  in_subnet "$ip" 10.89.0.0/24 && r=in || r=out
-  eq "$ip is outside" "$r" out
+echo "== a gateway or subnet with a line break (R7-7)"
+parse_stack_config "$(printf 'name: p\nservices: {}\nnetworks:\n  default:\n    ipam:\n      config:\n        - subnet: 10.89.0.0/24\n          gateway: |-\n            10.89.0.1\n            extra\n')"
+eq "a block-scalar gateway is joined, never the literal |-" "$WANT_GATEWAY" "10.89.0.1 extra"
+eq "the subnet beside it is still read" "$WANT_SUBNET" "10.89.0.0/24"
+
+echo "== the public origin"
+parse_stack_config "$(printf 'name: p\nservices:\n  app:\n    environment:\n      OAUTH_ISSUER: https://board.example.com\n')"
+eq "the public origin is the app's issuer" "$PUBLIC_URL" "https://board.example.com"
+eq "a public origin gets the probe path" "$(probe_url https://board.example.com/)" "https://board.example.com/__edge-probe"
+eq "a port is kept" "$(probe_url http://192.168.1.5:8443)" "http://192.168.1.5:8443/__edge-probe"
+for origin in http://localhost:8080 http://127.0.0.1:8080 "" not-a-url "https://u:p@host" "http://a/b"; do
+  eq "no probe for [$origin]" "$(probe_url "$origin")" ""
 done
 
-echo "== the probe's verdict"
-probe_fetch() { echo "10.89.0.50"; } # Caddy keyed the probe by an nginx container at .50
-out="$(edge_probe http://x 10.89.0.0/24 10.89.0.1/32 2>&1)" && r=ok || r=warned
-eq "a key inside the stack is a warning (return 1)" "$r" warned
-case "$out" in *"WARNING"*"10.89.0.50"*"10.89.0.0/24"*"10.89.0.1/32"*) r=names-all ;; *) r="$out" ;; esac
-eq "it names the key, the subnet and the trusted address" "$r" names-all
-probe_fetch() { echo "$2"; } # Caddy believed the forwarded address
-out="$(edge_probe http://x 10.89.0.0/24 10.89.0.1/32 2>&1)" && r=ok || r=warned
-eq "a real client address is fine" "$r" ok
-case "$out" in *"keyed by 203.0.113.77"*"10.89.0.1/32"*) r=names-both ;; *) r="$out" ;; esac
-eq "it prints the key next to the trusted address" "$r" names-both
+echo "== CIDR syntax"
+for v in 10.89.0.0/24 0.0.0.0/0 1.2.3.4/32; do
+  is_cidr "$v" && r=cidr || r=no
+  eq "$v is a CIDR" "$r" cidr
+done
+for v in 10.89.0.0 10.89.0.0/33 10.89.0.0/ garbage 300.1.1.1/24 fd00::/64 "10.0.0.0/8 10.1.0.0/16"; do
+  is_cidr "$v" && r=cidr || r=no
+  eq "[$v] is not" "$r" no
+done
+
+echo "== the probe's verdict (R7-3, R7-5)"
+probe_fetch() { echo shared; }
+out="$(edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 2>&1)" && r=ok || r=$?
+eq "shared is a warning (return 1)" "$r" 1
+case "$out" in *"WARNING"*"10.89.0.0/24"*"10.89.0.1/32"*) r=names-both ;; *) r="$out" ;; esac
+eq "it names the subnet and the trusted address" "$r" names-both
+probe_fetch() { echo ok; }
+out="$(edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 2>&1)" && r=ok || r=$?
+eq "ok is fine" "$r" ok
+case "$out" in *"OK"*"10.89.0.1/32"*) r=names-trust ;; *) r="$out" ;; esac
+eq "and prints the trusted address" "$r" names-trust
+probe_fetch() { echo "10.89.0.50"; }
+out="$(edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 2>&1)" && r=ok || r=$?
+eq "an address as an answer is not a verdict (return 3)" "$r" 3
+case "$out" in *OK*) r="printed OK: $out" ;; *UNKNOWN*) r=unknown ;; *) r="$out" ;; esac
+eq "and is never reported as OK" "$r" unknown
+probe_fetch() { echo "<html>hello</html>"; }
+edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 >/dev/null 2>&1; eq "another service answering 200 is not a verdict" "$?" 3
+probe_fetch() { echo ok; }
+out="$(edge_probe http://edge/__edge-probe garbage 10.89.0.1/32 2>&1)" && r=ok || r=$?
+eq "an unusable subnet is not judged (return 3)" "$r" 3
+case "$out" in *OK*) r="printed OK: $out" ;; *UNKNOWN*) r=unknown ;; *) r="$out" ;; esac
+eq "and says so" "$r" unknown
 probe_fetch() { return 22; }
-edge_probe http://x 10.89.0.0/24 10.89.0.1/32 >/dev/null 2>&1; eq "no answer returns 2" "$?" 2
+edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 >/dev/null 2>&1; eq "no answer returns 2" "$?" 2
 
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASSED"; else echo "$FAILS FAILED"; exit 1; fi
