@@ -7,7 +7,7 @@
 #
 # The stub app is a second Caddy that answers with the X-Forwarded-For it
 # received. The app (TRUST_PROXY=1) uses the last entry as its rate-limit key,
-# so the test checks that the header holds exactly the client's real address.
+# so the test checks that the header holds exactly the client's real address, one entry.
 #
 # Needs Docker and the images caddy:2 and nginx:alpine. CADDYFILE=<path> checks
 # another Caddyfile (used to show the test fails against the one before
@@ -75,7 +75,7 @@ docker run -d --name "$P-client" --network "$EDGE_NET" --ip "$CLIENT_IP" nginx:a
 probe() {
   local args=()
   [ -n "${2:-}" ] && args=(--header "X-Forwarded-For: $2")
-  docker exec "$P-client" wget -q -O- -T 5 "${args[@]}" "http://$1/probe" 2>/dev/null || true
+  docker exec "$P-client" wget -q -O- -T 5 ${args[@]+"${args[@]}"} "http://$1/probe" 2>/dev/null || true
 }
 
 for _ in $(seq 1 30); do
@@ -88,7 +88,7 @@ check() { # <name> <edge> <sent header or empty>
   got="$(probe "$2" "$3")"
   last="${got##*,}"
   last="${last# }"
-  if [ "$last" = "$CLIENT_IP" ] && [[ "$got" != *6.6.6.6* ]]; then
+  if [ "$got" = "$CLIENT_IP" ]; then
     echo "PASS  $1"
   else
     echo "FAIL  $1"
