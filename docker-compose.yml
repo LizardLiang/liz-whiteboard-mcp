@@ -41,8 +41,13 @@ services:
       # hop was not recognised as trusted (see EDGE_TRUSTED_PROXY on the proxy
       # service).
       STACK_SUBNET: ${STACK_SUBNET:-10.89.0.0/24}
-      # Browsers may open collaboration sockets only from these origins (a comma
-      # list); set CLIENT_URL in .env to add another, such as a LAN address.
+      # The app signs people in only on the addresses it is told about, and
+      # refuses to start with none (it runs as production). APP_BASE_URL above
+      # (default PUBLIC_ORIGIN) is always one of them. CLIENT_URL (a comma list,
+      # default PUBLIC_ORIGIN) adds the others: set it in .env to list every LAN
+      # address or extra name users open, with PUBLIC_ORIGIN in it. A hostname
+      # listed with https reads only the __Host- session cookie; list one
+      # hostname under one scheme only.
       CLIENT_URL: ${CLIENT_URL:-${PUBLIC_ORIGIN:-http://localhost:8080}}
       # Attachment blobs live on their own volume (see `volumes` below), not
       # inside the SQLite volume the mcp service also mounts. The entrypoint

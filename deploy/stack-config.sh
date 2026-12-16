@@ -4,6 +4,11 @@
 # the values `docker compose config` resolved, and the comparison with the
 # network Docker already has.
 
+# Where docker-compose.yml publishes Caddy when `docker compose config` shows no
+# port for the proxy service. The one place these defaults are written.
+CADDY_DEFAULT_HOST_IP=127.0.0.1
+CADDY_DEFAULT_PORT=8080
+
 ip_to_int() { # <dotted IPv4>
   local IFS=.
   # shellcheck disable=SC2086
@@ -64,9 +69,10 @@ config_network_field() { # <field> <compose config text>
 # a line break becomes an indented block scalar, so it cannot add a line there.
 # Sets PROJECT, PUBLIC_URL (the public origin, empty when the config has none),
 # WANT_SUBNET (host bits cleared), WANT_GATEWAY and WANT_EDGE, the last three
-# falling back to the defaults of docker-compose.yml, and CADDY_PUBLISHED_PORT
-# and CADDY_PUBLISHED_HOST_IP: where the proxy service publishes Caddy (* for
-# every interface), 8080 on 127.0.0.1 when the config shows none.
+# falling back to the defaults of docker-compose.yml, and CADDY_PUBLISHED_PAIRS:
+# one "host port" line for every port the proxy service publishes (a range is
+# expanded; * for every interface), the default pair when the config shows none.
+# CADDY_PUBLISHED_HOST_IP and CADDY_PUBLISHED_PORT are the first pair.
 parse_stack_config() { # <compose config text>
   set -- "${1//$'\r'/}" # docker.exe prints CRLF
   WANT_SUBNET="$(config_network_field subnet "$1")"
@@ -86,17 +92,23 @@ parse_stack_config() { # <compose config text>
   PROJECT="$(sed -n 's/^name: *//p' <<<"$1" | head -n 1 | tr -d "\"'")"
   # The app's OAUTH_ISSUER is compose's PUBLIC_ORIGIN.
   PUBLIC_URL="$(sed -n 's/^      OAUTH_ISSUER: *//p' <<<"$1" | head -n 1 | tr -d "\"'")"
-  # The first port the proxy service publishes: host_ip (absent = every
-  # interface) and published, which compose prints in that order.
-  read -r CADDY_PUBLISHED_HOST_IP CADDY_PUBLISHED_PORT < <(awk '
+  # Every port the proxy service publishes: host_ip (absent = every interface,
+  # quotes dropped) and published, which compose prints in that order.
+  CADDY_PUBLISHED_PAIRS="$(awk -v dhost="$CADDY_DEFAULT_HOST_IP" -v dport="$CADDY_DEFAULT_PORT" '
     BEGIN { host = "*" }
     /^  proxy:/ { in_proxy = 1; next }
     /^[^ ]|^  [^ ]/ { in_proxy = 0 }
     in_proxy && /^ +- mode:/ { host = "*" }
-    in_proxy && /^ +host_ip:/ { host = $2 }
-    in_proxy && /^ +published:/ { gsub(/[^0-9]/, "", $2); print host, $2; found = 1; exit }
-    END { if (!found) print "127.0.0.1 8080" }
-  ' <<<"$1")
+    in_proxy && /^ +host_ip:/ { host = $2; gsub(/["\047]/, "", host) }
+    in_proxy && /^ +published:/ {
+      v = $2; gsub(/["\047]/, "", v)
+      n = split(v, r, "-"); lo = r[1] + 0; hi = (n > 1 ? r[2] + 0 : lo)
+      for (p = lo; p <= hi && p - lo < 1024; p++) print host, p
+      found = 1
+    }
+    END { if (!found) print dhost, dport }
+  ' <<<"$1")"
+  read -r CADDY_PUBLISHED_HOST_IP CADDY_PUBLISHED_PORT <<<"$CADDY_PUBLISHED_PAIRS"
   # These defaults must agree with docker-compose.yml and deploy/Caddyfile.
   WANT_SUBNET="$(normalize_cidr "${WANT_SUBNET:-${STACK_SUBNET:-10.89.0.0/24}}")"
   WANT_GATEWAY="${WANT_GATEWAY:-${STACK_GATEWAY:-10.89.0.1}}"

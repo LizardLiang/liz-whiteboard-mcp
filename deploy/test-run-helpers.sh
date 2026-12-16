@@ -20,11 +20,11 @@ config() { # <project name> <trusted value lines> <subnet> <gateway>
     "$1" "$2" "$1" "$3" "$4"
 }
 
-echo "== project name (R6-3): the name compose resolved, wherever it was set"
+echo "== project name: the name compose resolved, wherever it was set"
 parse_stack_config "$(config from-dotenv '      EDGE_TRUSTED_PROXY: 10.89.0.1/32' 10.89.0.0/24 10.89.0.1)"
 eq "project name from the resolved config" "$PROJECT" "from-dotenv"
 
-echo "== the whole trusted value (R6-4)"
+echo "== the whole trusted value"
 parse_stack_config "$(config p '      EDGE_TRUSTED_PROXY: 10.0.0.1/32 10.0.0.2/32' 10.89.0.0/24 10.89.0.1)"
 eq "two trusted addresses are printed in full" "$WANT_EDGE" "10.0.0.1/32 10.0.0.2/32"
 parse_stack_config "$(config p '      EDGE_TRUSTED_PROXY: "10.0.0.1/32"' 10.89.0.0/24 10.89.0.1)"
@@ -49,7 +49,7 @@ eq "an extra IPv6 entry does not make it differ" "$r" match
 network_matches "172.18.0.0/16 172.18.0.1" "$WANT_SUBNET" "$WANT_GATEWAY" && r=match || r=differ
 eq "an auto-assigned subnet differs" "$r" differ
 
-echo "== a gateway or subnet with a line break (R7-7)"
+echo "== a gateway or subnet with a line break"
 parse_stack_config "$(printf 'name: p\nservices: {}\nnetworks:\n  default:\n    ipam:\n      config:\n        - subnet: 10.89.0.0/24\n          gateway: |-\n            10.89.0.1\n            extra\n')"
 eq "a block-scalar gateway is joined, never the literal |-" "$WANT_GATEWAY" "10.89.0.1 extra"
 eq "the subnet beside it is still read" "$WANT_SUBNET" "10.89.0.0/24"
@@ -119,7 +119,7 @@ eq "a name that starts with numbers" "$(probed https://1.2.3.4.5.example.com)" "
 eq "::2 and 0.1.2.3 are not loopback or unspecified" "$(probed 'http://[::2]')$(probed http://0.1.2.3)" "http://[::2]/__edge-probe""http://0.1.2.3/__edge-probe"
 eq "mapped public IPv6" "$(probed 'http://[::ffff:cb00:710a]')" "http://[::ffff:cb00:710a]/__edge-probe"
 
-echo "== the published port comes from docker compose config (W-8080)"
+echo "== the published port comes from docker compose config"
 published() { # <host_ip line or empty> <published>
   printf 'name: p\nservices:\n  app:\n    ports:\n      - mode: ingress\n        host_ip: 10.9.9.9\n        target: 3000\n        published: "3000"\n  proxy:\n    image: caddy:2\n    ports:\n      - mode: ingress\n%s        target: 8080\n        published: "%s"\n        protocol: tcp\n  mcp:\n    ports:\n      - mode: ingress\n        host_ip: 10.8.8.8\n        target: 1\n        published: "1"\n' "$1" "$2"
 }
@@ -137,7 +137,7 @@ parse_stack_config "$(printf 'name: p\nservices:\n  app:\n    environment:\n    
 eq "no published port: the compose default host_ip" "$CADDY_PUBLISHED_HOST_IP" "127.0.0.1"
 eq "  and port" "$CADDY_PUBLISHED_PORT" "8080"
 
-echo "== the port Caddy publishes on 127.0.0.1 skips nothing the loopback skip does not (W-8080)"
+echo "== the port Caddy publishes on 127.0.0.1 skips nothing the loopback skip does not"
 parse_stack_config "$(published '        host_ip: 127.0.0.1
 ' 8080)"
 for origin in http://203.0.113.9:8080 https://board.example.com:8080 http://192.168.1.5:8080 http://mylaptop.lan:08080; do
@@ -145,22 +145,34 @@ for origin in http://203.0.113.9:8080 https://board.example.com:8080 http://192.
 done
 parse_stack_config "$(published '        host_ip: 127.0.0.1
 ' 18080)"
-eq "the e2e port is the skipped one only when published beyond loopback" "$(probed http://203.0.113.9:18080)" "http://203.0.113.9:18080/__edge-probe"
-echo "== a port published beyond loopback is not probed, and says why"
+eq "the e2e port is probed too" "$(probed http://203.0.113.9:18080)" "http://203.0.113.9:18080/__edge-probe"
+
+echo "== only the address Caddy is published on, on its port, is skipped"
+parse_stack_config "$(published '        host_ip: 192.168.1.5
+' 8080)"
+for origin in http://192.168.1.5:8080 http://192.168.1.5:08080 http://mylaptop.lan:8080 https://dual.example.com:8080; do
+  eq "no probe for [$origin] on 192.168.1.5" "$(probed "$origin")" ""
+  case "$(probe_skip_reason "$origin")" in *"where docker-compose publishes Caddy"*) r=says-why ;; *) r="[$(probe_skip_reason "$origin")]" ;; esac
+  eq "  and says why [$origin]" "$r" says-why
+done
+for origin in http://192.168.1.9:8080 http://203.0.113.9:8080 https://board.example.com:8080 http://192.168.1.5:8443 http://192.168.1.5; do
+  eq "another host or port is probed [$origin]" "$(probed "$origin")" "${origin%/}/__edge-probe"
+done
 for ip in "" "        host_ip: 0.0.0.0
-" "        host_ip: 192.168.1.5
 "; do
   parse_stack_config "$(published "$ip" 8080)"
-  for origin in http://203.0.113.9:8080 https://board.example.com:8080 http://192.168.1.5:8080 http://mylaptop.lan:08080; do
-    eq "no probe for [$origin] on [$CADDY_PUBLISHED_HOST_IP]" "$(probed "$origin")" ""
-    case "$(probe_skip_reason "$origin")" in *"port 8080"*"publishes on $CADDY_PUBLISHED_HOST_IP"*|*"port 8080"*"publishes on every interface"*) r=says-why ;; *) r="[$(probe_skip_reason "$origin")]" ;; esac
-    eq "  and says why [$origin]" "$r" says-why
+  for origin in http://203.0.113.9:8080 https://edge.example.com:8080 http://192.168.1.5:8080; do
+    eq "a binding to every interface skips no named host [$origin]" "$(probed "$origin")" "${origin%/}/__edge-probe"
   done
+  eq "  but loopback is still skipped" "$(probed http://localhost:8080)" ""
 done
+parse_stack_config "$(published '        host_ip: "2001:db8::6"
+' 8080)"
+eq "a quoted IPv6 host_ip is the address" "$CADDY_PUBLISHED_HOST_IP" "2001:db8::6"
+eq "  and its origin is skipped" "$(probed 'http://[2001:db8:0:0:0:0:0:6]:8080')" ""
 eq "another port is still probed beyond loopback" "$(probed http://203.0.113.9:8443)" "http://203.0.113.9:8443/__edge-probe"
 parse_stack_config "$(published '        host_ip: 127.0.0.1
-' 8080)"
-echo "== an address of this machine on the edge port is probed: it crosses the edge"
+' 8080)"echo "== an address of this machine on the edge port is probed: it crosses the edge"
 for origin in http://192.168.1.5 https://192.168.1.5 http://mylaptop.lan https://dual.example.com http://192.168.1.5:8443; do
   eq "probe for [$origin]" "$(probed "$origin")" "${origin%/}/__edge-probe"
 done
@@ -197,7 +209,7 @@ eq "padded groups" "$(v6 0000:0000:0000:0000:0000:0000:0000:0001)" "0:0:0:0:0:0:
 eq "mapped dotted tail" "$(v6 ::ffff:127.0.0.1)" "0:0:0:0:0:ffff:7f00:1/0"
 eq "upper case and a zone" "$(v6 'FE80::1%eth0')" "fe80:0:0:0:0:0:0:1/0"
 eq "two :: is not an address" "$(v6 1::2::3)" "/1"
-eq "a trailing colon is not a eighth group (N10-2)" "$(v6 1:2:3:4:5:6:7:)" "/1"
+eq "a trailing colon is not a eighth group" "$(v6 1:2:3:4:5:6:7:)" "/1"
 eq "seven groups is not an address" "$(v6 1:2:3:4:5:6:7)" "/1"
 eq "eight groups is" "$(v6 1:2:3:4:5:6:7:8)" "1:2:3:4:5:6:7:8/0"
 eq "too many groups" "$(v6 1:2:3:4:5:6:7:8:9)" "/1"
@@ -208,7 +220,7 @@ unset -f resolve_host
 for origin in http://localhost:9000 http://LOCALHOST:9000 http://localhost.:9000 http://127.0.0.1:9000 http://127.1:9000 http://0:9000 'http://[::1]:9000' http://0x7f000001; do
   eq "real lookup: no probe for [$origin]" "$(probed "$origin")" ""
 done
-echo "== a redirect from the edge is a reason, not a verdict (N9-9)"
+echo "== a redirect from the edge is a reason, not a verdict"
 curl() { printf 'moved\n%s' "$CURL_CODE"; }
 CURL_CODE=200; probe_fetch http://edge/__edge-probe >/dev/null; eq "a 2xx is an answer" "$?" 0
 CURL_CODE=301; probe_fetch http://edge/__edge-probe >/dev/null; eq "a 3xx returns 47" "$?" 47
@@ -230,7 +242,7 @@ for v in 10.89.0.0 10.89.0.0/33 10.89.0.0/ garbage 300.1.1.1/24 fd00::/64 "10.0.
   eq "[$v] is not" "$r" no
 done
 
-echo "== the probe's verdict (R7-3, R7-5)"
+echo "== the probe's verdict"
 probe_fetch() { echo shared; }
 out="$(edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 2>&1)" && r=ok || r=$?
 eq "shared is a warning (return 1)" "$r" 1
@@ -255,7 +267,7 @@ case "$out" in *OK*) r="printed OK: $out" ;; *UNKNOWN*) r=unknown ;; *) r="$out"
 eq "and says so" "$r" unknown
 probe_fetch() { return 56; }
 edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 >/dev/null 2>&1; eq "no answer returns 2" "$?" 2
-echo "== which failures are retried (N-1)"
+echo "== which failures are retried"
 for code in 6 7 28 52 56; do
   probe_fetch() { return "$code"; }
   edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 >/dev/null 2>&1; eq "curl exit $code is retried (return 2)" "$?" 2
@@ -275,7 +287,7 @@ eq "an untrusted certificate is named" "$r" names-cert
 probe_fetch() { :; }
 edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 >/dev/null 2>&1; eq "an empty answer is no answer (return 2)" "$?" 2
 
-echo "== one fetch per try (N-2)"
+echo "== one fetch per try"
 FETCHES="$(mktemp)"
 probe_fetch() { echo x >>"$FETCHES"; echo ok; }
 edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 >/dev/null 2>&1
@@ -285,4 +297,47 @@ edge_fetch http://edge/__edge-probe; edge_judge http://edge/__edge-probe 10.89.0
 eq "fetch then judge asks once" "$(wc -l <"$FETCHES" | tr -d ' ')" 1
 rm -f "$FETCHES"
 
+echo "== every published port is read, quotes dropped, a range expanded"
+parse_stack_config "$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n      - mode: ingress\n        host_ip: "0:0:0:0:0:0:0:1"\n        target: 8080\n        published: "8081-8082"\n')"
+eq "the pairs" "$(tr '\n' ',' <<<"$CADDY_PUBLISHED_PAIRS")" "127.0.0.1 8080,0:0:0:0:0:0:0:1 8081,0:0:0:0:0:0:0:1 8082,"
+eq "the first pair keeps its names" "$CADDY_PUBLISHED_HOST_IP $CADDY_PUBLISHED_PORT" "127.0.0.1 8080"
+
+echo "== Caddy published beyond loopback is refused unless ALLOW_LAN_PROXY=1"
+gate() { # <host_ip line or empty> -> exit status of lan_publish_gate
+  parse_stack_config "$(published "$1" 8080)"
+  lan_publish_gate >/dev/null 2>&1
+}
+for ip in '        host_ip: 127.0.0.1
+' '        host_ip: "127.0.0.1"
+' '        host_ip: 127.8.9.1
+' '        host_ip: ::1
+' '        host_ip: "0:0:0:0:0:0:0:1"
+' '        host_ip: "::ffff:127.0.0.1"
+'; do
+  unset ALLOW_LAN_PROXY
+  gate "$ip"; rc=$?; eq "loopback binding passes: $(tr -d '\n ' <<<"$ip")" "$rc" 0
+done
+for ip in '' '        host_ip: 0.0.0.0
+' '        host_ip: "::"
+' '        host_ip: 192.168.1.5
+' '        host_ip: 203.0.113.9
+' '        host_ip: not-an-address
+'; do
+  unset ALLOW_LAN_PROXY
+  gate "$ip"; rc=$?; eq "beyond loopback is refused: [$(tr -d '\n ' <<<"$ip")]" "$rc" 1
+  ALLOW_LAN_PROXY=1 gate "$ip"; rc=$?; eq "  and passes with ALLOW_LAN_PROXY=1" "$rc" 0
+done
+unset ALLOW_LAN_PROXY
+parse_stack_config "$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n      - mode: ingress\n        target: 8080\n        published: "9090"\n')"
+lan_publish_gate >/dev/null 2>&1; eq "one loopback port and one published on every interface is refused" "$?" 1
+parse_stack_config "$(published '' 8080)"
+out="$(lan_publish_gate 2>&1 || true)"
+case "$out" in *ERROR*"every interface:8080"*"X-Forwarded-For"*"ALLOW_LAN_PROXY=1"*) r=says-why ;; *) r="[$out]" ;; esac
+eq "the refusal names where Caddy is published, the spoofing risk and the opt-in" "$r" says-why
+out="$(ALLOW_LAN_PROXY=1 lan_publish_gate 2>&1 || true)"
+case "$out" in *WARNING*"X-Forwarded-For"*) r=warns ;; *) r="[$out]" ;; esac
+eq "the opt-in still warns loudly" "$r" warns
+parse_stack_config "$(published '        host_ip: 127.0.0.1
+' 8080)"
+eq "a loopback binding prints nothing" "$(lan_publish_gate 2>&1)" ""
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASSED"; else echo "$FAILS FAILED"; exit 1; fi

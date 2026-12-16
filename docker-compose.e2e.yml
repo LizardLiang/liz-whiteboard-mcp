@@ -7,6 +7,8 @@
 #    moves to 18080. Bring the stack up with PUBLIC_ORIGIN=http://localhost:18080
 #    to match: OAuth audience validation compares the `resource` request
 #    parameter against MCP_RESOURCE_URI, and any mismatch 401s every MCP call.
+#    The same PUBLIC_ORIGIN is the app's APP_BASE_URL and CLIENT_URL, the only
+#    address the production app signs anyone in on: open the stack there.
 #
 # 2. APP BUILD WITH VITE_E2E_HOOKS=1. Canvas content paints to a single <canvas>
 #    element — there are no DOM nodes, no data-testid attributes, nothing

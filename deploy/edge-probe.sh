@@ -11,9 +11,8 @@
 # 127.0.0.1:8080 skips the edge and says nothing about it.
 
 # Where docker-compose.yml publishes Caddy comes from docker compose config:
-# parse_stack_config (deploy/stack-config.sh) sets CADDY_PUBLISHED_PORT and
-# CADDY_PUBLISHED_HOST_IP (* for every interface). Without it, 8080 on
-# 127.0.0.1, the compose default.
+# parse_stack_config (deploy/stack-config.sh) sets CADDY_PUBLISHED_PAIRS, one
+# "host port" line per published port (* for every interface).
 
 # Prints the response body of a GET and exits with curl's status. run.sh uses
 # curl; the tests replace it to ask from inside a container. A 2xx is an answer.
@@ -239,6 +238,67 @@ edge_address_is_here() { # <dotted quad or expanded IPv6>
   return 1
 }
 
+# A host_ip as compose prints it (quotes, brackets, zone allowed) as a dotted
+# quad or an expanded IPv6 address. Returns 1 for * and for anything that is not
+# an address.
+edge_published_address() { # <host_ip>
+  local ip="${1//[\"\']/}" status=0 address
+  ip="${ip#[}"
+  ip="${ip%]}"
+  [ "$ip" != "*" ] || return 1
+  address="$(edge_ipv4_literal "$ip")" || status=$?
+  if [ "$status" -ne 0 ]; then
+    address="$(edge_ipv6_expand "$ip")" || return 1
+  fi
+  echo "$address"
+}
+
+# 0 when every port the proxy service publishes is bound to loopback only. A
+# binding to every interface, to an unspecified address, to a LAN address or to
+# something that is not an address is beyond loopback.
+caddy_published_on_loopback_only() {
+  local host port address why
+  while read -r host port; do
+    [ -n "$host" ] || continue
+    address="$(edge_published_address "$host")" || return 1
+    why="$(edge_address_is_here "$address")" || return 1
+    [[ "$why" == *loopback* ]] || return 1
+  done <<<"${CADDY_PUBLISHED_PAIRS:-$CADDY_DEFAULT_HOST_IP $CADDY_DEFAULT_PORT}"
+  return 0
+}
+
+# Decides whether run.sh may publish Caddy where compose says. Caddy trusts the
+# compose gateway as its proxy, and a LAN client that reaches a port published
+# beyond loopback arrives from that gateway too (Docker's NAT), so it can send any
+# X-Forwarded-For and every per-IP limit (login throttling) keys on a value it
+# chose. Returns 1 (with the reason) unless ALLOW_LAN_PROXY=1, which prints a
+# warning and returns 0.
+lan_publish_gate() {
+  caddy_published_on_loopback_only && return 0
+  local where
+  where="$(tr '\n' ',' <<<"${CADDY_PUBLISHED_PAIRS:-}" | sed 's/ /:/g; s/,$//; s/\*:/every interface:/g')"
+  if [ "${ALLOW_LAN_PROXY:-0}" = "1" ]; then
+    echo "[run] WARNING: docker-compose publishes Caddy beyond loopback ($where) and ALLOW_LAN_PROXY=1 lets it start. Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed. Put the edge nginx on the LAN address and publish Caddy on 127.0.0.1." >&2
+    return 0
+  fi
+  echo "[run] ERROR: docker-compose publishes Caddy beyond loopback ($where). Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed." >&2
+  echo "[run] Publish Caddy on 127.0.0.1 and let the edge nginx listen on the LAN address (README, \"Edge nginx\"). Set ALLOW_LAN_PROXY=1 only for a throwaway stack." >&2
+  return 1
+}
+
+# 0 when <address> (normalised) and <port> are where compose publishes Caddy on
+# one specific interface address: a request there reaches Caddy without the edge.
+edge_is_published_address() { # <normalised address> <port>
+  local host port published
+  [ -n "$2" ] || return 1
+  while read -r host port; do
+    [ -n "$host" ] || continue
+    published="$(edge_published_address "$host")" || continue
+    [ "$port" = "$((10#$2))" ] && [ "$published" = "$1" ] && return 0
+  done <<<"${CADDY_PUBLISHED_PAIRS:-$CADDY_DEFAULT_HOST_IP $CADDY_DEFAULT_PORT}"
+  return 1
+}
+
 # Why the probe cannot run for a public origin, or nothing when it can. Decided
 # once, here:
 #   - the origin is unset or not a plain http(s) origin;
@@ -246,15 +306,15 @@ edge_address_is_here() { # <dotted quad or expanded IPv6>
 #     (hex, octal, short, expanded or mapped IPv6) that is loopback or
 #     unspecified, or a name that RESOLVES to one: that request ends at this
 #     machine;
-#   - the port is the one compose publishes Caddy on, and that is not loopback only
-#     (CADDY_PUBLISHED_HOST_IP is *, 0.0.0.0, :: or an address): a request to
-#     this machine on it reaches Caddy without the edge. Published on 127.0.0.1
-#     (the default) only loopback reaches it, and loopback is skipped anyway.
+#   - the host is one specific address compose publishes Caddy on, on that port
+#     (CADDY_PUBLISHED_PAIRS): a request there reaches Caddy without the edge.
+#     Another host on that port, or the same host on another port, crosses an
+#     edge and is probed.
 # A machine's own interface address on any other port is probed: on a single
 # host the edge nginx listens on that address (443) and the request crosses it.
 # A host that does not resolve is left to the probe itself ("no answer").
 probe_skip_reason() { # <public origin>
-  local origin="${1%/}" host bare port address why status published_on
+  local origin="${1%/}" host bare port address why status
   local origin_re='^https?://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(:[0-9]+)?$'
   if [ -z "$origin" ]; then
     echo "PUBLIC_ORIGIN is unset"
@@ -276,16 +336,6 @@ probe_skip_reason() { # <public origin>
     echo "PUBLIC_ORIGIN ($origin) names this machine (loopback), so there is no edge to test through"
     return 0
   fi
-  if [ -n "$port" ] && [ "$((10#$port))" -eq "${CADDY_PUBLISHED_PORT:-8080}" ]; then
-    published_on="${CADDY_PUBLISHED_HOST_IP-127.0.0.1}"
-    case "$published_on" in
-      127.* | ::1) ;;
-      *)
-        echo "PUBLIC_ORIGIN ($origin) uses port $((10#$port)), which docker-compose publishes on ${published_on/\*/every interface}: a request to this machine there reaches Caddy without the edge, so it cannot test the edge"
-        return 0
-        ;;
-    esac
-  fi
   # A literal address is judged as written, whatever the resolver tools of this
   # host are (Git Bash and minimal images have neither getent nor dscacheutil).
   status=0
@@ -301,6 +351,10 @@ probe_skip_reason() { # <public origin>
     echo "PUBLIC_ORIGIN ($origin) is $why, so there is no edge to test through"
     return 0
   fi
+  if [ -n "$address" ] && edge_is_published_address "$address" "$port"; then
+    echo "PUBLIC_ORIGIN ($origin) is $address on port $((10#$port)), where docker-compose publishes Caddy: a request there reaches Caddy without the edge, so it cannot test the edge"
+    return 0
+  fi
   while read -r address; do
     [ -n "$address" ] || continue
     if [[ "$address" == *:* ]]; then
@@ -308,6 +362,10 @@ probe_skip_reason() { # <public origin>
     fi
     if why="$(edge_address_is_here "$address")"; then
       echo "PUBLIC_ORIGIN ($origin) resolves to $address, $why, so there is no edge to test through"
+      return 0
+    fi
+    if edge_is_published_address "$address" "$port"; then
+      echo "PUBLIC_ORIGIN ($origin) resolves to $address on port $((10#$port)), where docker-compose publishes Caddy: a request there reaches Caddy without the edge, so it cannot test the edge"
       return 0
     fi
   done < <(resolve_host "$host")

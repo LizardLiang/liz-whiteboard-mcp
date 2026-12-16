@@ -75,6 +75,9 @@ fi
 # shellcheck source=deploy/edge-probe.sh
 . "$(dirname "$0")/edge-probe.sh"
 parse_stack_config "$(docker compose config 2>/dev/null || true)"
+# Caddy published beyond loopback lets a LAN client choose its own rate-limit
+# key (X-Forwarded-For): refuse unless ALLOW_LAN_PROXY=1.
+lan_publish_gate || exit 1
 RECREATE=()
 NET_ID=""
 if [[ -n "$PROJECT" ]]; then
@@ -116,6 +119,7 @@ PROBE_URL=""
 [[ -n "$PROBE_SKIP" ]] || PROBE_URL="$(probe_url "$PUBLIC_URL")"
 echo "[run] stack → http://localhost:8080   (app at /, MCP at /mcp)"
 echo "[run] Caddy trusts $WANT_EDGE as the edge; the app warns when a client is keyed by any address inside $WANT_SUBNET"
+echo "[run] people sign in only on PUBLIC_ORIGIN and the addresses in CLIENT_URL (.env): list every LAN IP or extra name users open, or sign-in says the address is not allowed"
 if [[ -n "$PROBE_SKIP" ]]; then
   echo "[run] edge probe skipped: $PROBE_SKIP. Set PUBLIC_ORIGIN in .env to the edge's public origin (https://host[:port], no path) to have this script check the trust after start."
 elif ! command -v curl >/dev/null 2>&1; then
