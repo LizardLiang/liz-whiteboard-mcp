@@ -513,7 +513,8 @@ for mode in noflag empty fail; do
 done
 PATH="$STUB_DIR:$PATH" STUB_MODE=empty stack_compose_config >/dev/null 2>&1; eq "stack_compose_config returns 1 for an empty config" "$?" 1
 rm -rf "$STUB_DIR" "$RUN_DIR"
-unset STUB_UP_LOGecho "== the project name and issuer are read without a pipe that can take SIGPIPE"
+unset STUB_UP_LOG
+echo "== the project name and issuer are read without a pipe that can take SIGPIPE"
 parse_stack_config "$(printf 'name: first\nname: second\nservices:\n  app:\n    environment:\n      OAUTH_ISSUER: "http://a"\n      OAUTH_ISSUER: http://b\n')"
 eq "first name wins" "$PROJECT" "first"
 eq "first issuer wins, quotes dropped" "$PUBLIC_URL" "http://a"
