@@ -115,6 +115,8 @@ done
 echo "== public numbers in other spellings are still probed"
 eq "hex" "$(probed http://0xcb00710a)" "http://0xcb00710a/__edge-probe"
 eq "octal" "$(probed http://0313.0.0161.012)" "http://0313.0.0161.012/__edge-probe"
+eq "a name that starts with numbers" "$(probed https://1.2.3.4.5.example.com)" "https://1.2.3.4.5.example.com/__edge-probe"
+eq "::2 and 0.1.2.3 are not loopback or unspecified" "$(probed 'http://[::2]')$(probed http://0.1.2.3)" "http://[::2]/__edge-probe""http://0.1.2.3/__edge-probe"
 eq "mapped public IPv6" "$(probed 'http://[::ffff:cb00:710a]')" "http://[::ffff:cb00:710a]/__edge-probe"
 
 echo "== the port Caddy publishes is never probed"

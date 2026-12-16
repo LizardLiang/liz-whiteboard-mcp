@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The edge probe of deploy/run.sh and deploy/test-proxy-chain.sh (sourced, not
-# run). Needs deploy/stack-config.sh for is_cidr, is_ipv4 and ip_to_int.
+# run). Needs deploy/stack-config.sh for is_cidr, is_ipv4, ip_to_int and int_to_ip.
 #
 # A real client never has an address inside the compose network. When Caddy
 # keys a request by an address inside the stack network (STACK_SUBNET), a proxy
@@ -140,6 +140,8 @@ resolve_host() { # <host>
 # name), 2 when it is numeric but not a valid address.
 edge_ipv4_literal() { # <host>
   local part rest="$1" count=0 value=0 n last room
+  # A host is a number only when EVERY label is one (1.2.3.4.5.example.com is a name).
+  [[ "$1" =~ ^(0[xX][0-9a-fA-F]*|[0-9]+)(\.(0[xX][0-9a-fA-F]*|[0-9]+))*$ ]] || return 1
   while :; do
     part="${rest%%.*}"
     [[ "$part" =~ ^(0[xX][0-9a-fA-F]*|[0-9]+)$ ]] || return 1
@@ -211,7 +213,7 @@ edge_ipv6_expand() { # <text>
 
 # Words for what a normalised address is, or nothing (returns 1) when it is not
 # this machine. THE one decision about "loopback or unspecified": 127.0.0.0/8,
-# 0.0.0.0/8, ::1, ::, and an IPv4-mapped or IPv4-compatible IPv6 form of those.
+# 0.0.0.0, ::1, ::, and an IPv4-mapped IPv6 form of those.
 # The address is a dotted quad or the output of edge_ipv6_expand. This machine's
 # own interface addresses are NOT here: a request to one on the edge port still
 # crosses the edge (see probe_skip_reason).
@@ -220,7 +222,7 @@ edge_address_is_here() { # <dotted quad or expanded IPv6>
   case "$a" in
     0:0:0:0:0:0:0:0) echo "the unspecified address"; return 0 ;;
     0:0:0:0:0:0:0:1) echo "a loopback address"; return 0 ;;
-    0:0:0:0:0:ffff:*:* | 0:0:0:0:0:0:*:*)
+    0:0:0:0:0:ffff:*:*)
       lo="${a##*:}"
       hi="${a%:*}"
       hi="${hi##*:}"
@@ -230,7 +232,7 @@ edge_address_is_here() { # <dotted quad or expanded IPv6>
   case "$a" in
     *:*) return 1 ;;
     127.*) echo "a loopback address"; return 0 ;;
-    0.*) echo "the unspecified address"; return 0 ;;
+    0.0.0.0) echo "the unspecified address"; return 0 ;;
   esac
   return 1
 }
