@@ -66,25 +66,47 @@ config_network_field() { # <field> <compose config text>
 # What `docker compose --profile '*' config --no-env-resolution` resolves: the
 # one view the gate judges. `--profile '*'` lists every service, including one
 # under a `profiles:` entry that is not active (`docker compose up <name>`
-# starts it anyway). `--no-env-resolution` does not read `env_file` contents,
-# so an env_file missing on this host cannot hide a service; `ports:` never
-# depends on them, and `${VAR}` interpolation still applies. There is no
-# second attempt with a smaller view: when this cannot build the config (a
-# compose without the flag, bad YAML, a missing `extends` file), or the config
-# has no `services:`, it prints compose's error and returns 1.
+# starts it anyway). The flag first exists in Compose v2.35.0. `ports:` never
+# depends on an env_file's contents, and `${VAR}` interpolation still applies.
+# Compose v5.0.0 and later also tolerate an env_file missing on this host with
+# the flag; v2.35 to v2.40 still fail on one, so there the file must exist (it
+# can be empty). There is no second attempt with a smaller view: when this
+# cannot build the config (a compose without the flag, bad YAML, a missing
+# `extends` or env_file), or the config has no `services:`, it prints compose's
+# error and returns 1. A hint follows only when the error is the known cause.
 stack_compose_config() {
   local out err err_file
   err_file="$(mktemp)" || { echo "[run] ERROR: cannot create a temporary file to read the compose config" >&2; return 1; }
+  trap 'rm -f "$err_file"; exit 130' INT TERM
   if out="$(docker compose --profile '*' config --no-env-resolution 2>"$err_file")" && grep -q '^services:' <<<"$out"; then
     rm -f "$err_file"
+    trap - INT TERM
     printf '%s\n' "$out"
     return 0
   fi
   err="$(cat "$err_file")"
   rm -f "$err_file"
-  echo "[run] ERROR: \`docker compose --profile '*' config --no-env-resolution\` did not give a readable config, so the ports it publishes cannot be judged (the flag needs Docker Compose v2.24 or newer):" >&2
+  trap - INT TERM
+  echo "[run] ERROR: \`docker compose --profile '*' config --no-env-resolution\` did not give a readable config, so the ports it publishes cannot be judged:" >&2
   echo "${err:-(no error output, and no services in the config)}" >&2
+  case "$err" in
+    *"unknown flag: --no-env-resolution"*)
+      echo "[run] this Docker Compose ($(docker compose version --short 2>/dev/null || echo unknown)) lacks --no-env-resolution: it needs Compose v2.35.0 or newer" >&2 ;;
+    *"env file "*"not found"*|*"env_file"*)
+      echo "[run] create the missing env_file (it can be empty): Compose v2.35 to v2.40 reads env_file even with --no-env-resolution; only v5.0.0 and later tolerate a missing one" >&2 ;;
+  esac
   return 1
+}
+
+# "service mode" for every service that sets network_mode (one line each).
+service_network_modes() { # <compose config text>
+  awk '
+    /^services:/ { in_services = 1; next }
+    /^[^ ]/ { in_services = 0 }
+    !in_services { next }
+    /^  [^ ]/ { cur = $0; sub(/^ +/, "", cur); sub(/:.*/, "", cur); gsub(/["\047]/, "", cur); next }
+    /^    network_mode:/ { v = $0; sub(/^    network_mode: */, "", v); gsub(/["\047]/, "", v); print cur, v }
+  ' <<<"$1"
 }
 
 # The "host port" lines of every entry in the `ports:` block of a compose
@@ -154,7 +176,8 @@ caddy_pairs_or_default() { # <pairs>
 # WANT_SUBNET (host bits cleared), WANT_GATEWAY and WANT_EDGE, the last three
 # falling back to the defaults of docker-compose.yml, and the published ports:
 # PROXY_PUBLISHED_PAIRS (the proxy's "host port" lines), ALL_PUBLISHED_PAIRS
-# (every service's, "service host port"; see service_published_pairs) and
+# (every service's, "service host port"; see service_published_pairs),
+# ALL_NETWORK_MODES ("service mode" per service that sets network_mode) and
 # CADDY_PUBLISHED_PAIRS (the proxy's, the default pair when the config shows none).
 # CADDY_PUBLISHED_HOST_IP and CADDY_PUBLISHED_PORT are the first pair.
 parse_stack_config() { # <compose config text>
@@ -186,6 +209,7 @@ parse_stack_config() { # <compose config text>
   # publishes through the same entries.
   PROXY_PUBLISHED_PAIRS="$(service_published_pairs proxy "$1")"
   ALL_PUBLISHED_PAIRS="$(service_published_pairs '*' "$1")"
+  ALL_NETWORK_MODES="$(service_network_modes "$1")"
   CADDY_PUBLISHED_PAIRS="$(caddy_pairs_or_default "$PROXY_PUBLISHED_PAIRS")"
   # These defaults must agree with docker-compose.yml and deploy/Caddyfile.
   read -r CADDY_PUBLISHED_HOST_IP CADDY_PUBLISHED_PORT <<<"$CADDY_PUBLISHED_PAIRS"

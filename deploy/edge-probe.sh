@@ -312,15 +312,93 @@ published_where() {
 # chose. Returns 1 (with the reason) unless ALLOW_LAN_PROXY=1, which prints a
 # warning and returns 0.
 lan_publish_gate() {
-  stack_published_on_loopback_only && return 0
-  local where
-  where="$(published_where)"
+  local hostnet where="" ports_ok=1
+  hostnet="$(host_network_services)"
+  stack_published_on_loopback_only || ports_ok=0
+  [ "$ports_ok" -eq 1 ] && [ -z "$hostnet" ] && return 0
+  [ "$ports_ok" -eq 1 ] || where="$(published_where)"
+  [ -z "$hostnet" ] || where="${where:+$where, }${hostnet//$'\n'/, } (a service on the host network listens on every host interface)"
   if [ "${ALLOW_LAN_PROXY:-0}" = "1" ]; then
     echo "[run] WARNING: docker-compose publishes the stack beyond loopback ($where) and ALLOW_LAN_PROXY=1 lets it start. Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed. Put the edge nginx on the LAN address and publish Caddy on 127.0.0.1." >&2
     return 0
   fi
-  echo "[run] ERROR: docker-compose publishes the stack beyond loopback or in a form this script cannot read ($where). Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed." >&2
+  echo "[run] ERROR: docker-compose publishes the stack beyond loopback, puts a service on the host network, or is in a form this script cannot read ($where). Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed." >&2
   echo "[run] Publish Caddy on 127.0.0.1 and let the edge nginx listen on the LAN address (README, \"Edge nginx\"); do not publish the app. Set ALLOW_LAN_PROXY=1 only for a throwaway stack." >&2
+  return 1
+}
+
+# "service network_mode: <mode>" for every service on the host network or
+# sharing a container that is not a service of this config (`container:<name>`
+# is never one). Nothing when none.
+host_network_services() {
+  local service mode
+  while read -r service mode; do
+    [ -n "$service" ] || continue
+    case "$mode" in host|container:*) echo "$service network_mode: $mode" ;; esac
+  done <<<"${ALL_NETWORK_MODES:-}"
+}
+
+# One line per container of the project that listens beyond loopback or shares
+# the host network or another project's container, read from `docker inspect`
+# lines "<id> <name> <network mode> <HostIp|HostPort/target/proto>...".
+live_exposure_offenders() { # <inspect lines>
+  local lines="$1" id name mode rest tok hostip port target oid oname ok
+  while read -r id name mode rest; do
+    [ -n "$id" ] || continue
+    name="${name#/}"
+    case "$mode" in
+      host) echo "$name network_mode: host" ;;
+      container:*)
+        target="${mode#container:}"; ok=0
+        while read -r oid oname _; do
+          [ -n "$oid" ] && [ -n "$target" ] || continue
+          oname="${oname#/}"
+          case "$oid" in "$target"*) ok=1 ;; esac
+          [ "$oname" != "$target" ] || ok=1
+        done <<<"$lines"
+        [ "$ok" -eq 1 ] || echo "$name network_mode: $mode (a container outside the project)" ;;
+    esac
+    for tok in $rest; do
+      hostip="${tok%%|*}"; port="${tok#*|}"; port="${port%%/*}"
+      case "$hostip" in 127.*|::1) continue ;; esac
+      [ -n "$hostip" ] || hostip="every interface"
+      echo "$name $(edge_bracket_host "$hostip"):$port"
+    done
+  done <<<"$lines"
+}
+
+# After `up`: judges what is LISTENING, whatever started it (an old container
+# `--no-recreate` kept, an orphan the config no longer names, network_mode).
+# Every running container labelled with the compose project is inspected. When
+# one listens beyond loopback, or cannot be read, the project is stopped (not
+# removed: volumes stay) and this returns 1, naming each. ALLOW_LAN_PROXY=1
+# skips it, as it skips lan_publish_gate.
+live_exposure_gate() {
+  [ "${ALLOW_LAN_PROXY:-0}" = "1" ] && return 0
+  local ids lines bad stop=(docker compose)
+  [ -z "${PROJECT:-}" ] || stop=(docker compose -p "$PROJECT")
+  if [ -n "${PROJECT:-}" ]; then
+    ids="$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter status=running --filter status=restarting)" || ids="?"
+  else
+    ids="$(docker compose ps -q)" || ids="?"
+  fi
+  bad=""
+  if [ "$ids" = "?" ]; then
+    bad="the containers of the project could not be listed"
+  elif [ -n "$ids" ]; then
+    # shellcheck disable=SC2086
+    if lines="$(docker inspect -f '{{.Id}} {{.Name}} {{.HostConfig.NetworkMode}}{{range $p, $b := .NetworkSettings.Ports}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}' $ids)"; then
+      bad="$(live_exposure_offenders "$lines")"
+    else
+      bad="the containers of the project could not be inspected"
+    fi
+  fi
+  [ -n "$bad" ] || return 0
+  echo "[run] ERROR: after start, the project listens beyond loopback or could not be judged:" >&2
+  sed 's/^/[run]   /' <<<"$bad" >&2
+  echo "[run] Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed. Stopping the project (containers kept, volumes kept)." >&2
+  "${stop[@]}" stop >&2 || echo "[run] ERROR: \`${stop[*]} stop\` failed: stop the project by hand" >&2
+  echo "[run] Fix docker-compose.yml so nothing listens beyond 127.0.0.1 and run deploy/run.sh again, or set ALLOW_LAN_PROXY=1 for a throwaway stack." >&2
   return 1
 }
 

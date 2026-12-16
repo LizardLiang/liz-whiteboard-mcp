@@ -424,9 +424,6 @@ case "$*" in
   "compose --profile * config --no-env-resolution")
     printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n  lanproxy:\n    profiles:\n      - lan\n    ports:\n      - mode: ingress\n        host_ip: 0.0.0.0\n        target: 8080\n        published: "4877"\n'
     ;;
-  "compose config")
-    printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n'
-    ;;
   "compose up"*) echo "UP-RAN" >>"$STUB_UP_LOG" ;;
 esac
 exit 0
@@ -468,11 +465,19 @@ case "$*" in
     case "$STUB_MODE" in
       lanproxy) printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n  lanproxy:\n    profiles:\n      - lan\n    ports:\n      - mode: ingress\n        target: 8080\n        published: "4945"\n  prof:\n    profiles:\n      - other\n    image: x\n' ;;
       loopback) printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n' ;;
+      hostnet) printf 'name: p\nservices:\n  web:\n    network_mode: host\n    image: x\n' ;;
+      containernet) printf 'name: p\nservices:\n  web:\n    network_mode: "container:other"\n    image: x\n' ;;
+      servicenet) printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n  side:\n    network_mode: service:web\n    image: x\n' ;;
       noflag) echo 'unknown flag: --no-env-resolution' >&2; exit 1 ;;
+      envfile) echo 'env file /srv/nope.env not found: stat /srv/nope.env: no such file or directory' >&2; exit 1 ;;
       empty) ;;
       fail) echo 'yaml: line 3: mapping values are not allowed here' >&2; exit 1 ;;
     esac
     ;;
+  # Tripwires: the gate reads only the one config above. A plain `config`
+  # (the old fallback's view) or a read without --no-env-resolution would
+  # let the leak through, so these two answer with a loopback-only stack
+  # or a failure that no longer matters.
   "compose --profile * config")
     echo 'env file /srv/nope.env not found' >&2
     exit 1
@@ -480,7 +485,28 @@ case "$*" in
   "compose config")
     printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n'
     ;;
-  "compose up"*) echo "UP-RAN" >>"$STUB_UP_LOG" ;;
+  "compose up"*)
+    echo "UP-RAN $*" >>"$STUB_UP_LOG"
+    # An attached `up` stays until the project is stopped (SIGTERM).
+    case " $* " in *" -d "*) ;; *) exec sleep "${STUB_UP_SECS:-20}" ;; esac
+    ;;
+  "compose -p p stop") echo "STOPPED" >>"$STUB_UP_LOG" ;;
+  "ps -q"*)
+    [ -z "$STUB_LIVE" ] || printf 'aaa111\nbbb222\n'
+    ;;
+  "inspect "*)
+    # The live state: what `docker inspect` says about the project's containers.
+    case "$STUB_LIVE" in
+      clean) printf 'aaa111 /p-web-1 p_default 127.0.0.1|4944/8080/tcp\nbbb222 /p-db-1 p_default\n' ;;
+      orphan) printf 'aaa111 /p-web-1 p_default 127.0.0.1|4944/8080/tcp\nbbb222 /p-extra-1 p_default 0.0.0.0|4993/9000/tcp\n' ;;
+      keepold) printf 'aaa111 /p-web-1 p_default 0.0.0.0|4944/8080/tcp ::|4944/8080/tcp\n' ;;
+      emptyhostip) printf 'aaa111 /p-web-1 p_default |4944/8080/tcp\n' ;;
+      hostnet) printf 'aaa111 /p-web-1 host\n' ;;
+      insidecontainer) printf 'aaa111 /p-web-1 p_default 127.0.0.1|4944/8080/tcp\nbbb222 /p-side-1 container:aaa111\n' ;;
+      outsidecontainer) printf 'aaa111 /p-web-1 p_default 127.0.0.1|4944/8080/tcp\nbbb222 /p-side-1 container:elsewhere\n' ;;
+      unreadable) exit 1 ;;
+    esac
+    ;;
 esac
 exit 0
 STUB
@@ -491,26 +517,116 @@ mkdir -p "$RUN_DIR/deploy"
 cp "$PWD/run.sh" "$PWD/stack-config.sh" "$PWD/edge-probe.sh" "$RUN_DIR/deploy/"
 : >"$RUN_DIR/deploy/oauth-private.pem"
 printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"
-run_with_mode() { # <what the one read does> [run.sh args]
+run_with_mode() { # <what the one read does> [run.sh args]; LIVE = what docker inspect reports after up
   local mode="$1"; shift
   : >"$STUB_UP_LOG"
-  out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE="$mode" ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh -d "$@" 2>&1)"; rc=$?
+  out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE="$mode" STUB_LIVE="${LIVE:-}" RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh -d "$@" 2>&1)"; rc=$?
 }
-run_with_mode lanproxy lanproxy
+run_attached() { # <read mode> : run.sh without -d
+  : >"$STUB_UP_LOG"
+  out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE="$1" STUB_LIVE="${LIVE:-}" STUB_UP_SECS=4 RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh 2>&1)"; rc=$?
+}
+run_with_mode lanproxy lanproxy # the second word is the service name run.sh forwards to `up`
 eq "a profiled service on every interface, another profile with a missing env_file: run.sh -d lanproxy exits 1" "$rc" 1
 case "$out" in *ERROR*"lanproxy every interface:4945"*|*ERROR*"lanproxy 0.0.0.0:4945"*) r=judged ;; *) r="[$out]" ;; esac
 eq "lanproxy is judged and named" "$r" judged
 eq "and never reaches docker compose up" "$(cat "$STUB_UP_LOG")" ""
 run_with_mode loopback
 eq "a loopback-only stack: run.sh exits 0" "$rc" 0
-eq "and up ran" "$(cat "$STUB_UP_LOG")" "UP-RAN"
+case "$(cat "$STUB_UP_LOG")" in "UP-RAN "*) r=ran ;; *) r="[$(cat "$STUB_UP_LOG")]" ;; esac
+eq "and up ran" "$r" ran
 for mode in noflag empty fail; do
   run_with_mode "$mode"
   eq "the read fails ($mode): run.sh exits 1, though plain config is loopback only" "$rc" 1
-  case "$out" in *"unknown flag: --no-env-resolution"*"v2.24"*|*"v2.24"*"unknown flag: --no-env-resolution"*|*"mapping values are not allowed"*|*"no services in the config"*) r=prints-compose-error ;; *) r="[$out]" ;; esac
+  case "$out" in *"unknown flag: --no-env-resolution"*"v2.35.0"*|*"mapping values are not allowed"*|*"no services in the config"*|*"env file /srv/nope.env not found"*"create the missing env_file"*) r=prints-compose-error ;; *) r="[$out]" ;; esac
   eq "and prints compose's error ($mode)" "$r" prints-compose-error
   eq "and never reaches docker compose up ($mode)" "$(cat "$STUB_UP_LOG")" ""
+  case "$mode" in
+    noflag) case "$out" in *"v2.24"*) r="[still says v2.24]" ;; *"v2.35.0"*) r=hint ;; *) r="[$out]" ;; esac ;;
+    *) case "$out" in *"v2.35"*|*"v5.0.0"*) r="[hint on an unrelated failure: $out]" ;; *) r=no-hint ;; esac ;;
+  esac
+  case "$mode" in noflag) eq "the version hint names v2.35.0, not v2.24 ($mode)" "$r" hint ;; *) eq "no version hint over a different failure ($mode)" "$r" no-hint ;; esac
 done
+run_with_mode envfile
+eq "a missing env_file fails the read: run.sh exits 1" "$rc" 1
+case "$out" in *"env file /srv/nope.env not found"*"create the missing env_file (it can be empty)"*) r=says-create ;; *) r="[$out]" ;; esac
+eq "and the message says to create the file" "$r" says-create
+case "$out" in *"needs Compose v2.35.0"*) r="[version hint]" ;; *) r=no-version-hint ;; esac
+eq "without a version hint" "$r" no-version-hint
+eq "and never reaches up" "$(cat "$STUB_UP_LOG")" ""
+
+echo "== network_mode host or an outside container is refused before up"
+unset ALLOW_LAN_PROXY
+run_with_mode hostnet
+eq "a service on network_mode: host: run.sh exits 1" "$rc" 1
+case "$out" in *ERROR*"web network_mode: host"*) r=names-web ;; *) r="[$out]" ;; esac
+eq "and names the service" "$r" names-web
+eq "before up runs" "$(cat "$STUB_UP_LOG")" ""
+run_with_mode containernet
+eq "network_mode: container:<name> exits 1" "$rc" 1
+case "$out" in *ERROR*"web network_mode: container:other"*) r=names-web ;; *) r="[$out]" ;; esac
+eq "and names it" "$r" names-web
+eq "before up runs" "$(cat "$STUB_UP_LOG")" ""
+run_with_mode servicenet
+eq "network_mode: service:web inside the stack passes" "$rc" 0
+ALLOW_LAN_PROXY=1 run_with_mode hostnet
+eq "network_mode: host with ALLOW_LAN_PROXY=1 passes" "$rc" 0
+case "$out" in *WARNING*"web network_mode: host"*) r=warns ;; *) r="[$out]" ;; esac
+eq "and warns" "$r" warns
+
+echo "== after up, what is listening is judged, whatever started it"
+for live in orphan keepold emptyhostip hostnet outsidecontainer unreadable; do
+  LIVE="$live" run_with_mode loopback
+  eq "live $live: run.sh -d exits 1" "$rc" 1
+  eq "live $live: the project is stopped, not removed" "$(grep -c '^STOPPED$' "$STUB_UP_LOG")" 1
+  case "$out" in *ERROR*"after start"*) r=refused ;; *) r="[$out]" ;; esac
+  eq "live $live: with the reason" "$r" refused
+done
+LIVE=orphan run_with_mode loopback
+case "$out" in *"p-extra-1 0.0.0.0:4993"*) r=names-binding ;; *) r="[$out]" ;; esac
+eq "an orphan on 0.0.0.0 is named with its binding" "$r" names-binding
+case "$out" in *"p-web-1"*) r="[named a loopback container]" ;; *) r=only-offender ;; esac
+eq "and the loopback container is not named" "$r" only-offender
+LIVE=keepold run_with_mode loopback --no-recreate
+case "$out" in *"p-web-1 0.0.0.0:4944"*"p-web-1 [::]:4944"*) r=names-both ;; *) r="[$out]" ;; esac
+eq "--no-recreate keeping an old 0.0.0.0 and :: binding: both named" "$r" names-both
+case "$(cat "$STUB_UP_LOG")" in *"--no-recreate"*"STOPPED"*) r=ran-then-stopped ;; *) r="[$(cat "$STUB_UP_LOG")]" ;; esac
+eq "and up ran before the stop" "$r" ran-then-stopped
+case "$(cat "$STUB_UP_LOG")" in *"--remove-orphans"*) r=removes-orphans ;; *) r=no ;; esac
+eq "up always gets --remove-orphans" "$r" removes-orphans
+LIVE=clean run_with_mode loopback
+eq "a loopback-only stack passes the live check" "$rc" 0
+eq "and is not stopped" "$(grep -c '^STOPPED$' "$STUB_UP_LOG")" 0
+LIVE=insidecontainer run_with_mode loopback
+eq "container:<id> naming a container of the project passes" "$rc" 0
+LIVE=orphan ALLOW_LAN_PROXY=1 run_with_mode loopback
+eq "ALLOW_LAN_PROXY=1 skips the live check: a 0.0.0.0 orphan passes" "$rc" 0
+eq "and nothing is stopped" "$(grep -c '^STOPPED$' "$STUB_UP_LOG")" 0
+
+echo "== attached: the live check polls while up runs"
+LIVE=orphan run_attached loopback
+eq "run.sh without -d, an orphan on 0.0.0.0: exits 1" "$rc" 1
+eq "the project is stopped" "$(grep -c '^STOPPED$' "$STUB_UP_LOG")" 1
+case "$out" in *"p-extra-1 0.0.0.0:4993"*) r=names-binding ;; *) r="[$out]" ;; esac
+eq "naming the binding" "$r" names-binding
+LIVE=clean run_attached loopback
+eq "without -d, a loopback-only stack: up runs to its end and run.sh exits 0" "$rc" 0
+eq "and nothing is stopped" "$(grep -c '^STOPPED$' "$STUB_UP_LOG")" 0
+unset LIVE
+
+echo "== a SIGTERM during the config read removes the temporary file"
+SIG_TMP="$(mktemp -d)"
+SIG_STUB="$(mktemp -d)"
+printf '#!/bin/sh\nsleep 2\necho "name: p"; echo "services:"\n' >"$SIG_STUB/docker"
+chmod +x "$SIG_STUB/docker"
+( PATH="$SIG_STUB:$PATH" TMPDIR="$SIG_TMP" stack_compose_config >/dev/null 2>&1 ) &
+sig_pid=$!
+sleep 1
+kill -TERM "$sig_pid" 2>/dev/null
+wait "$sig_pid" 2>/dev/null
+eq "stack_compose_config exits 130 on SIGTERM" "$?" 130
+eq "and leaves no temporary file" "$(ls -A "$SIG_TMP" | wc -l | tr -d ' ')" 0
+rm -rf "$SIG_TMP" "$SIG_STUB"
 PATH="$STUB_DIR:$PATH" STUB_MODE=empty stack_compose_config >/dev/null 2>&1; eq "stack_compose_config returns 1 for an empty config" "$?" 1
 rm -rf "$STUB_DIR" "$RUN_DIR"
 unset STUB_UP_LOG

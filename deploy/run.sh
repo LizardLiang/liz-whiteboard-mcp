@@ -129,4 +129,40 @@ else
   echo "[run] probing $PROBE_URL once after start"
   probe_when_up "$PROBE_URL" &
 fi
-exec docker compose up --build ${RECREATE[@]+"${RECREATE[@]}"} "$@"
+# The config gate above judges what the config says. The live gate judges what
+# is listening after `up`, whatever started it: a container `--no-recreate`
+# kept, an orphan the config no longer names, `network_mode`. Orphans are
+# removed. Detached (-d, --detach, --wait): one check after `up` returns.
+# Attached: `up` runs in the background and the live gate polls until it ends
+# (every RUN_WATCH_INTERVAL seconds, default 3; every 30 after ten minutes). A
+# violation stops the project and ends `up`. Ctrl-C reaches `up` as SIGTERM,
+# which stops the stack the same way. Either way the exposure window is the
+# seconds between a container starting and the check.
+detached=0
+for arg in "$@"; do
+  case "$arg" in -d|--detach|--wait) detached=1 ;; esac
+done
+UP=(docker compose up --build --remove-orphans ${RECREATE[@]+"${RECREATE[@]}"} "$@")
+if [[ "$detached" -eq 1 ]]; then
+  up_rc=0
+  "${UP[@]}" || up_rc=$?
+  live_exposure_gate || exit 1
+  exit "$up_rc"
+fi
+"${UP[@]}" &
+UP_PID=$!
+trap 'kill -TERM "$UP_PID" 2>/dev/null || true' INT TERM
+watch_started=$SECONDS
+while kill -0 "$UP_PID" 2>/dev/null; do
+  if ! live_exposure_gate; then
+    kill -TERM "$UP_PID" 2>/dev/null || true
+    wait "$UP_PID" 2>/dev/null || true
+    exit 1
+  fi
+  if (( SECONDS - watch_started < 600 )); then sleep "${RUN_WATCH_INTERVAL:-3}"; else sleep 30; fi
+done
+up_rc=0
+wait "$UP_PID" || up_rc=$?
+trap - INT TERM
+live_exposure_gate || exit 1
+exit "$up_rc"
