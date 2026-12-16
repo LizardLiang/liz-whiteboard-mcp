@@ -121,7 +121,7 @@ eq "mapped public IPv6" "$(probed 'http://[::ffff:cb00:710a]')" "http://[::ffff:
 
 echo "== the published port comes from docker compose config"
 published() { # <host_ip line or empty> <published>
-  printf 'name: p\nservices:\n  app:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 3000\n        published: "3000"\n  proxy:\n    image: caddy:2\n    ports:\n      - mode: ingress\n%s        target: 8080\n        published: "%s"\n        protocol: tcp\n  mcp:\n    ports:\n      - mode: ingress\n        host_ip: 10.8.8.8\n        target: 1\n        published: "1"\n' "$1" "$2"
+  printf 'name: p\nservices:\n  app:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 3000\n        published: "3000"\n  proxy:\n    image: caddy:2\n    ports:\n      - mode: ingress\n%s        target: 8080\n        published: "%s"\n        protocol: tcp\n  mcp:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.2\n        target: 1\n        published: "1"\n' "$1" "$2"
 }
 parse_stack_config "$(published '        host_ip: 127.0.0.1
 ' 8080)"
@@ -372,8 +372,61 @@ parse_stack_config "$(published '        host_ip: "::"
 out="$(lan_publish_gate 2>&1 || true)"
 case "$out" in *"proxy [::]:4601"*) r=bracketed ;; *) r="[$out]" ;; esac
 eq "an IPv6 host is bracketed in the refusal" "$r" bracketed
+echo "== a host_ip nested under another key of the entry is not the entry's own (R13-M1)"
+nested="$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        target: 8080\n        published: "4777"\n        x-note:\n          host_ip: 127.0.0.1\n')"
+parse_stack_config "$nested"
+eq "a nested host_ip does not narrow the entry" "$(tr '\n' ',' <<<"$CADDY_PUBLISHED_PAIRS")" "* 4777,"
+unset ALLOW_LAN_PROXY
+lan_publish_gate >/dev/null 2>&1; eq "so the gate refuses it" "$?" 1
+parse_stack_config "$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        target: 8080\n        x-note: {host_ip: 127.0.0.1}\n        published: "4777"\n')"
+eq "an inline x-note flow map is not read either" "$(tr '\n' ',' <<<"$CADDY_PUBLISHED_PAIRS")" "* 4777,"
+parse_stack_config "$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        x-note:\n          published: "1"\n          host_ip: 127.0.0.1\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4778"\n')"
+eq "the entry's own keys still win after a nested block" "$(tr '\n' ',' <<<"$CADDY_PUBLISHED_PAIRS")" "127.0.0.1 4778,"
+lan_publish_gate >/dev/null 2>&1; eq "and a real loopback entry passes" "$?" 0
+parse_stack_config "$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - host_ip: 127.0.0.1\n        target: 8080\n        published: "4779"\n')"
+eq "host_ip on the dash line itself is the entry's" "$(tr '\n' ',' <<<"$CADDY_PUBLISHED_PAIRS")" "127.0.0.1 4779,"
+
+echo "== every service's ports are judged, not only proxy and app (R13-M2)"
+svc_cfg() { # <service name> <host_ip line or empty>
+  printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n  %s:\n    ports:\n      - mode: ingress\n%s        target: 8080\n        published: "9090"\n' "$1" "$2"
+}
+unset ALLOW_LAN_PROXY
+parse_stack_config "$(svc_cfg edge '')"
+lan_publish_gate >/dev/null 2>&1; eq "a renamed proxy on every interface is refused" "$?" 1
+out="$(lan_publish_gate 2>&1 || true)"
+case "$out" in *"edge every interface:9090"*) r=names-edge ;; *) r="[$out]" ;; esac
+eq "the refusal names that service" "$r" names-edge
+parse_stack_config "$(svc_cfg proxy2 '        host_ip: 0.0.0.0
+')"
+lan_publish_gate >/dev/null 2>&1; eq "an extends copy of the proxy on 0.0.0.0 is refused" "$?" 1
+ALLOW_LAN_PROXY=1 lan_publish_gate >/dev/null 2>&1; eq "  and passes with ALLOW_LAN_PROXY=1" "$?" 0
+unset ALLOW_LAN_PROXY
+parse_stack_config "$(svc_cfg edge '        host_ip: 127.0.0.1
+')"
+lan_publish_gate >/dev/null 2>&1; eq "a second service on loopback passes" "$?" 0
+parse_stack_config "$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n  worker:\n    image: x\n  db:\n    ports: []\n')"
+lan_publish_gate >/dev/null 2>&1; eq "a service whose ports: block holds nothing is refused" "$?" 1
+parse_stack_config "$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n  worker:\n    image: x\nnetworks:\n  default:\n    ipam:\n      config:\n        - subnet: 10.89.0.0/24\n')"
+lan_publish_gate >/dev/null 2>&1; eq "services without ports, and the networks block after them, are not judged" "$?" 0
+eq "the pairs of every service carry the service name" "$(tr '\n' ',' <<<"$ALL_PUBLISHED_PAIRS")" "proxy 127.0.0.1 8080,"
+
 echo "== the project name and issuer are read without a pipe that can take SIGPIPE"
 parse_stack_config "$(printf 'name: first\nname: second\nservices:\n  app:\n    environment:\n      OAUTH_ISSUER: "http://a"\n      OAUTH_ISSUER: http://b\n')"
 eq "first name wins" "$PROJECT" "first"
 eq "first issuer wins, quotes dropped" "$PUBLIC_URL" "http://a"
+# The scripts run under `set -euo pipefail` (run.sh). A config with many
+# matching lines (a duplicated name and issuer) makes `sed -n ...p | head -n 1`
+# write more than a pipe holds after `head` has exited: the unguarded pipe takes
+# SIGPIPE and pipefail turns it into rc 141. A few lines never do.
+BIG_FILE="$(mktemp)"
+{
+  printf 'name: first\nname: second\nservices:\n  app:\n    environment:\n      OAUTH_ISSUER: "http://a"\n      OAUTH_ISSUER: http://b\n'
+  for i in $(seq 1 30000); do printf 'name: dup%s\n      OAUTH_ISSUER: http://dup%s\n' "$i" "$i"; done
+} >"$BIG_FILE"
+for run in 1 2 3 4 5 6 7 8 9 10; do
+  bash -c 'set -euo pipefail; cd "$1"; . ./stack-config.sh; . ./edge-probe.sh; parse_stack_config "$(cat "$2")"; [ "$PROJECT" = first ] && [ "$PUBLIC_URL" = "http://a" ]' _ "$PWD" "$BIG_FILE" >/dev/null 2>&1 && r=0 || r=$?
+  [ "$r" -eq 0 ] || break
+done
+rm -f "$BIG_FILE"
+eq "parse_stack_config of a large config under set -euo pipefail exits 0 (no SIGPIPE, rc 141)" "$r" 0
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASSED"; else echo "$FAILS FAILED"; exit 1; fi

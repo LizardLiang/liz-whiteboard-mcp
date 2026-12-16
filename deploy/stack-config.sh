@@ -63,32 +63,59 @@ config_network_field() { # <field> <compose config text>
   ' <<<"$2"
 }
 
-# The "host port" lines of every entry in <service>'s `ports:` block of a
-# compose config (a range is expanded; * for every interface; ? for what could
-# not be read). Nothing when the service has no `ports:`.
-service_published_pairs() { # <service> <compose config text>
+# The "host port" lines of every entry in the `ports:` block of a compose
+# config (a range is expanded; * for every interface; ? for what could not be
+# read). With a <service> argument, that service's entries; with `*`, every
+# service's, each line led by the service name ("service host port"). Nothing
+# when no service has `ports:`.
+service_published_pairs() { # <service|*> <compose config text>
   awk -v svc="$1" '
+    function lead(s) { match(s, /^ */); return RLENGTH }
+    function pad(n,  s) { s = ""; while (n-- > 0) s = s " "; return s }
+    function emit(h, p) { print (svc == "*" ? cur " " : "") h, p }
     function flush(  n, r, lo, hi, p) {
       if (!open) return
       open = 0
-      if (published == "") { print host, "?"; return }
+      if (published == "") { emit(host, "?"); return }
       n = split(published, r, "-"); lo = r[1] + 0; hi = (n > 1 ? r[2] + 0 : lo)
-      for (p = lo; p <= hi && p - lo < 1024; p++) print host, p
+      for (p = lo; p <= hi && p - lo < 1024; p++) emit(host, p)
     }
-    $0 ~ "^  " svc ":" { in_svc = 1; in_ports = 0; next }
-    /^[^ ]|^  [^ ]/ { flush(); in_svc = 0; in_ports = 0 }
-    in_svc && /^    [^ ]/ { flush(); in_ports = ($0 ~ /^    ports:/); if (in_ports) saw = 1; next }
+    function end_service() {
+      flush()
+      if (saw && !entries) emit("?", "?")
+      saw = 0; entries = 0; in_ports = 0
+    }
+    /^services:/ { in_services = 1; next }
+    /^[^ ]/ { end_service(); in_services = 0; in_svc = 0 }
+    !in_services { next }
+    /^  [^ ]/ {
+      end_service()
+      cur = $0; sub(/^ +/, "", cur); sub(/:.*/, "", cur); gsub(/["\047]/, "", cur)
+      in_svc = (svc == "*" || cur == svc)
+      next
+    }
+    !in_svc { next }
+    /^    [^ ]/ { flush(); in_ports = ($0 ~ /^    ports:/); if (in_ports) saw = 1; next }
     in_ports && /^ +- / {
       flush()
-      line = $0; sub(/^ +- /, "", line)
-      if (line !~ /^[A-Za-z_]+:/) { print "?", "?"; entries++; next }
-      open = 1; host = "*"; published = ""; entries++
-      $0 = "  " line
+      line = $0; kind = lead($0) + 2; sub(/^ +- /, "", line)
+      entries++
+      if (line !~ /^[A-Za-z_]+:/) { emit("?", "?"); next }
+      open = 1; host = "*"; published = ""
+      $0 = pad(kind) line
     }
-    in_ports && /^ +host_ip:/ { host = $2; gsub(/["\047]/, "", host) }
-    in_ports && /^ +published:/ { published = $2; gsub(/["\047]/, "", published) }
-    END { flush(); if (saw && !entries) print "?", "?" }
+    # Only a key of the entry itself counts: a host_ip: nested under another
+    # key (x-note, labels) is not the entrys.
+    in_ports && open && lead($0) == kind && /^ +host_ip:/ { host = $2; gsub(/["\047]/, "", host) }
+    in_ports && open && lead($0) == kind && /^ +published:/ { published = $2; gsub(/["\047]/, "", published) }
+    END { end_service() }
   ' <<<"$2"
+}
+
+# The default "host port" pair for <pairs> when the compose config shows the
+# proxy publishing nothing. The one place that fallback is written.
+caddy_pairs_or_default() { # <pairs>
+  echo "${1:-$CADDY_DEFAULT_HOST_IP $CADDY_DEFAULT_PORT}"
 }
 # Reads what `docker compose config` resolved (shell environment and .env) from
 # the lines where it puts them: the project name at column 0, the network under
@@ -97,7 +124,8 @@ service_published_pairs() { # <service> <compose config text>
 # Sets PROJECT, PUBLIC_URL (the public origin, empty when the config has none),
 # WANT_SUBNET (host bits cleared), WANT_GATEWAY and WANT_EDGE, the last three
 # falling back to the defaults of docker-compose.yml, and the published ports:
-# PROXY_PUBLISHED_PAIRS and APP_PUBLISHED_PAIRS (see service_published_pairs),
+# PROXY_PUBLISHED_PAIRS (the proxy's "host port" lines), ALL_PUBLISHED_PAIRS
+# (every service's, "service host port"; see service_published_pairs) and
 # CADDY_PUBLISHED_PAIRS (the proxy's, the default pair when the config shows none).
 # CADDY_PUBLISHED_HOST_IP and CADDY_PUBLISHED_PORT are the first pair.
 parse_stack_config() { # <compose config text>
@@ -120,15 +148,18 @@ parse_stack_config() { # <compose config text>
   # The app's OAUTH_ISSUER is compose's PUBLIC_ORIGIN.
   PUBLIC_URL="$(sed -n '/^      OAUTH_ISSUER: */{s///p;q}' <<<"$1" | tr -d "\"'")"
   # Every port a service publishes, one "host port" line per entry: host_ip
-  # (absent = every interface, quotes dropped) and published, which compose
-  # prints in that order. An entry starts at its own `- ` line, so it never
+  # (absent = every interface, quotes dropped) and published, read only at the
+  # entry's own key indent. An entry starts at its own `- ` line, so it never
   # inherits the previous entry's host_ip. A missing published gives port `?`
   # (the host is still judged); an entry that is not a `key: value` line, or a
-  # `ports:` block with no entry, gives host `?`.
+  # `ports:` block with no entry, gives host `?`. Every service is judged, not
+  # only the ones named proxy and app: a renamed or `extends`-copied proxy
+  # publishes through the same entries.
   PROXY_PUBLISHED_PAIRS="$(service_published_pairs proxy "$1")"
-  APP_PUBLISHED_PAIRS="$(service_published_pairs app "$1")"
-  CADDY_PUBLISHED_PAIRS="${PROXY_PUBLISHED_PAIRS:-$CADDY_DEFAULT_HOST_IP $CADDY_DEFAULT_PORT}"
-  read -r CADDY_PUBLISHED_HOST_IP CADDY_PUBLISHED_PORT <<<"$CADDY_PUBLISHED_PAIRS"  # These defaults must agree with docker-compose.yml and deploy/Caddyfile.
+  ALL_PUBLISHED_PAIRS="$(service_published_pairs '*' "$1")"
+  CADDY_PUBLISHED_PAIRS="$(caddy_pairs_or_default "$PROXY_PUBLISHED_PAIRS")"
+  # These defaults must agree with docker-compose.yml and deploy/Caddyfile.
+  read -r CADDY_PUBLISHED_HOST_IP CADDY_PUBLISHED_PORT <<<"$CADDY_PUBLISHED_PAIRS"
   WANT_SUBNET="$(normalize_cidr "${WANT_SUBNET:-${STACK_SUBNET:-10.89.0.0/24}}")"
   WANT_GATEWAY="${WANT_GATEWAY:-${STACK_GATEWAY:-10.89.0.1}}"
   WANT_EDGE="${WANT_EDGE:-$WANT_GATEWAY/32}"

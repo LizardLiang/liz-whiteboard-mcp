@@ -254,9 +254,9 @@ edge_published_address() { # <host_ip>
 }
 
 # The proxy's published "host port" lines, the default pair when the caller has
-# not read a config. The one place that fallback is written.
+# not read a config.
 caddy_published_pairs() {
-  echo "${CADDY_PUBLISHED_PAIRS-$CADDY_DEFAULT_HOST_IP $CADDY_DEFAULT_PORT}"
+  caddy_pairs_or_default "${CADDY_PUBLISHED_PAIRS:-}"
 }
 
 # The address as written in a URL: IPv6 in brackets.
@@ -279,24 +279,29 @@ published_on_loopback_only() { # <pairs>
   [ "$seen" -eq 1 ]
 }
 
-# 0 when every port the proxy service and the app service publish is bound to
-# loopback only. The app counts: it runs with TRUST_PROXY, so a LAN client that
-# reaches it directly can choose its X-Forwarded-For too.
-caddy_published_on_loopback_only() {
+# 0 when every port any service publishes is bound to loopback only. The app
+# counts: it runs with TRUST_PROXY, so a LAN client that reaches it directly can
+# choose its X-Forwarded-For too, and so does any other service a deployment
+# adds (a second Caddy, a renamed proxy, an `extends` copy).
+stack_published_on_loopback_only() {
+  local service host port rest=""
+  while read -r service host port; do
+    [ -n "$service" ] || continue
+    rest+="$host $port"$'\n'
+  done <<<"${ALL_PUBLISHED_PAIRS:-}"
   published_on_loopback_only "$(caddy_published_pairs)" &&
-    { [ -z "${APP_PUBLISHED_PAIRS:-}" ] || published_on_loopback_only "$APP_PUBLISHED_PAIRS"; }
+    { [ -z "$rest" ] || published_on_loopback_only "$rest"; }
 }
 
-# "service host:port, ..." for the refusal text.
+# "service host:port, ..." for the refusal text: every service that publishes,
+# the proxy's default pair when the config shows it publishing nothing.
 published_where() {
-  local host port out="" label
-  for label in proxy app; do
-    while read -r host port; do
-      [ -n "$host" ] || continue
-      [ "$host" != "*" ] || host="every interface"
-      out="${out:+$out, }$label $(edge_bracket_host "$host"):$port"
-    done <<<"$([ "$label" = proxy ] && caddy_published_pairs || echo "${APP_PUBLISHED_PAIRS:-}")"
-  done
+  local service host port out=""
+  while read -r service host port; do
+    [ -n "$service" ] || continue
+    [ "$host" != "*" ] || host="every interface"
+    out="${out:+$out, }$service $(edge_bracket_host "$host"):$port"
+  done <<<"${ALL_PUBLISHED_PAIRS:-$(caddy_published_pairs | sed 's/^/proxy /')}"
   echo "$out"
 }
 
@@ -307,7 +312,7 @@ published_where() {
 # chose. Returns 1 (with the reason) unless ALLOW_LAN_PROXY=1, which prints a
 # warning and returns 0.
 lan_publish_gate() {
-  caddy_published_on_loopback_only && return 0
+  stack_published_on_loopback_only && return 0
   local where
   where="$(published_where)"
   if [ "${ALLOW_LAN_PROXY:-0}" = "1" ]; then
@@ -318,8 +323,11 @@ lan_publish_gate() {
   echo "[run] Publish Caddy on 127.0.0.1 and let the edge nginx listen on the LAN address (README, \"Edge nginx\"); do not publish the app. Set ALLOW_LAN_PROXY=1 only for a throwaway stack." >&2
   return 1
 }
+
 # 0 when <address> (normalised) and <port> are where compose publishes Caddy on
 # one specific interface address: a request there reaches Caddy without the edge.
+# A `*` pair (every interface, reachable only with ALLOW_LAN_PROXY=1) matches no
+# named host: the name may lead through an edge, and the probe then tells.
 edge_is_published_address() { # <normalised address> <port>
   local host port published
   [ -n "$2" ] || return 1
