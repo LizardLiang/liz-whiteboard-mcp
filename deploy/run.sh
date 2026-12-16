@@ -159,7 +159,8 @@ while kill -0 "$UP_PID" 2>/dev/null; do
     wait "$UP_PID" 2>/dev/null || true
     exit 1
   fi
-  if (( SECONDS - watch_started < 600 )); then sleep "${RUN_WATCH_INTERVAL:-3}"; else sleep 30; fi
+  if (( SECONDS - watch_started < 600 )); then sleep "${RUN_WATCH_INTERVAL:-3}" & else sleep 30 & fi
+  wait $! 2>/dev/null || true # a trapped Ctrl-C ends the wait at once
 done
 up_rc=0
 wait "$UP_PID" || up_rc=$?

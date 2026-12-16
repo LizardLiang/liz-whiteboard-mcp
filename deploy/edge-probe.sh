@@ -353,7 +353,8 @@ live_exposure_offenders() { # <inspect lines>
         while read -r oid oname _; do
           [ -n "$oid" ] && [ -n "$target" ] || continue
           oname="${oname#/}"
-          case "$oid" in "$target"*) ok=1 ;; esac
+          # An id prefix counts only at the 12 characters docker prints, so a short name like `db` cannot match by accident.
+          [ "${#target}" -lt 12 ] || case "$oid" in "$target"*) ok=1 ;; esac
           [ "$oname" != "$target" ] || ok=1
         done <<<"$lines"
         [ "$ok" -eq 1 ] || echo "$name network_mode: $mode (a container outside the project)" ;;
@@ -375,8 +376,8 @@ live_exposure_offenders() { # <inspect lines>
 # skips it, as it skips lan_publish_gate.
 live_exposure_gate() {
   [ "${ALLOW_LAN_PROXY:-0}" = "1" ] && return 0
-  local ids lines bad stop=(docker compose)
-  [ -z "${PROJECT:-}" ] || stop=(docker compose -p "$PROJECT")
+  local ids lines bad stop=(docker compose --profile "*")
+  [ -z "${PROJECT:-}" ] || stop=(docker compose -p "$PROJECT" --profile "*")
   if [ -n "${PROJECT:-}" ]; then
     ids="$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter status=running --filter status=restarting)" || ids="?"
   else
@@ -397,6 +398,9 @@ live_exposure_gate() {
   echo "[run] ERROR: after start, the project listens beyond loopback or could not be judged:" >&2
   sed 's/^/[run]   /' <<<"$bad" >&2
   echo "[run] Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed. Stopping the project (containers kept, volumes kept)." >&2
+  # Compose stop skips an orphan and a service under an inactive profile it was not asked for; stop every listed container directly as well.
+  # shellcheck disable=SC2086
+  [ "$ids" = "?" ] || [ -z "$ids" ] || docker stop $ids >&2 || true
   "${stop[@]}" stop >&2 || echo "[run] ERROR: \`${stop[*]} stop\` failed: stop the project by hand" >&2
   echo "[run] Fix docker-compose.yml so nothing listens beyond 127.0.0.1 and run deploy/run.sh again, or set ALLOW_LAN_PROXY=1 for a throwaway stack." >&2
   return 1

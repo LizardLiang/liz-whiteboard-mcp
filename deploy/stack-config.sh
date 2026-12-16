@@ -92,7 +92,7 @@ stack_compose_config() {
   case "$err" in
     *"unknown flag: --no-env-resolution"*)
       echo "[run] this Docker Compose ($(docker compose version --short 2>/dev/null || echo unknown)) lacks --no-env-resolution: it needs Compose v2.35.0 or newer" >&2 ;;
-    *"env file "*"not found"*|*"env_file"*)
+    *"env file "*"not found"*|*"env_file"*"not found"*)
       echo "[run] create the missing env_file (it can be empty): Compose v2.35 to v2.40 reads env_file even with --no-env-resolution; only v5.0.0 and later tolerate a missing one" >&2 ;;
   esac
   return 1

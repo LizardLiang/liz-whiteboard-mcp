@@ -470,6 +470,7 @@ case "$*" in
       servicenet) printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n  side:\n    network_mode: service:web\n    image: x\n' ;;
       noflag) echo 'unknown flag: --no-env-resolution' >&2; exit 1 ;;
       envfile) echo 'env file /srv/nope.env not found: stat /srv/nope.env: no such file or directory' >&2; exit 1 ;;
+      envtype) echo 'services.web.env_file must be a string' >&2; exit 1 ;;
       empty) ;;
       fail) echo 'yaml: line 3: mapping values are not allowed here' >&2; exit 1 ;;
     esac
@@ -490,7 +491,7 @@ case "$*" in
     # An attached `up` stays until the project is stopped (SIGTERM).
     case " $* " in *" -d "*) ;; *) exec sleep "${STUB_UP_SECS:-20}" ;; esac
     ;;
-  "compose -p p stop") echo "STOPPED" >>"$STUB_UP_LOG" ;;
+  "compose -p p --profile * stop") echo "STOPPED" >>"$STUB_UP_LOG" ;;
   "ps -q"*)
     [ -z "$STUB_LIVE" ] || printf 'aaa111\nbbb222\n'
     ;;
@@ -502,7 +503,7 @@ case "$*" in
       keepold) printf 'aaa111 /p-web-1 p_default 0.0.0.0|4944/8080/tcp ::|4944/8080/tcp\n' ;;
       emptyhostip) printf 'aaa111 /p-web-1 p_default |4944/8080/tcp\n' ;;
       hostnet) printf 'aaa111 /p-web-1 host\n' ;;
-      insidecontainer) printf 'aaa111 /p-web-1 p_default 127.0.0.1|4944/8080/tcp\nbbb222 /p-side-1 container:aaa111\n' ;;
+      insidecontainer) printf 'aaa111 /p-web-1 p_default 127.0.0.1|4944/8080/tcp\nbbb222 /p-side-1 container:p-web-1\n' ;;
       outsidecontainer) printf 'aaa111 /p-web-1 p_default 127.0.0.1|4944/8080/tcp\nbbb222 /p-side-1 container:elsewhere\n' ;;
       unreadable) exit 1 ;;
     esac
@@ -547,6 +548,9 @@ for mode in noflag empty fail; do
   esac
   case "$mode" in noflag) eq "the version hint names v2.35.0, not v2.24 ($mode)" "$r" hint ;; *) eq "no version hint over a different failure ($mode)" "$r" no-hint ;; esac
 done
+run_with_mode envtype
+case "$out" in *"create the missing env_file"*) r="[wrong remedy for a type error]" ;; *) r=no-create-hint ;; esac
+eq "an env_file error that is not a missing file gets no create-the-file hint" "$r" no-create-hint
 run_with_mode envfile
 eq "a missing env_file fails the read: run.sh exits 1" "$rc" 1
 case "$out" in *"env file /srv/nope.env not found"*"create the missing env_file (it can be empty)"*) r=says-create ;; *) r="[$out]" ;; esac
