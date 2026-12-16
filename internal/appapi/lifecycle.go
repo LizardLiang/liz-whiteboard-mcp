@@ -47,9 +47,9 @@ func lifecycleAPIURL() string {
 // Role messages, one per gate the route enforces. They name the role the app
 // actually checks, so a denied agent is told the right thing to fix.
 const (
-	forbiddenEditor = "You need the EDITOR role or higher on this project to perform this action."
-	forbiddenAdmin  = "You need the ADMIN role or higher on this project to change its name or description."
-	forbiddenOwner  = "Only the project owner can delete a project."
+	forbiddenEditor = "You need the EDITOR role or higher on this project to perform this action, or the item does not exist."
+	forbiddenAdmin  = "You need the ADMIN role or higher on this project to change its name or description, or the project does not exist."
+	forbiddenOwner  = "Only the project owner can delete a project, or the project does not exist."
 )
 
 // ── Request types ────────────────────────────────────────────────────────────

@@ -180,7 +180,7 @@ func statusError(status int, url, notFoundMessage string) error {
 				"Check that MCP_CLIENT_SECRET, OAUTH_ISSUER, and COLLAB_RESOURCE_URI match the app's values.")
 	case http.StatusForbidden:
 		return mcperr.New(mcperr.Forbidden,
-			"You need the EDITOR role or higher on this project to create, rename, or delete a canvas board.")
+			"You need the EDITOR role or higher on this project to create, rename, or delete a canvas board, or the board does not exist.")
 	case http.StatusNotFound:
 		return mcperr.New(mcperr.NotFound, notFoundMessage)
 	default:

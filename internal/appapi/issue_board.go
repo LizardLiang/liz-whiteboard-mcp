@@ -110,7 +110,7 @@ func issueStatusError(status int, url string, raw []byte) error {
 				"Check that MCP_CLIENT_SECRET, OAUTH_ISSUER, and COLLAB_RESOURCE_URI match the app's values.")
 	case http.StatusForbidden:
 		return mcperr.New(mcperr.Forbidden,
-			"You do not have the project role this action needs (VIEWER to read, EDITOR to change issue boards).")
+			"You do not have the project role this action needs (VIEWER to read, EDITOR to change issue boards), or the id does not exist.")
 	case http.StatusNotFound:
 		return mcperr.New(mcperr.NotFound, routeMessage(raw, "Not found."))
 	case http.StatusConflict:
