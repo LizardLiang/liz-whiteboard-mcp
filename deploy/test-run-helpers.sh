@@ -119,12 +119,47 @@ eq "a name that starts with numbers" "$(probed https://1.2.3.4.5.example.com)" "
 eq "::2 and 0.1.2.3 are not loopback or unspecified" "$(probed 'http://[::2]')$(probed http://0.1.2.3)" "http://[::2]/__edge-probe""http://0.1.2.3/__edge-probe"
 eq "mapped public IPv6" "$(probed 'http://[::ffff:cb00:710a]')" "http://[::ffff:cb00:710a]/__edge-probe"
 
-echo "== the port Caddy publishes is never probed"
+echo "== the published port comes from docker compose config (W-8080)"
+published() { # <host_ip line or empty> <published>
+  printf 'name: p\nservices:\n  app:\n    ports:\n      - mode: ingress\n        host_ip: 10.9.9.9\n        target: 3000\n        published: "3000"\n  proxy:\n    image: caddy:2\n    ports:\n      - mode: ingress\n%s        target: 8080\n        published: "%s"\n        protocol: tcp\n  mcp:\n    ports:\n      - mode: ingress\n        host_ip: 10.8.8.8\n        target: 1\n        published: "1"\n' "$1" "$2"
+}
+parse_stack_config "$(published '        host_ip: 127.0.0.1
+' 8080)"
+eq "loopback binding, host_ip" "$CADDY_PUBLISHED_HOST_IP" "127.0.0.1"
+eq "loopback binding, port" "$CADDY_PUBLISHED_PORT" "8080"
+parse_stack_config "$(published '        host_ip: 127.0.0.1
+' 18080)"
+eq "the e2e override moves the port" "$CADDY_PUBLISHED_PORT" "18080"
+parse_stack_config "$(published '' 8443)"
+eq "no host_ip means every interface" "$CADDY_PUBLISHED_HOST_IP" "*"
+eq "  and the port is read" "$CADDY_PUBLISHED_PORT" "8443"
+parse_stack_config "$(printf 'name: p\nservices:\n  app:\n    environment:\n      X: y\n')"
+eq "no published port: the compose default host_ip" "$CADDY_PUBLISHED_HOST_IP" "127.0.0.1"
+eq "  and port" "$CADDY_PUBLISHED_PORT" "8080"
+
+echo "== the port Caddy publishes on 127.0.0.1 skips nothing the loopback skip does not (W-8080)"
+parse_stack_config "$(published '        host_ip: 127.0.0.1
+' 8080)"
 for origin in http://203.0.113.9:8080 https://board.example.com:8080 http://192.168.1.5:8080 http://mylaptop.lan:08080; do
-  eq "no probe for [$origin]" "$(probed "$origin")" ""
-  case "$(probe_skip_reason "$origin")" in *"port 8080"*"without the edge"*) r=says-why ;; *) r="[$(probe_skip_reason "$origin")]" ;; esac
-  eq "  and says why [$origin]" "$r" says-why
+  eq "probe for [$origin]" "$(probed "$origin")" "${origin%/}/__edge-probe"
 done
+parse_stack_config "$(published '        host_ip: 127.0.0.1
+' 18080)"
+eq "the e2e port is the skipped one only when published beyond loopback" "$(probed http://203.0.113.9:18080)" "http://203.0.113.9:18080/__edge-probe"
+echo "== a port published beyond loopback is not probed, and says why"
+for ip in "" "        host_ip: 0.0.0.0
+" "        host_ip: 192.168.1.5
+"; do
+  parse_stack_config "$(published "$ip" 8080)"
+  for origin in http://203.0.113.9:8080 https://board.example.com:8080 http://192.168.1.5:8080 http://mylaptop.lan:08080; do
+    eq "no probe for [$origin] on [$CADDY_PUBLISHED_HOST_IP]" "$(probed "$origin")" ""
+    case "$(probe_skip_reason "$origin")" in *"port 8080"*"publishes on $CADDY_PUBLISHED_HOST_IP"*|*"port 8080"*"publishes on every interface"*) r=says-why ;; *) r="[$(probe_skip_reason "$origin")]" ;; esac
+    eq "  and says why [$origin]" "$r" says-why
+  done
+done
+eq "another port is still probed beyond loopback" "$(probed http://203.0.113.9:8443)" "http://203.0.113.9:8443/__edge-probe"
+parse_stack_config "$(published '        host_ip: 127.0.0.1
+' 8080)"
 echo "== an address of this machine on the edge port is probed: it crosses the edge"
 for origin in http://192.168.1.5 https://192.168.1.5 http://mylaptop.lan https://dual.example.com http://192.168.1.5:8443; do
   eq "probe for [$origin]" "$(probed "$origin")" "${origin%/}/__edge-probe"
@@ -162,6 +197,9 @@ eq "padded groups" "$(v6 0000:0000:0000:0000:0000:0000:0000:0001)" "0:0:0:0:0:0:
 eq "mapped dotted tail" "$(v6 ::ffff:127.0.0.1)" "0:0:0:0:0:ffff:7f00:1/0"
 eq "upper case and a zone" "$(v6 'FE80::1%eth0')" "fe80:0:0:0:0:0:0:1/0"
 eq "two :: is not an address" "$(v6 1::2::3)" "/1"
+eq "a trailing colon is not a eighth group (N10-2)" "$(v6 1:2:3:4:5:6:7:)" "/1"
+eq "seven groups is not an address" "$(v6 1:2:3:4:5:6:7)" "/1"
+eq "eight groups is" "$(v6 1:2:3:4:5:6:7:8)" "1:2:3:4:5:6:7:8/0"
 eq "too many groups" "$(v6 1:2:3:4:5:6:7:8:9)" "/1"
 eq "not hex" "$(v6 ::g)" "/1"
 echo "== the real lookups agree on loopback"
@@ -181,7 +219,8 @@ out="$(edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 2>&1)"; r=$
 eq "a redirecting edge stops the probe (return 4)" "$r" 4
 case "$out" in *"trust not checked"*"redirect"*"PUBLIC_ORIGIN"*) r=says-why ;; *) r="$out" ;; esac
 eq "  and says to fix PUBLIC_ORIGIN" "$r" says-why
-unset -f curlecho "== CIDR syntax"
+unset -f curl
+echo "== CIDR syntax"
 for v in 10.89.0.0/24 0.0.0.0/0 1.2.3.4/32; do
   is_cidr "$v" && r=cidr || r=no
   eq "$v is a CIDR" "$r" cidr

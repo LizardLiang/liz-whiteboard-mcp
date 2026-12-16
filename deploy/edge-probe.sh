@@ -10,9 +10,10 @@
 # the public URL, the way a client reaches the stack: a request from the host to
 # 127.0.0.1:8080 skips the edge and says nothing about it.
 
-# The port docker-compose.yml publishes Caddy on (127.0.0.1:8080). A request to
-# it reaches Caddy without the edge. Must agree with docker-compose.yml.
-CADDY_PUBLISHED_PORT=8080
+# Where docker-compose.yml publishes Caddy comes from docker compose config:
+# parse_stack_config (deploy/stack-config.sh) sets CADDY_PUBLISHED_PORT and
+# CADDY_PUBLISHED_HOST_IP (* for every interface). Without it, 8080 on
+# 127.0.0.1, the compose default.
 
 # Prints the response body of a GET and exits with curl's status. run.sh uses
 # curl; the tests replace it to ask from inside a container. A 2xx is an answer.
@@ -101,10 +102,8 @@ edge_judge() { # <url> <stack subnet> <trusted address(es)>
 edge_try() { # <url> <stack subnet> <trusted address(es)>
   local status=0
   edge_fetch "$1" || status=$?
-  case "$status" in
-    0) edge_judge "$1" "$2" "$3" ;;
-    *) return "$status" ;;
-  esac
+  [ "$status" -eq 0 ] || return "$status"
+  edge_judge "$1" "$2" "$3"
 }
 
 # One-shot probe: edge_try, and says so when nothing answered.
@@ -179,7 +178,7 @@ edge_ipv4_literal() { # <host>
 # (::ffff:127.0.0.1). A zone (%eth0) is dropped. Returns 1 when <text> is not an
 # IPv6 address.
 edge_ipv6_expand() { # <text>
-  local a v4 n head tail group out="" fill i
+  local a v4 n head tail group out="" fill i groups=0
   a="$(edge_lower "${1%%\%*}")"
   [[ "$a" =~ ^[0-9a-f:.]+$ && "$a" == *:* ]] || return 1
   if [[ "$a" == *.* ]]; then
@@ -206,8 +205,11 @@ edge_ipv6_expand() { # <text>
   local IFS=:
   for group in $a; do
     [[ "$group" =~ ^[0-9a-f]{1,4}$ ]] || return 1
+    groups=$((groups + 1))
     out="${out:+$out:}$(printf '%x' $((16#$group)))"
   done
+  # A trailing colon adds no field to the split above: 1:2:3:4:5:6:7: has seven.
+  [ "$groups" -eq 8 ] || return 1
   echo "$out"
 }
 
@@ -244,13 +246,15 @@ edge_address_is_here() { # <dotted quad or expanded IPv6>
 #     (hex, octal, short, expanded or mapped IPv6) that is loopback or
 #     unspecified, or a name that RESOLVES to one: that request ends at this
 #     machine;
-#   - the port is the one Caddy publishes (CADDY_PUBLISHED_PORT): that request
-#     reaches Caddy without the edge, whatever address it is sent to.
+#   - the port is the one compose publishes Caddy on, and that is not loopback only
+#     (CADDY_PUBLISHED_HOST_IP is *, 0.0.0.0, :: or an address): a request to
+#     this machine on it reaches Caddy without the edge. Published on 127.0.0.1
+#     (the default) only loopback reaches it, and loopback is skipped anyway.
 # A machine's own interface address on any other port is probed: on a single
 # host the edge nginx listens on that address (443) and the request crosses it.
 # A host that does not resolve is left to the probe itself ("no answer").
 probe_skip_reason() { # <public origin>
-  local origin="${1%/}" host bare port address why status
+  local origin="${1%/}" host bare port address why status published_on
   local origin_re='^https?://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(:[0-9]+)?$'
   if [ -z "$origin" ]; then
     echo "PUBLIC_ORIGIN is unset"
@@ -272,9 +276,15 @@ probe_skip_reason() { # <public origin>
     echo "PUBLIC_ORIGIN ($origin) names this machine (loopback), so there is no edge to test through"
     return 0
   fi
-  if [ -n "$port" ] && [ "$((10#$port))" -eq "$CADDY_PUBLISHED_PORT" ]; then
-    echo "PUBLIC_ORIGIN ($origin) uses port $CADDY_PUBLISHED_PORT, the port Caddy publishes, so a request there reaches Caddy without the edge"
-    return 0
+  if [ -n "$port" ] && [ "$((10#$port))" -eq "${CADDY_PUBLISHED_PORT:-8080}" ]; then
+    published_on="${CADDY_PUBLISHED_HOST_IP-127.0.0.1}"
+    case "$published_on" in
+      127.* | ::1) ;;
+      *)
+        echo "PUBLIC_ORIGIN ($origin) uses port $((10#$port)), which docker-compose publishes on ${published_on/\*/every interface}: a request to this machine there reaches Caddy without the edge, so it cannot test the edge"
+        return 0
+        ;;
+    esac
   fi
   # A literal address is judged as written, whatever the resolver tools of this
   # host are (Git Bash and minimal images have neither getent nor dscacheutil).

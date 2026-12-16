@@ -41,8 +41,9 @@ services:
       # hop was not recognised as trusted (see EDGE_TRUSTED_PROXY on the proxy
       # service).
       STACK_SUBNET: ${STACK_SUBNET:-10.89.0.0/24}
-      # Browsers may open collaboration sockets only from this origin.
-      CLIENT_URL: ${PUBLIC_ORIGIN:-http://localhost:8080}
+      # Browsers may open collaboration sockets only from these origins (a comma
+      # list); set CLIENT_URL in .env to add another, such as a LAN address.
+      CLIENT_URL: ${CLIENT_URL:-${PUBLIC_ORIGIN:-http://localhost:8080}}
       # Attachment blobs live on their own volume (see `volumes` below), not
       # inside the SQLite volume the mcp service also mounts. The entrypoint
       # refuses to start unless /app/attachments is on a noexec mount (it reads
