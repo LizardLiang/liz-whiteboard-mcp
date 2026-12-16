@@ -20,6 +20,10 @@
 	# entry that is not a trusted proxy. The edge nginx must still overwrite the
 	# header (README, "Edge nginx"). deploy/test-proxy-chain.sh proves both for
 	# public, LAN and VPN clients.
+	#
+	# The defaults 10.89.0.1/32 here, 10.89.0.0/24 in the probe below and in
+	# deploy/stack-config.sh, and the pinned network in docker-compose.yml are one
+	# value written in four places: change them together.
 	servers {
 		trusted_proxies static {$EDGE_TRUSTED_PROXY:10.89.0.1/32}
 		trusted_proxies_strict

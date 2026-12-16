@@ -96,24 +96,31 @@ fi
 # reaches it, so the edge in between is part of the test) whether it keys the
 # request by an address inside the stack network. Runs beside
 # `docker compose up` and stops by itself after four minutes. The answer is
-# Caddy's own: no request reaches the app.
+# Caddy's own: no request reaches the app. One fetch per try: its answer is the
+# verdict. A fetch that failed for a reason asking again cannot fix (an edge
+# certificate this host does not trust) is reported once and the probe stops.
 probe_when_up() { # <probe url>
-  local deadline=$((SECONDS + 240))
+  local deadline=$((SECONDS + 240)) status
+  edge_check_subnet "$WANT_SUBNET" || return 0
   while (( SECONDS < deadline )); do
-    if probe_fetch "$1" >/dev/null; then
-      edge_probe "$1" "$WANT_SUBNET" "$WANT_EDGE" || true
-      return 0
-    fi
+    status=0
+    edge_fetch "$1" || status=$?
+    case "$status" in
+      0) edge_judge "$1" "$WANT_SUBNET" "$WANT_EDGE" || true; return 0 ;;
+      4) return 0 ;;
+    esac
     sleep 2
   done
   echo "[run] edge probe skipped: $1 did not answer within 4 minutes"
 }
 
-PROBE_URL="$(probe_url "$PUBLIC_URL")"
+PROBE_SKIP="$(probe_skip_reason "$PUBLIC_URL")"
+PROBE_URL=""
+[[ -n "$PROBE_SKIP" ]] || PROBE_URL="$(probe_url "$PUBLIC_URL")"
 echo "[run] stack → http://localhost:8080   (app at /, MCP at /mcp)"
 echo "[run] Caddy trusts $WANT_EDGE as the edge; the app warns when a client is keyed by any address inside $WANT_SUBNET"
-if [[ -z "$PROBE_URL" ]]; then
-  echo "[run] edge probe skipped: PUBLIC_ORIGIN (${PUBLIC_URL:-unset}) is not a plain http(s) origin of the edge, or names this machine, so there is no edge to test through. Set it in .env to the edge's public origin (https://host[:port], no path) to have this script check the trust after start."
+if [[ -n "$PROBE_SKIP" ]]; then
+  echo "[run] edge probe skipped: $PROBE_SKIP. Set PUBLIC_ORIGIN in .env to the edge's public origin (https://host[:port], no path) to have this script check the trust after start."
 elif ! command -v curl >/dev/null 2>&1; then
   echo "[run] edge probe skipped: curl is not installed"
 else

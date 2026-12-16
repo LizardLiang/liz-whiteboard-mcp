@@ -189,10 +189,12 @@ else
   FAILS=$((FAILS + 1))
 fi
 echo "        $out" | head -n 2
-# The host path of the old probe: straight to Caddy, as a peer that is not the
-# edge. It is not the edge's view and must not be mistaken for it.
+# A peer inside the stack asking Caddy directly is not the edge's view: it is
+# keyed by its own address, which is inside the stack network, so Caddy says
+# "shared". That is why run.sh never judges from such a request (probe_url
+# skips every address of this machine).
 body="$(probe "$P-direct" "$P-proxy:8080" "" /__edge-probe)"
-echo "        (a peer inside the stack asking Caddy directly gets: $body)"
+if [ "$body" = shared ]; then echo "PASS  a direct peer inside the stack gets 'shared' (it is not the edge)"; else echo "FAIL  a direct peer inside the stack got [$body], want shared"; FAILS=$((FAILS + 1)); fi
 
 echo "-- the probe answers a verdict, never an address, and only on its exact path"
 body="$(probe "$P-client-public" "$P-edge-wrong" "" /__edge-probe)"

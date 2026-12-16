@@ -84,6 +84,7 @@ parse_stack_config() { # <compose config text>
   PROJECT="$(sed -n 's/^name: *//p' <<<"$1" | head -n 1 | tr -d "\"'")"
   # The app's OAUTH_ISSUER is compose's PUBLIC_ORIGIN.
   PUBLIC_URL="$(sed -n 's/^      OAUTH_ISSUER: *//p' <<<"$1" | head -n 1 | tr -d "\"'")"
+  # These defaults must agree with docker-compose.yml and deploy/Caddyfile.
   WANT_SUBNET="$(normalize_cidr "${WANT_SUBNET:-${STACK_SUBNET:-10.89.0.0/24}}")"
   WANT_GATEWAY="${WANT_GATEWAY:-${STACK_GATEWAY:-10.89.0.1}}"
   WANT_EDGE="${WANT_EDGE:-$WANT_GATEWAY/32}"

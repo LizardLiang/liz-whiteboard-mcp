@@ -40,7 +40,7 @@ export const ERROR_MESSAGES = {
   CONNECTION_ERROR:
     "Cannot connect to liz-whiteboard collaboration server at localhost:3010. Start the app with 'bun run dev' before using write tools.",
   SESSION_EXPIRED:
-    'Session token has expired. Update LIZ_SESSION_TOKEN with a fresh token from the session_token cookie, then retry.',
+    'Session token has expired. Update LIZ_SESSION_TOKEN with a fresh token from the session_token cookie (named __Host-session_token on an https site), then retry.',
 } as const
 
 // ---------------------------------------------------------------------------

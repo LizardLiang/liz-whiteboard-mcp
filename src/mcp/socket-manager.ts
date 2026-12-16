@@ -155,7 +155,7 @@ export async function socketEmitWithAck(
         throw new McpError(
           'SESSION_EXPIRED',
           'Session token has expired. Update LIZ_SESSION_TOKEN with a fresh token from ' +
-            'the session_token cookie, then retry.',
+            'the session_token cookie (named __Host-session_token on an https site), then retry.',
         )
       }
     }

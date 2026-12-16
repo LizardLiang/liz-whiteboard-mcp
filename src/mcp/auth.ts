@@ -24,7 +24,7 @@ export async function validateStartupToken(): Promise<void> {
   if (!token) {
     process.stderr.write(
       '[liz-whiteboard MCP] Error: LIZ_SESSION_TOKEN is not set.\n' +
-        'Copy the session_token cookie value from your browser DevTools → ' +
+        'Copy the session_token cookie value (named __Host-session_token on an https site) from your browser DevTools → ' +
         'Application → Cookies after logging in to liz-whiteboard, then set ' +
         'LIZ_SESSION_TOKEN=<value> in your MCP client environment config.\n',
     )
@@ -36,7 +36,7 @@ export async function validateStartupToken(): Promise<void> {
   if (!authResult) {
     process.stderr.write(
       '[liz-whiteboard MCP] Error: The provided LIZ_SESSION_TOKEN is invalid or expired.\n' +
-        'Copy a fresh session_token cookie value from your browser DevTools → ' +
+        'Copy a fresh session_token cookie value (named __Host-session_token on an https site) from your browser DevTools → ' +
         'Application → Cookies after logging in to liz-whiteboard, then update ' +
         'LIZ_SESSION_TOKEN in your MCP client environment config.\n',
     )

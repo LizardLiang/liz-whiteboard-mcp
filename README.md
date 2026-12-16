@@ -280,8 +280,19 @@ location / {
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
 }
 ```
+
+Serve the app over https and send HSTS from the `server` block that terminates TLS (browsers ignore the header on plain http):
+
+```nginx
+add_header Strict-Transport-Security "max-age=31536000" always;
+```
+
+HSTS makes a browser that has seen the header use https for this host for a year, so a network attacker cannot downgrade it to http or plant a session cookie over http. It is `max-age` only on purpose. Add `; includeSubDomains` only when every subdomain of the host serves https too; add `; preload` only when you mean to submit the domain to the browser preload list (hstspreload.org), which is slow to undo. A plain-http LAN address (`http://192.168.1.20:8080`) is not affected: HSTS is per host name and is never sent over http.
+
+**Session cookie.** The app decides per request whether the cookie is Secure, from the scheme of the request's `Origin` header, then (when `TRUST_PROXY` is set) the `X-Forwarded-Proto` entry the trusted proxy wrote, then `APP_BASE_URL`/`CLIENT_URL`. Over https the cookie is named `__Host-session_token` (Secure, `Path=/`, no `Domain`); over plain http (LAN, localhost) it stays `session_token`, because a browser drops a Secure cookie from a plain-http page. The app reads both names. A user who signed in before the upgrade keeps the old cookie until the first authenticated request over https: the app then re-issues the same session under the `__Host-` name and clears the old cookie, so nobody is logged out. Rolling back to a version without this change makes the `__Host-` cookie unreadable: those users sign in again.
 
 Do not use `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` here: it keeps the client's own entries to the left of the real address. Because Caddy trusts only the edge, `trusted_proxies_strict` still picks the right-most (real) entry, public or private, so a client cannot choose its bucket even then. Overwriting at the edge is still the documented setup.
 
@@ -294,7 +305,7 @@ Do not use `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` here: 
 If the trusted address is wrong, the stack still works but every client shares one rate-limit key: the address of the hop Caddy did not trust. Real clients never have an address inside the stack network, so both checks below judge by that. They see only a hop that connects from inside `STACK_SUBNET` (the compose gateway, an nginx container on the stack network, a rootless Docker address inside it); an edge that connects from an address outside the stack network is not detected, and its clients are keyed by that address.
 
 - The app logs one warning (`[rate-limit] a client is keyed by <address>, an address inside the stack network <STACK_SUBNET>`) the first time it keys a client by such an address. A request you send from the host to the app yourself, without the edge, triggers it too. An unusable `STACK_SUBNET` (not an IPv4 subnet such as `10.89.0.0/24`) is logged once and turns this check off.
-- `deploy/run.sh` asks Caddy once after start, through the public URL (`PUBLIC_ORIGIN`), so the edge is part of the test. Caddy answers at `/__edge-probe` with `ok` or `shared` (the request was keyed by an address inside the stack network) and nothing else: no address, and no request reaches the app. `run.sh` prints OK, a warning, or `UNKNOWN` when it cannot judge (another answer, or an unusable `STACK_SUBNET`). When `PUBLIC_ORIGIN` is unset or names this machine (`localhost`), `run.sh` skips the probe and says so: a request to `localhost:8080` reaches Caddy without the edge. The probe path is public, answers `GET` and `HEAD` on exactly `/__edge-probe`, and reveals only whether the stack's trust is wrong.
+- `deploy/run.sh` asks Caddy once after start, through the public URL (`PUBLIC_ORIGIN`), so the edge is part of the test. Caddy answers at `/__edge-probe` with `ok` or `shared` (the request was keyed by an address inside the stack network) and nothing else: no address, and no request reaches the app. `run.sh` prints OK, a warning, or `UNKNOWN` when it cannot judge (another answer, or an unusable `STACK_SUBNET`). When `PUBLIC_ORIGIN` is unset, is not a plain http(s) origin, or names this machine, `run.sh` skips the probe and says why. It resolves the host and skips when any address is loopback (127.0.0.0/8, `::1`, `localhost` in any spelling), unspecified (`0`, `0.0.0.0`, `::`) or one of this host's own interface addresses: a request that ends at this machine reaches Caddy without the edge. A host that does not resolve is probed, and the probe reports no answer. When the probe fails in a way asking again cannot fix (for example curl exit 60, an edge certificate this host does not trust), `run.sh` prints `trust not checked` with the reason and stops instead of retrying for four minutes. The probe path is public, answers `GET` and `HEAD` on exactly `/__edge-probe`, and reveals only whether the stack's trust is wrong.
 
 Trust a whole private range only if you accept that LAN and VPN clients then share one bucket.
 
