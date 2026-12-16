@@ -25,5 +25,10 @@ fi
 #   OAUTH_ACCESS_TOKEN_TTL=3600      # access token TTL in seconds (default 3600 = 1 hr)
 #   OAUTH_REFRESH_TOKEN_TTL=604800   # refresh token TTL in seconds (default 604800 = 7 days)
 
+# Attachments live in a host directory bind-mounted noexec,nosuid,nodev (see
+# the appattachments volume in docker-compose.yml). The path must be absolute.
+export ATTACHMENTS_HOST_DIR="${ATTACHMENTS_HOST_DIR:-$PWD/deploy/attachments}"
+mkdir -p "$ATTACHMENTS_HOST_DIR"
+
 echo "[run] stack → http://localhost:8080   (app at /, MCP at /mcp)"
 exec docker compose up --build "$@"

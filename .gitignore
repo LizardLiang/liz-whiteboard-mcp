@@ -26,3 +26,6 @@ playwright-report/
 # Screenshots the demo spec writes; regenerate by running it.
 demo-artifacts/
 e2e/.auth/
+
+# Uploaded attachment blobs (host dir behind the appattachments volume)
+deploy/attachments/

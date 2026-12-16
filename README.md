@@ -260,6 +260,39 @@ bash deploy/run.sh            # provisions a persistent signing key + secret, th
 
 See [`docker-compose.yml`](docker-compose.yml) and [`deploy/Caddyfile`](deploy/Caddyfile). The Go server itself builds to a tiny distroless image via the [`Dockerfile`](Dockerfile).
 
+### Container user and attachment storage
+
+- The `app` container runs as the unprivileged `bun` user. Its entrypoint starts as root only to hand `/app/data` and `/app/attachments` to `bun`, so volumes written by the older root-running image keep working.
+- Uploaded attachments live on their own volume, `appattachments`, mounted at `/app/attachments` in the `app` service only, with `noexec,nosuid,nodev`. The `mcp` service mounts `appdata` (the SQLite file) and never sees an attachment blob.
+- `appattachments` is a bind of a host directory, because compose has no mount-option field for a plain named volume. `deploy/run.sh` creates `deploy/attachments/` and sets `ATTACHMENTS_HOST_DIR` to its absolute path. If you run `docker compose` yourself, export `ATTACHMENTS_HOST_DIR` (an existing absolute path) first.
+- `TRUST_PROXY=1` and `CLIENT_URL=$PUBLIC_ORIGIN` are set on `app`: the stack sits behind Caddy, so the app reads the client address from `X-Forwarded-For` for its per-IP rate limits and only accepts collaboration sockets from the public origin.
+
+**Upgrade step for an existing deployment** (data volume created by the root-running image). Run from this repository, with the new code checked out:
+
+```bash
+# 1. Build the new image and stop the stack (the data volumes stay).
+docker compose build app
+docker compose down
+
+# 2. Create the attachments host directory (deploy/run.sh does this too).
+export ATTACHMENTS_HOST_DIR="$PWD/deploy/attachments"
+mkdir -p "$ATTACHMENTS_HOST_DIR"
+
+# 3. Copy attachments uploaded before the upgrade out of the SQLite volume.
+#    Skip it if you never uploaded one. The copy runs as root; the app's
+#    entrypoint hands the files to `bun` on the next start.
+docker compose run --rm --no-deps -u root --entrypoint sh app \
+  -c 'if [ -d /app/data/attachments ]; then cp -a /app/data/attachments/. /app/attachments/; fi'
+
+# 4. Start the stack. No chown of the existing volumes is needed.
+bash deploy/run.sh -d
+
+# 5. After you have opened an old attachment in the UI, remove the old copy.
+docker compose exec -u root app rm -rf /app/data/attachments
+```
+
+Verify: `docker compose exec app sh -c 'grep ^Uid /proc/1/status; grep " /app/attachments " /proc/mounts'` prints `Uid: 1000 ...` (the server, PID 1, is not root) and a mount line containing `noexec,nosuid,nodev`. A bare `docker run` of the app image needs no step: the entrypoint repairs ownership of an old volume itself.
+
 ## Connect an MCP client (OAuth)
 
 Point an MCP client (Claude Desktop, Claude Code, Cursor, VS Code) at the server URL (e.g. `https://your-domain/mcp`). The client performs the standard MCP OAuth flow automatically:

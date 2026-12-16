@@ -31,8 +31,18 @@ services:
       RESEND_FROM: ${RESEND_FROM:-}
       TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
       TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
+      # The app sits behind Caddy (and possibly a host nginx in front of it):
+      # trust the X-Forwarded-For hop the proxy appends, so the per-IP rate
+      # limits see the real client and not one shared key.
+      TRUST_PROXY: "1"
+      # Browsers may open collaboration sockets only from this origin.
+      CLIENT_URL: ${PUBLIC_ORIGIN:-http://localhost:8080}
+      # Attachment blobs live on their own noexec volume (see `volumes` below),
+      # not inside the SQLite volume the mcp service also mounts.
+      ISSUE_ATTACHMENTS_DIR: /app/attachments
     volumes:
       - appdata:/app/data
+      - appattachments:/app/attachments
       - ./deploy/oauth-private.pem:/run/oauth-private.pem:ro
     networks:
       default:
@@ -102,3 +112,15 @@ services:
 
 volumes:
   appdata:
+  # Uploaded issue attachments. Mounted noexec,nosuid,nodev so nothing written
+  # here can ever be executed, and into the app service only: the mcp service
+  # needs the SQLite file in appdata and never sees a blob. The volume is a bind
+  # of a host directory because compose has no mount-option field for a plain
+  # named volume; deploy/run.sh creates the directory and sets
+  # ATTACHMENTS_HOST_DIR (an absolute path).
+  appattachments:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind,noexec,nosuid,nodev
+      device: ${ATTACHMENTS_HOST_DIR:-/var/lib/liz-whiteboard/attachments}

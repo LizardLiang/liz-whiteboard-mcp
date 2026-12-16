@@ -1,6 +1,6 @@
 # E2E verification override for the canvas MCP suite (e2e/canvas-mcp.spec.ts).
 #
-# Five deviations from docker-compose.yml, all explained:
+# Six deviations from docker-compose.yml, all explained:
 #
 # 1. PROXY PORT. Host port 8080 is unbindable in this WSL2 environment (Docker
 #    Desktop answers "/forwards/expose returned 500"), so the published port
@@ -68,3 +68,10 @@ services:
       CADDY_LOG_LEVEL: DEBUG
     ports: !override
       - "127.0.0.1:18080:8080"
+
+# 6. PLAIN ATTACHMENTS VOLUME. docker-compose.yml bind-mounts a host directory
+#    noexec for the attachment blobs; the throwaway e2e stack has no such
+#    directory, so the volume falls back to an ordinary named one.
+volumes:
+  appattachments:
+    driver_opts: !reset {}
