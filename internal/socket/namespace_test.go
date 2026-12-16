@@ -3,6 +3,8 @@ package socket
 import (
 	"testing"
 
+	sio "github.com/zishang520/socket.io-client-go/socket"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -75,14 +77,16 @@ func TestDialKey_DistinctPerNamespace(t *testing.T) {
 	assert.Equal(t, NamespaceCanvas+":"+nsTestBoard+":"+nsTestUser, cv.dialKey())
 }
 
-// removeConnection must evict only the entry for its own namespace.
-func TestRemoveConnection_ScopedToNamespace(t *testing.T) {
+// removeIfSame must evict only the entry for its own namespace.
+func TestRemoveIfSame_ScopedToNamespace(t *testing.T) {
 	wb := socketKey{namespace: NamespaceWhiteboard, resourceID: nsTestBoard, userID: nsTestUser}
 	cv := socketKey{namespace: NamespaceCanvas, resourceID: nsTestBoard, userID: nsTestUser}
 
+	wbSock, cvSock := &sio.Socket{}, &sio.Socket{}
+	closed := withRecordedDisconnects(t)
 	mu.Lock()
-	connections[wb] = nil // nil socket: removeConnection must not dereference it
-	connections[cv] = nil
+	connections[wb] = wbSock
+	connections[cv] = cvSock
 	mu.Unlock()
 	t.Cleanup(func() {
 		mu.Lock()
@@ -91,7 +95,7 @@ func TestRemoveConnection_ScopedToNamespace(t *testing.T) {
 		mu.Unlock()
 	})
 
-	removeConnection(NamespaceCanvas, nsTestBoard, nsTestUser)
+	removeIfSame(cv, cvSock)
 
 	mu.Lock()
 	_, wbStillPooled := connections[wb]
@@ -100,4 +104,5 @@ func TestRemoveConnection_ScopedToNamespace(t *testing.T) {
 
 	assert.True(t, wbStillPooled, "removing the canvas socket must not evict the whiteboard socket")
 	assert.False(t, cvStillPooled, "the canvas socket must be evicted")
+	assert.Equal(t, []*sio.Socket{cvSock}, *closed)
 }

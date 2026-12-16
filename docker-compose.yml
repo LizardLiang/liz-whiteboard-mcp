@@ -36,6 +36,10 @@ services:
       # the client address, so the header holds exactly one entry. Accepts 1,
       # true or a positive count; anything else means untrusted.
       TRUST_PROXY: "1"
+      # The address the edge reaches the proxy from. The app logs one warning
+      # when a client is keyed by it: Caddy did not recognise the edge (see
+      # EDGE_TRUSTED_PROXY on the proxy service).
+      EDGE_GATEWAY_ADDR: ${STACK_GATEWAY:-10.89.0.1}
       # Browsers may open collaboration sockets only from this origin.
       CLIENT_URL: ${PUBLIC_ORIGIN:-http://localhost:8080}
       # Attachment blobs live on their own volume (see `volumes` below), not
@@ -112,6 +116,9 @@ services:
     environment:
       # The one address the edge nginx reaches Caddy from; see deploy/Caddyfile.
       EDGE_TRUSTED_PROXY: ${EDGE_TRUSTED_PROXY:-${STACK_GATEWAY:-10.89.0.1}/32}
+      # INFO by default. DEBUG makes `docker compose logs proxy` show the
+      # remote_ip Caddy observes (README, "Edge nginx").
+      CADDY_LOG_LEVEL: ${CADDY_LOG_LEVEL:-INFO}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
     depends_on:

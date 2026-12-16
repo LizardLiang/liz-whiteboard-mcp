@@ -123,10 +123,23 @@ func (k socketKey) dialKey() string {
 	return k.namespace + ":" + k.resourceID + ":" + k.userID
 }
 
+// Events of the collaboration protocol, written once. The server sends
+// eventServerError in src/lib/socket-retry.ts (SERVER_ERROR_EVENT).
+const (
+	eventConnected      = "connected"
+	eventConnectError   = "connect_error"
+	eventSessionExpired = "session_expired"
+	eventServerError    = "server_error"
+)
+
 var (
 	connections = make(map[socketKey]*sio.Socket)
 	mu          sync.Mutex
 	dialGroup   singleflight.Group
+
+	// disconnectSocket closes one pooled socket; a test replaces it to record
+	// which socket was closed without a live connection.
+	disconnectSocket = func(s *sio.Socket) { s.Disconnect() }
 )
 
 func connectionError() error {
@@ -184,13 +197,13 @@ func waitForConnect(sock *sio.Socket, timeout time.Duration) error {
 	// signals readiness with an application-level "connected" event. Waiting for
 	// the low-level "connect" alone races that registration and silently drops
 	// the first emit, so we gate readiness on the "connected" app event.
-	sock.Once("connected", func(...any) {
+	sock.Once(eventConnected, func(...any) {
 		select {
 		case connected <- struct{}{}:
 		default:
 		}
 	})
-	sock.Once("connect_error", func(...any) {
+	sock.Once(eventConnectError, func(...any) {
 		select {
 		case failed <- struct{}{}:
 		default:
@@ -207,27 +220,28 @@ func waitForConnect(sock *sio.Socket, timeout time.Duration) error {
 	}
 }
 
-// removeConnection disconnects and removes one pooled socket. It is scoped to a
-// single namespace: evicting a canvas socket must leave the whiteboard socket
-// for the same id and user pooled.
-func removeConnection(namespace, resourceID, userID string) {
-	key := socketKey{namespace: namespace, resourceID: resourceID, userID: userID}
+// removeIfSame disconnects and removes the pooled socket under key, but only
+// when it is still `sock`. A late event from an old socket (its `server_error`
+// handled after GetConnection dialled a replacement under the same key) must not
+// drop the new one. The key keeps it scoped to one namespace: evicting a canvas
+// socket leaves the whiteboard socket for the same id and user pooled.
+func removeIfSame(key socketKey, sock *sio.Socket) {
 	mu.Lock()
 	defer mu.Unlock()
-	if sock, ok := connections[key]; ok {
-		if sock != nil {
-			sock.Disconnect()
+	if cur, ok := connections[key]; ok && cur == sock {
+		if cur != nil {
+			disconnectSocket(cur)
 		}
 		delete(connections, key)
 	}
 }
 
 // dropOnServerError evicts the pooled socket the server cut with `server_error`.
-func dropOnServerError(namespace, resourceID, userID string) {
+func dropOnServerError(key socketKey, sock *sio.Socket) {
 	fmt.Fprintf(os.Stderr,
 		"[liz-whiteboard MCP] Server could not verify the session on %s %s (user %s). "+
-			"Will reconnect on next write.\n", namespace, resourceID, userID)
-	removeConnection(namespace, resourceID, userID)
+			"Will reconnect on next write.\n", key.namespace, key.resourceID, key.userID)
+	removeIfSame(key, sock)
 }
 
 // GetConnection returns (or lazily creates) the Socket.IO connection for
@@ -275,20 +289,20 @@ func GetConnection(ctx context.Context, namespace, resourceID, userID string) (*
 		}
 
 		// FR-021: when the server signals session expiry, clean up for reconnect.
-		sock.On("session_expired", func(...any) {
+		sock.On(eventSessionExpired, func(...any) {
 			fmt.Fprintf(os.Stderr,
 				"[liz-whiteboard MCP] Session expired on %s %s (user %s). "+
 					"Will attempt one reconnect on next write.\n", namespace, resourceID, userID)
 			// Flush the cached collab JWT so the next reconnect fetches a fresh one.
 			collabtoken.Flush(userID)
-			removeConnection(namespace, resourceID, userID)
+			removeIfSame(key, sock)
 		})
 
 		// The server could not check the session (its database was unreachable): the
 		// session is still valid, so keep the cached collab JWT and only drop the
 		// pooled socket. The next call opens a fresh one.
-		sock.On("server_error", func(...any) {
-			dropOnServerError(namespace, resourceID, userID)
+		sock.On(eventServerError, func(...any) {
+			dropOnServerError(key, sock)
 		})
 
 		mu.Lock()
@@ -386,7 +400,7 @@ func SocketEmitWithAckNS(ctx context.Context, namespace, resourceID, userID, eve
 	}
 
 	// Socket disconnected → attempt ONE reconnect (FR-021).
-	removeConnection(namespace, resourceID, userID)
+	removeIfSame(socketKey{namespace: namespace, resourceID: resourceID, userID: userID}, sock)
 	fmt.Fprintf(os.Stderr,
 		"[liz-whiteboard MCP] Socket disconnected on %s emit (user %s). "+
 			"Attempting one reconnect (FR-021)...\n", event, userID)

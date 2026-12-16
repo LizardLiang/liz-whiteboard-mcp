@@ -64,5 +64,25 @@ else
   export REQUIRE_NOEXEC_ATTACHMENTS=0
 fi
 
+# The stack network is pinned to STACK_SUBNET/STACK_GATEWAY. A stack started
+# before that was pinned sits on an auto-assigned subnet; `up` then recreates
+# the network, and a container Compose does not recreate rejoins it without its
+# service alias (Caddy answers 502 "no such host"). When the existing network
+# differs from the pinned one, recreate every container (one downtime, once).
+WANT_SUBNET="${STACK_SUBNET:-10.89.0.0/24}"
+WANT_GATEWAY="${STACK_GATEWAY:-10.89.0.1}"
+RECREATE=()
+NET_ID="$(docker network ls -q \
+  --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:-liz-whiteboard-stack}" \
+  --filter "label=com.docker.compose.network=default" 2>/dev/null | head -n 1)"
+if [[ -n "$NET_ID" ]]; then
+  HAVE="$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}}' "$NET_ID" 2>/dev/null || true)"
+  if [[ "$HAVE" != "$WANT_SUBNET $WANT_GATEWAY" ]]; then
+    echo "[run] the stack network is ${HAVE:-unknown}, not $WANT_SUBNET $WANT_GATEWAY: recreating the containers so they rejoin the new network"
+    RECREATE=(--force-recreate)
+  fi
+fi
+
 echo "[run] stack → http://localhost:8080   (app at /, MCP at /mcp)"
-exec docker compose up --build "$@"
+echo "[run] Caddy trusts ${EDGE_TRUSTED_PROXY:-$WANT_GATEWAY/32} as the edge; if the edge reaches it from another address, set EDGE_TRUSTED_PROXY (the app logs a warning when clients are keyed by $WANT_GATEWAY)"
+exec docker compose up --build ${RECREATE[@]+"${RECREATE[@]}"} "$@"

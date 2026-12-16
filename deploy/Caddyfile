@@ -12,9 +12,9 @@
 	# range is just a client and keeps its own address.
 	#
 	# EDGE_TRUSTED_PROXY is one or more space-separated addresses or CIDRs.
-	# Change it together with STACK_SUBNET/STACK_GATEWAY, or when the edge
-	# reaches Caddy from another address (Docker Desktop, a rootless Docker,
-	# the edge nginx in a container: README "Edge nginx" shows how to read it).
+	# Under compose it follows STACK_GATEWAY; set it only when the edge reaches
+	# Caddy from another address (Docker Desktop, a rootless Docker, the edge
+	# nginx in a container: README "Edge nginx" shows how to read it).
 	#
 	# trusted_proxies_strict makes {client_ip} the right-most X-Forwarded-For
 	# entry that is not a trusted proxy. The edge nginx must still overwrite the

@@ -258,6 +258,8 @@ http://localhost:8080/mcp     → this MCP server
 bash deploy/run.sh            # provisions a persistent signing key + secret, then docker compose up
 ```
 
+After pulling a change that pins the stack network (`STACK_SUBNET`), `deploy/run.sh` notices that the existing network differs and starts with `--force-recreate`. Running `docker compose up` yourself on such a stack needs `docker compose down` once first (or `up -d --force-recreate`), or the proxy answers 502 `no such host`.
+
 See [`docker-compose.yml`](docker-compose.yml) and [`deploy/Caddyfile`](deploy/Caddyfile). The Go server itself builds to a tiny distroless image via the [`Dockerfile`](Dockerfile).
 
 ### Container user and attachment storage
@@ -265,6 +267,7 @@ See [`docker-compose.yml`](docker-compose.yml) and [`deploy/Caddyfile`](deploy/C
 - The `app` container runs as the unprivileged `bun` user. Its entrypoint starts as root only to hand `/app/data` and `/app/attachments` to `bun`, so volumes written by the older root-running image keep working.
 - Uploaded attachments live on their own volume, `appattachments`, mounted at `/app/attachments` in the `app` service only. The `mcp` service mounts `appdata` (the SQLite file) and never sees an attachment blob.
 - `TRUST_PROXY=1` and `CLIENT_URL=$PUBLIC_ORIGIN` are set on `app`. `TRUST_PROXY` is the number of trusted proxy hops in front of the app (`1`, `true` or a positive integer; anything else, including `off`, means untrusted). The app takes the client address from that many entries from the right of `X-Forwarded-For`. `deploy/Caddyfile` trusts exactly one address, the edge nginx (`EDGE_TRUSTED_PROXY`, see [Edge nginx](#edge-nginx)), takes the client address from the right-most entry that is not that proxy (`trusted_proxies_strict`) and overwrites the header with it, so the app sees one entry and every client, public, LAN or VPN, gets its own rate-limit bucket. If you put more proxies between Caddy and the app, raise the count to match. See [Edge nginx](#edge-nginx).
+- As root the entrypoint hands to `bun` only a directory it has just created, a directory that is itself a mount point other than `/` (a volume), or the attachments directory directly inside the data volume. An existing directory that is none of these (`/opt`, `/srv`, `/mnt`, ...) is refused unless `bun` already owns it. It does all of this after the noexec check, so a refused start changes no owner.
 - The app entrypoint refuses to start on a data or attachments directory that holds the application (`/`, `/app`, ...), or whose path goes through a symbolic link (`DATABASE_URL` and `ISSUE_ATTACHMENTS_DIR` must name real directories; `..` segments are refused too when the container starts as root), and never follows a symbolic link or hard link while it hands data to `bun`. It drops privileges with `no_new_privs`.
 
 #### Edge nginx
@@ -285,9 +288,10 @@ Do not use `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` here: 
 **Which address Caddy trusts.** `docker-compose.yml` pins the stack network to `10.89.0.0/24` with gateway `10.89.0.1` (`STACK_SUBNET`, `STACK_GATEWAY`), and sets `EDGE_TRUSTED_PROXY` on the `proxy` service to `<gateway>/32`. Caddy publishes `127.0.0.1:8080`, so a host nginx reaches it from that gateway (checked on Docker Desktop for Windows and with the documented topology). Change the values when:
 
 - `10.89.0.0/24` clashes with a network you have: set `STACK_SUBNET` and `STACK_GATEWAY` (for example `10.90.0.0/24` and `10.90.0.1`); the trusted address follows the gateway.
-- The edge reaches Caddy from another address (rootless Docker, a different Docker Desktop VM, an nginx container on the same network): set `EDGE_TRUSTED_PROXY` (space-separated addresses or CIDRs). To read the address, run `docker compose logs proxy` after one request with `CADDY_LOG_LEVEL=DEBUG`: it is the `remote_ip` of the request.
+- The edge reaches Caddy from another address (rootless Docker, a different Docker Desktop VM, an nginx container on the same network): set `EDGE_TRUSTED_PROXY` (space-separated addresses or CIDRs). To read the address, start the stack with `CADDY_LOG_LEVEL=DEBUG` (`docker-compose.yml` passes it to the `proxy` service), send one request and run `docker compose logs proxy`: it is the `remote_ip` of the request. `deploy/run.sh` prints the trusted address at start.
+- A second copy of the stack on the same host needs its own `STACK_SUBNET` and `STACK_GATEWAY`, and a different published port. Docker checks the subnet against its own networks only, not against host routes or a VPN: a clash with one of those shows up as unreachable containers, not as an error at `up`.
 
-If the trusted address is wrong, the stack still works but every client shares the edge's address as its rate-limit key. Trust a whole private range only if you accept that LAN and VPN clients then share one bucket.
+If the trusted address is wrong, the stack still works but every client shares the edge's address as its rate-limit key. The app logs one warning (`[rate-limit] a client is keyed by <gateway>`) the first time that happens (`EDGE_GATEWAY_ADDR`, set from `STACK_GATEWAY`); a request you send from the host yourself triggers it too. Trust a whole private range only if you accept that LAN and VPN clients then share one bucket.
 
 `bash deploy/test-proxy-chain.sh` runs the real `caddy:2` image and `deploy/Caddyfile` behind an nginx that overwrites and one that appends, sends a spoofed `X-Forwarded-For: 6.6.6.6, 1.2.3.4` from a public, a `10.x`, a `192.168.x` and a `100.64.x` (VPN) client, and fails unless the app receives exactly each client's real address. It also sends a request straight to Caddy from a peer that is not the edge. Run it after any change to the Caddyfile, to `TRUST_PROXY` or to the nginx snippet above (needs Docker; images `caddy:2` and `nginx:alpine`).
 
