@@ -191,8 +191,8 @@ fi
 echo "        $out" | head -n 2
 # A peer inside the stack asking Caddy directly is not the edge's view: it is
 # keyed by its own address, which is inside the stack network, so Caddy says
-# "shared". That is why run.sh never judges from such a request (probe_url
-# skips every address of this machine).
+# "shared". That is why run.sh never judges from such a request
+# (probe_skip_reason skips the port Caddy publishes).
 body="$(probe "$P-direct" "$P-proxy:8080" "" /__edge-probe)"
 if [ "$body" = shared ]; then echo "PASS  a direct peer inside the stack gets 'shared' (it is not the edge)"; else echo "FAIL  a direct peer inside the stack got [$body], want shared"; FAILS=$((FAILS + 1)); fi
 

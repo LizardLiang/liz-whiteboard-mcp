@@ -104,11 +104,8 @@ probe_when_up() { # <probe url>
   edge_check_subnet "$WANT_SUBNET" || return 0
   while (( SECONDS < deadline )); do
     status=0
-    edge_fetch "$1" || status=$?
-    case "$status" in
-      0) edge_judge "$1" "$WANT_SUBNET" "$WANT_EDGE" || true; return 0 ;;
-      4) return 0 ;;
-    esac
+    edge_try "$1" "$WANT_SUBNET" "$WANT_EDGE" || status=$?
+    [ "$status" -eq 2 ] || return 0
     sleep 2
   done
   echo "[run] edge probe skipped: $1 did not answer within 4 minutes"

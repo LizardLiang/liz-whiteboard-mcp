@@ -58,11 +58,10 @@ echo "== the public origin"
 parse_stack_config "$(printf 'name: p\nservices:\n  app:\n    environment:\n      OAUTH_ISSUER: https://board.example.com\n')"
 eq "the public origin is the app's issuer" "$PUBLIC_URL" "https://board.example.com"
 
-# The probe resolves the host and compares addresses (S6), so the tests fix both
-# lookups: the names below resolve through this table, and this machine owns the
-# addresses in OWN_ADDRESSES.
-OWN_ADDRESSES="192.168.1.5 fe80::1%eth0 10.0.0.7"
-local_addresses() { printf '%s\n' $OWN_ADDRESSES; }
+# The probe resolves the host and compares addresses, so the tests fix the
+# lookup: the names below resolve through this table. This machine owns
+# 192.168.1.5 (the probe does not look at interface addresses: a request to one
+# on the edge port still crosses the edge).
 resolve_host() {
   case "$1" in
     board.example.com) echo 203.0.113.10 ;;
@@ -71,61 +70,116 @@ resolve_host() {
     loopback.example.com) echo 127.3.4.5 ;;
     zero.example.com) echo 0.0.0.0 ;;
     v6.example.com) echo 2001:db8::1 ;;
-    v6own.example.com) echo FE80::1 ;;
+    v6loop.example.com) echo 0:0:0:0:0:0:0:1 ;;
     mapped.example.com) echo ::ffff:127.0.0.1 ;;
-    0 | 0.0.0.0 | '::' ) echo 0.0.0.0 ;;
-    127.1 | 127.0.0.1 | 2130706433) echo 127.0.0.1 ;;
-    *.*.*.* | *:*) echo "$1" ;; # an address literal resolves to itself
     *) return 0 ;;
   esac
 }
-eq "a public origin gets the probe path" "$(probe_url https://board.example.com/)" "https://board.example.com/__edge-probe"
-eq "a port is kept" "$(probe_url http://192.168.1.9:8443)" "http://192.168.1.9:8443/__edge-probe"
-eq "a host that does not resolve is left to the probe" "$(probe_url https://nowhere.example)" "https://nowhere.example/__edge-probe"
-eq "a public IPv6 literal is probed" "$(probe_url 'http://[2001:db8::1]:8443')" "http://[2001:db8::1]:8443/__edge-probe"
+# What run.sh does: the probe URL, or nothing when the probe is skipped.
+probed() { # <origin>
+  [ -z "$(probe_skip_reason "$1")" ] || return 0
+  probe_url "$1"
+}
+eq "a public origin gets the probe path" "$(probed https://board.example.com/)" "https://board.example.com/__edge-probe"
+eq "a port is kept" "$(probed http://203.0.113.9:8443)" "http://203.0.113.9:8443/__edge-probe"
+eq "a host that does not resolve is left to the probe" "$(probed https://nowhere.example)" "https://nowhere.example/__edge-probe"
+eq "a public IPv6 literal is probed" "$(probed 'http://[2001:db8::1]:8443')" "http://[2001:db8::1]:8443/__edge-probe"
 for origin in "" not-a-url "https://u:p@host" "http://a/b" "ftp://x" "http://[::1" "http://a b"; do
-  eq "no probe for [$origin]" "$(probe_url "$origin")" ""
+  eq "no probe for [$origin]" "$(probed "$origin")" ""
 done
 
-echo "== no probe for any spelling of this machine (S6)"
+echo "== no probe for any spelling of loopback or unspecified, whatever the spelling"
 for origin in \
-  http://localhost:8080 http://LOCALHOST:8080 http://Localhost.:8080 http://localhost.:8080 \
-  http://app.localhost:8080 http://127.0.0.1:8080 http://127.1:8080 http://127.9.9.9 \
-  http://2130706433:8080 http://0:8080 http://0.0.0.0:8080 'http://[::1]:8080' 'http://[::]:8080' \
-  http://loopback.example.com http://zero.example.com http://mapped.example.com; do
-  eq "no probe for [$origin]" "$(probe_url "$origin")" ""
+  http://localhost:9000 http://LOCALHOST:9000 http://Localhost.:9000 http://localhost.:9000 \
+  http://app.localhost:9000 http://127.0.0.1:9000 http://127.1:9000 http://127.9.9.9 \
+  http://2130706433:9000 http://0:9000 http://0.0.0.0:9000 'http://[::1]:9000' 'http://[::]:9000' \
+  http://0x7f000001 http://0177.0.0.1 http://0x7f.1 http://0x7f.0.1 http://017700000001 http://127.0.1 \
+  http://0x0 http://00 http://0x7F.0X0.0.1 \
+  'http://[0:0:0:0:0:0:0:1]' 'http://[0000:0000:0000:0000:0000:0000:0000:0001]' 'http://[::0:1]' \
+  'http://[::ffff:127.0.0.1]' 'http://[::ffff:7f00:1]' 'http://[0:0:0:0:0:ffff:7f00:1]' \
+  'http://[0:0:0:0:0:0:0:0]' 'http://[::ffff:0.0.0.0]' \
+  http://loopback.example.com http://zero.example.com http://mapped.example.com http://v6loop.example.com; do
+  eq "no probe for [$origin]" "$(probed "$origin")" ""
   case "$(probe_skip_reason "$origin")" in
     *"PUBLIC_ORIGIN ($origin)"*"no edge to test through"*) r=reason ;;
     *) r="[$(probe_skip_reason "$origin")]" ;;
   esac
   eq "  and the reason names it [$origin]" "$r" reason
 done
-echo "== no probe for an address of this machine's own interfaces (S6)"
-for origin in http://192.168.1.5:8080 https://192.168.1.5 http://mylaptop.lan http://dual.example.com 'http://[fe80::1]:8080' http://v6own.example.com; do
-  eq "no probe for [$origin]" "$(probe_url "$origin")" ""
+echo "== a number that is no address is not probed, and says so"
+for origin in http://256.0.0.1 http://0x http://09.1.1.1 http://1.2.3.4.5 http://4294967296 http://0x1ffffffff; do
+  eq "no probe for [$origin]" "$(probed "$origin")" ""
+  case "$(probe_skip_reason "$origin")" in *"not a valid address"*) r=says-why ;; *) r="[$(probe_skip_reason "$origin")]" ;; esac
+  eq "  and says it is not a valid address [$origin]" "$r" says-why
 done
-case "$(probe_skip_reason http://mylaptop.lan)" in
-  *"resolves to 192.168.1.5"*"interface address"*) r=says-why ;;
-  *) r="$(probe_skip_reason http://mylaptop.lan)" ;;
+echo "== public numbers in other spellings are still probed"
+eq "hex" "$(probed http://0xcb00710a)" "http://0xcb00710a/__edge-probe"
+eq "octal" "$(probed http://0313.0.0161.012)" "http://0313.0.0161.012/__edge-probe"
+eq "mapped public IPv6" "$(probed 'http://[::ffff:cb00:710a]')" "http://[::ffff:cb00:710a]/__edge-probe"
+
+echo "== the port Caddy publishes is never probed"
+for origin in http://203.0.113.9:8080 https://board.example.com:8080 http://192.168.1.5:8080 http://mylaptop.lan:08080; do
+  eq "no probe for [$origin]" "$(probed "$origin")" ""
+  case "$(probe_skip_reason "$origin")" in *"port 8080"*"without the edge"*) r=says-why ;; *) r="[$(probe_skip_reason "$origin")]" ;; esac
+  eq "  and says why [$origin]" "$r" says-why
+done
+echo "== an address of this machine on the edge port is probed: it crosses the edge"
+for origin in http://192.168.1.5 https://192.168.1.5 http://mylaptop.lan https://dual.example.com http://192.168.1.5:8443; do
+  eq "probe for [$origin]" "$(probed "$origin")" "${origin%/}/__edge-probe"
+done
+eq "another host in the same LAN is probed" "$(probed http://192.168.1.9:8443)" "http://192.168.1.9:8443/__edge-probe"
+case "$(probe_skip_reason http://loopback.example.com)" in
+  *"resolves to 127.3.4.5"*"loopback"*) r=says-why ;;
+  *) r="$(probe_skip_reason http://loopback.example.com)" ;;
 esac
 eq "the reason says which address and why" "$r" says-why
-eq "another host in the same LAN is probed" "$(probe_url http://192.168.1.9:8080)" "http://192.168.1.9:8080/__edge-probe"
 
-
-echo "== a loopback literal is skipped even when the host cannot resolve anything"
+echo "== no resolver tool on this host: literals are still judged"
 resolve_host() { return 0; }
-local_addresses() { return 0; }
-for origin in http://127.0.0.1:8080 http://127.1:8080 http://127.9.9.9 http://0:8080 http://0.0.0.0 http://2130706433 'http://[::1]:8080' 'http://[::]:8080'; do
-  eq "no probe for [$origin] with no resolver" "$(probe_url "$origin")" ""
+for origin in http://127.0.0.1:9000 http://127.1 http://127.9.9.9 http://0:9000 http://0.0.0.0 http://2130706433 'http://[::1]:9000' 'http://[::]:9000' http://0x7f000001 http://0177.0.0.1 http://0x7f.1 'http://[0:0:0:0:0:0:0:1]' 'http://[::ffff:7f00:1]'; do
+  eq "no probe for [$origin] with no resolver" "$(probed "$origin")" ""
 done
-eq "a public literal is still probed" "$(probe_url http://203.0.113.9:8080)" "http://203.0.113.9:8080/__edge-probe"
+eq "a public literal is still probed" "$(probed http://203.0.113.9:9000)" "http://203.0.113.9:9000/__edge-probe"
+echo "== the address parsers"
+v4() { local out rc=0; out="$(edge_ipv4_literal "$1" 2>/dev/null)" || rc=$?; echo "$out/$rc"; }
+eq "decimal"  "$(v4 203.0.113.9)" "203.0.113.9/0"
+eq "hex whole" "$(v4 0x7f000001)" "127.0.0.1/0"
+eq "octal parts" "$(v4 0177.0.0.1)" "127.0.0.1/0"
+eq "short 127.1" "$(v4 127.1)" "127.0.0.1/0"
+eq "mixed bases" "$(v4 0x7f.0.1)" "127.0.0.1/0"
+eq "a name is not numeric" "$(v4 board.example.com)" "/1"
+eq "hex letters without 0x are a name" "$(v4 deadbeef)" "/1"
+eq "a part over 255 before the last" "$(v4 256.0.0.1)" "/2"
+eq "last part too large for its room" "$(v4 1.2.65536)" "/2"
+eq "a bad octal digit" "$(v4 08.1.1.1)" "/2"
+eq "five parts" "$(v4 1.2.3.4.5)" "/2"
+v6() { local out rc=0; out="$(edge_ipv6_expand "$1" 2>/dev/null)" || rc=$?; echo "$out/$rc"; }
+eq "::1" "$(v6 ::1)" "0:0:0:0:0:0:0:1/0"
+eq "::" "$(v6 ::)" "0:0:0:0:0:0:0:0/0"
+eq "padded groups" "$(v6 0000:0000:0000:0000:0000:0000:0000:0001)" "0:0:0:0:0:0:0:1/0"
+eq "mapped dotted tail" "$(v6 ::ffff:127.0.0.1)" "0:0:0:0:0:ffff:7f00:1/0"
+eq "upper case and a zone" "$(v6 'FE80::1%eth0')" "fe80:0:0:0:0:0:0:1/0"
+eq "two :: is not an address" "$(v6 1::2::3)" "/1"
+eq "too many groups" "$(v6 1:2:3:4:5:6:7:8:9)" "/1"
+eq "not hex" "$(v6 ::g)" "/1"
 echo "== the real lookups agree on loopback"
-unset -f resolve_host local_addresses
+unset -f resolve_host
 . ./edge-probe.sh
-for origin in http://localhost:8080 http://LOCALHOST:8080 http://localhost.:8080 http://127.0.0.1:8080 http://127.1:8080 http://0:8080 'http://[::1]:8080'; do
-  eq "real lookup: no probe for [$origin]" "$(probe_url "$origin")" ""
+for origin in http://localhost:9000 http://LOCALHOST:9000 http://localhost.:9000 http://127.0.0.1:9000 http://127.1:9000 http://0:9000 'http://[::1]:9000' http://0x7f000001; do
+  eq "real lookup: no probe for [$origin]" "$(probed "$origin")" ""
 done
-echo "== CIDR syntax"
+echo "== a redirect from the edge is a reason, not a verdict (N9-9)"
+curl() { printf 'moved\n%s' "$CURL_CODE"; }
+CURL_CODE=200; probe_fetch http://edge/__edge-probe >/dev/null; eq "a 2xx is an answer" "$?" 0
+CURL_CODE=301; probe_fetch http://edge/__edge-probe >/dev/null; eq "a 3xx returns 47" "$?" 47
+CURL_CODE=404; probe_fetch http://edge/__edge-probe >/dev/null; eq "a 4xx returns 22" "$?" 22
+CURL_CODE=503; probe_fetch http://edge/__edge-probe >/dev/null; eq "a 5xx returns 56 (retried)" "$?" 56
+CURL_CODE=301
+out="$(edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 2>&1)"; r=$?
+eq "a redirecting edge stops the probe (return 4)" "$r" 4
+case "$out" in *"trust not checked"*"redirect"*"PUBLIC_ORIGIN"*) r=says-why ;; *) r="$out" ;; esac
+eq "  and says to fix PUBLIC_ORIGIN" "$r" says-why
+unset -f curlecho "== CIDR syntax"
 for v in 10.89.0.0/24 0.0.0.0/0 1.2.3.4/32; do
   is_cidr "$v" && r=cidr || r=no
   eq "$v is a CIDR" "$r" cidr
