@@ -74,7 +74,7 @@ fi
 . "$(dirname "$0")/stack-config.sh"
 # shellcheck source=deploy/edge-probe.sh
 . "$(dirname "$0")/edge-probe.sh"
-parse_stack_config "$(docker compose config 2>/dev/null || true)"
+parse_stack_config "$(stack_compose_config)"
 # Caddy published beyond loopback lets a LAN client choose its own rate-limit
 # key (X-Forwarded-For): refuse unless ALLOW_LAN_PROXY=1.
 lan_publish_gate || exit 1

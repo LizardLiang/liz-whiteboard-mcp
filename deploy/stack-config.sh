@@ -63,6 +63,13 @@ config_network_field() { # <field> <compose config text>
   ' <<<"$2"
 }
 
+# What `docker compose config` resolves, with every profile active. Plain
+# `config` leaves out a service under a `profiles:` entry that is not active,
+# yet `docker compose up <name>` starts that service anyway, so the gate must
+# judge it too.
+stack_compose_config() {
+  docker compose --profile '*' config 2>/dev/null || true
+}
 # The "host port" lines of every entry in the `ports:` block of a compose
 # config (a range is expanded; * for every interface; ? for what could not be
 # read). With a <service> argument, that service's entries; with `*`, every
@@ -95,8 +102,12 @@ service_published_pairs() { # <service|*> <compose config text>
       next
     }
     !in_svc { next }
-    /^    [^ ]/ { flush(); in_ports = ($0 ~ /^    ports:/); if (in_ports) saw = 1; next }
+    /^    [^ ]/ { flush(); in_ports = ($0 ~ /^    ports:/); if (in_ports) { saw = 1; dashcol = -1 } next }
     in_ports && /^ +- / {
+      # Entries sit at the indent of the first dash; a dash nested deeper (under
+      # an x- extension) is not an entry.
+      if (dashcol < 0) dashcol = lead($0)
+      if (lead($0) != dashcol) next
       flush()
       line = $0; kind = lead($0) + 2; sub(/^ +- /, "", line)
       entries++
@@ -117,6 +128,7 @@ service_published_pairs() { # <service|*> <compose config text>
 caddy_pairs_or_default() { # <pairs>
   echo "${1:-$CADDY_DEFAULT_HOST_IP $CADDY_DEFAULT_PORT}"
 }
+
 # Reads what `docker compose config` resolved (shell environment and .env) from
 # the lines where it puts them: the project name at column 0, the network under
 # the top-level `networks:`, the variable at its own indent. A value that holds

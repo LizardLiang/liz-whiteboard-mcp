@@ -289,8 +289,8 @@ stack_published_on_loopback_only() {
     [ -n "$service" ] || continue
     rest+="$host $port"$'\n'
   done <<<"${ALL_PUBLISHED_PAIRS:-}"
-  published_on_loopback_only "$(caddy_published_pairs)" &&
-    { [ -z "$rest" ] || published_on_loopback_only "$rest"; }
+  # Every pair, the proxy's included, once; the default pair when nothing is published.
+  published_on_loopback_only "${rest:-$(caddy_published_pairs)}"
 }
 
 # "service host:port, ..." for the refusal text: every service that publishes,

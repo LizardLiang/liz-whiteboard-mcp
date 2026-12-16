@@ -49,6 +49,12 @@ services:
       # listed with https reads only the __Host- session cookie; list one
       # hostname under one scheme only.
       CLIENT_URL: ${CLIENT_URL:-${PUBLIC_ORIGIN:-http://localhost:8080}}
+      # The app refuses to start (it runs as production) when one of these addresses
+      # is plain http on a DNS name with a dot, such as http://board.example.com: a
+      # sibling site on the same parent domain can swap or lock out sessions there.
+      # Use https, or set ALLOW_INSECURE_HTTP_HOSTNAMES=1 in .env to accept the risk.
+      # IP addresses, localhost and single-label names are not affected.
+      ALLOW_INSECURE_HTTP_HOSTNAMES: ${ALLOW_INSECURE_HTTP_HOSTNAMES:-}
       # Attachment blobs live on their own volume (see `volumes` below), not
       # inside the SQLite volume the mcp service also mounts. The entrypoint
       # refuses to start unless /app/attachments is on a noexec mount (it reads

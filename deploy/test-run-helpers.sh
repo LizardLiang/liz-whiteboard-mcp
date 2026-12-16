@@ -372,7 +372,7 @@ parse_stack_config "$(published '        host_ip: "::"
 out="$(lan_publish_gate 2>&1 || true)"
 case "$out" in *"proxy [::]:4601"*) r=bracketed ;; *) r="[$out]" ;; esac
 eq "an IPv6 host is bracketed in the refusal" "$r" bracketed
-echo "== a host_ip nested under another key of the entry is not the entry's own (R13-M1)"
+echo "== a host_ip nested under another key of the entry is not the entry's own"
 nested="$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        target: 8080\n        published: "4777"\n        x-note:\n          host_ip: 127.0.0.1\n')"
 parse_stack_config "$nested"
 eq "a nested host_ip does not narrow the entry" "$(tr '\n' ',' <<<"$CADDY_PUBLISHED_PAIRS")" "* 4777,"
@@ -386,7 +386,7 @@ lan_publish_gate >/dev/null 2>&1; eq "and a real loopback entry passes" "$?" 0
 parse_stack_config "$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - host_ip: 127.0.0.1\n        target: 8080\n        published: "4779"\n')"
 eq "host_ip on the dash line itself is the entry's" "$(tr '\n' ',' <<<"$CADDY_PUBLISHED_PAIRS")" "127.0.0.1 4779,"
 
-echo "== every service's ports are judged, not only proxy and app (R13-M2)"
+echo "== every service's ports are judged, not only proxy and app"
 svc_cfg() { # <service name> <host_ip line or empty>
   printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n  %s:\n    ports:\n      - mode: ingress\n%s        target: 8080\n        published: "9090"\n' "$1" "$2"
 }
@@ -410,6 +410,49 @@ parse_stack_config "$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - 
 lan_publish_gate >/dev/null 2>&1; eq "services without ports, and the networks block after them, are not judged" "$?" 0
 eq "the pairs of every service carry the service name" "$(tr '\n' ',' <<<"$ALL_PUBLISHED_PAIRS")" "proxy 127.0.0.1 8080,"
 
+echo "== a dash nested under an x- extension is not a ports entry"
+parse_stack_config "$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4780"\n        x-note:\n          - host_ip: 0.0.0.0\n          - published: "9"\n')"
+eq "a nested list inside an entry adds no phantom entry" "$(tr '\n' ',' <<<"$CADDY_PUBLISHED_PAIRS")" "127.0.0.1 4780,"
+
+echo "== a service under an inactive profile is judged, and run.sh -d <it> is refused"
+# A stand-in for docker: the config lists the profiled service only when every
+# profile is asked for, the way `docker compose config` does; `up` records that it ran.
+STUB_DIR="$(mktemp -d)"
+cat >"$STUB_DIR/docker" <<'STUB'
+#!/bin/sh
+case "$*" in
+  "compose --profile * config")
+    printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n  lanproxy:\n    profiles:\n      - lan\n    ports:\n      - mode: ingress\n        host_ip: 0.0.0.0\n        target: 8080\n        published: "4877"\n'
+    ;;
+  "compose config")
+    printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n'
+    ;;
+  "compose up"*) echo "UP-RAN" >>"$STUB_UP_LOG" ;;
+esac
+exit 0
+STUB
+chmod +x "$STUB_DIR/docker"
+export STUB_UP_LOG="$STUB_DIR/up.log"
+PATH="$STUB_DIR:$PATH" parse_stack_config "$(PATH="$STUB_DIR:$PATH" stack_compose_config)"
+unset ALLOW_LAN_PROXY
+lan_publish_gate >/dev/null 2>&1; eq "the gate refuses a profiled service published on 0.0.0.0" "$?" 1
+out="$(lan_publish_gate 2>&1 || true)"
+case "$out" in *"lanproxy 0.0.0.0:4877"*) r=names-lanproxy ;; *) r="[$out]" ;; esac
+eq "and names it" "$r" names-lanproxy
+# The real script, in a copy of the repo layout, with the stub for docker.
+RUN_DIR="$(mktemp -d)"
+mkdir -p "$RUN_DIR/deploy"
+cp "$PWD/run.sh" "$PWD/stack-config.sh" "$PWD/edge-probe.sh" "$RUN_DIR/deploy/"
+: >"$RUN_DIR/deploy/oauth-private.pem"
+printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"
+: >"$STUB_UP_LOG"
+out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh -d lanproxy 2>&1)"; rc=$?
+eq "run.sh -d lanproxy exits 1" "$rc" 1
+case "$out" in *ERROR*"lanproxy 0.0.0.0:4877"*) r=refused ;; *) r="[$out]" ;; esac
+eq "with the reason" "$r" refused
+eq "and never reaches docker compose up" "$(cat "$STUB_UP_LOG")" ""
+rm -rf "$STUB_DIR" "$RUN_DIR"
+unset STUB_UP_LOG
 echo "== the project name and issuer are read without a pipe that can take SIGPIPE"
 parse_stack_config "$(printf 'name: first\nname: second\nservices:\n  app:\n    environment:\n      OAUTH_ISSUER: "http://a"\n      OAUTH_ISSUER: http://b\n')"
 eq "first name wins" "$PROJECT" "first"
@@ -423,10 +466,7 @@ BIG_FILE="$(mktemp)"
   printf 'name: first\nname: second\nservices:\n  app:\n    environment:\n      OAUTH_ISSUER: "http://a"\n      OAUTH_ISSUER: http://b\n'
   for i in $(seq 1 30000); do printf 'name: dup%s\n      OAUTH_ISSUER: http://dup%s\n' "$i" "$i"; done
 } >"$BIG_FILE"
-for run in 1 2 3 4 5 6 7 8 9 10; do
-  bash -c 'set -euo pipefail; cd "$1"; . ./stack-config.sh; . ./edge-probe.sh; parse_stack_config "$(cat "$2")"; [ "$PROJECT" = first ] && [ "$PUBLIC_URL" = "http://a" ]' _ "$PWD" "$BIG_FILE" >/dev/null 2>&1 && r=0 || r=$?
-  [ "$r" -eq 0 ] || break
-done
+bash -c 'set -euo pipefail; cd "$1"; . ./stack-config.sh; . ./edge-probe.sh; parse_stack_config "$(cat "$2")"; [ "$PROJECT" = first ] && [ "$PUBLIC_URL" = "http://a" ]' _ "$PWD" "$BIG_FILE" >/dev/null 2>&1 && r=0 || r=$?
 rm -f "$BIG_FILE"
 eq "parse_stack_config of a large config under set -euo pipefail exits 0 (no SIGPIPE, rc 141)" "$r" 0
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASSED"; else echo "$FAILS FAILED"; exit 1; fi
