@@ -113,7 +113,7 @@ PROBE_URL="$(probe_url "$PUBLIC_URL")"
 echo "[run] stack → http://localhost:8080   (app at /, MCP at /mcp)"
 echo "[run] Caddy trusts $WANT_EDGE as the edge; the app warns when a client is keyed by any address inside $WANT_SUBNET"
 if [[ -z "$PROBE_URL" ]]; then
-  echo "[run] edge probe skipped: PUBLIC_ORIGIN is not set to the edge's public URL (now: ${PUBLIC_URL:-unset}), so there is no edge to test through. Set it in .env to have this script check the trust after start."
+  echo "[run] edge probe skipped: PUBLIC_ORIGIN (${PUBLIC_URL:-unset}) is not a plain http(s) origin of the edge, or names this machine, so there is no edge to test through. Set it in .env to the edge's public origin (https://host[:port], no path) to have this script check the trust after start."
 elif ! command -v curl >/dev/null 2>&1; then
   echo "[run] edge probe skipped: curl is not installed"
 else
