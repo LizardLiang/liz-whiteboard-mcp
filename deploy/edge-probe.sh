@@ -10,19 +10,31 @@
 # the public URL, the way a client reaches the stack: a request from the host to
 # 127.0.0.1:8080 skips the edge and says nothing about it.
 
-# Prints the response body of a GET and exits with curl's status. run.sh uses
+# Prints the response body of a GET and exits with curl's status (see below for 5xx and 4xx). run.sh uses
 # curl; the tests replace it to ask from inside a container.
 probe_fetch() { # <url>
-  curl -fsS -m 2 "$1" 2>/dev/null
+  local out code
+  out="$(curl -sS -m 2 -w '\n%{http_code}' "$1" 2>/dev/null)" || return $?
+  code="${out##*$'\n'}"
+  out="${out%$'\n'*}"
+  # A 5xx is an edge in front of a stack that is not up yet: nothing answered
+  # for the stack (56). Any other error status is an answer asking again will
+  # not change (22).
+  case "$code" in
+    5??) return 56 ;;
+    [1-3]??) ;;
+    *) return 22 ;;
+  esac
+  printf '%s\n' "$out"
 }
 
 # True for a curl exit that means "nothing answered (yet)", so asking again can
-# help: 6 no such host, 7 refused, 22 the stack answered an HTTP error (an edge
-# already up in front of a stack still starting answers 502), 28 timeout, 52
-# empty reply, 56 connection reset. Any other exit (60 untrusted certificate,
-# 35 TLS handshake, 3 bad URL, ...) will not change by asking again.
+# help: 6 no such host, 7 refused, 28 timeout, 52 empty reply, 56 connection
+# reset (also what probe_fetch returns for a 5xx). Any other exit (60 untrusted
+# certificate, 35 TLS handshake, 22 an HTTP error such as 404, 3 bad URL, ...)
+# will not change by asking again.
 probe_retryable() { # <curl exit>
-  case "$1" in 6 | 7 | 22 | 28 | 52 | 56) return 0 ;; esac
+  case "$1" in 6 | 7 | 28 | 52 | 56) return 0 ;; esac
   return 1
 }
 
@@ -170,6 +182,23 @@ probe_skip_reason() { # <public origin>
     echo "PUBLIC_ORIGIN ($origin) names this machine (loopback), so there is no edge to test through"
     return 0
   fi
+  # A literal address is judged as written, whatever the resolver tools of this
+  # host are (Git Bash and minimal images have neither getent nor dscacheutil).
+  if [[ "$bare" =~ ^[0-9]+$ ]] && [ "${#bare}" -le 10 ]; then
+    # a bare number is an IPv4 address in one piece (0, 2130706433)
+    local n=$((10#$bare))
+    if [ "$n" -lt 16777216 ] || { [ "$n" -ge 2130706432 ] && [ "$n" -lt 2147483648 ]; }; then
+      echo "PUBLIC_ORIGIN ($origin) is a loopback or unspecified address, so there is no edge to test through"
+      return 0
+    fi
+  fi
+  if [[ "$bare" =~ ^[0-9.]+$ || "$bare" == *:* ]] && why="$(address_is_here "$bare")"; then
+    echo "PUBLIC_ORIGIN ($origin) is $why, so there is no edge to test through"
+    return 0
+  fi
+  case "$bare" in
+    127.* | 0.* ) echo "PUBLIC_ORIGIN ($origin) is a loopback or unspecified address, so there is no edge to test through"; return 0 ;;
+  esac
   while read -r address; do
     [ -n "$address" ] || continue
     if why="$(address_is_here "$address")"; then

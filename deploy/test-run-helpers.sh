@@ -111,6 +111,14 @@ esac
 eq "the reason says which address and why" "$r" says-why
 eq "another host in the same LAN is probed" "$(probe_url http://192.168.1.9:8080)" "http://192.168.1.9:8080/__edge-probe"
 
+
+echo "== a loopback literal is skipped even when the host cannot resolve anything"
+resolve_host() { return 0; }
+local_addresses() { return 0; }
+for origin in http://127.0.0.1:8080 http://127.1:8080 http://127.9.9.9 http://0:8080 http://0.0.0.0 http://2130706433 'http://[::1]:8080' 'http://[::]:8080'; do
+  eq "no probe for [$origin] with no resolver" "$(probe_url "$origin")" ""
+done
+eq "a public literal is still probed" "$(probe_url http://203.0.113.9:8080)" "http://203.0.113.9:8080/__edge-probe"
 echo "== the real lookups agree on loopback"
 unset -f resolve_host local_addresses
 . ./edge-probe.sh
@@ -150,14 +158,14 @@ out="$(edge_probe http://edge/__edge-probe garbage 10.89.0.1/32 2>&1)" && r=ok |
 eq "an unusable subnet is not judged (return 3)" "$r" 3
 case "$out" in *OK*) r="printed OK: $out" ;; *UNKNOWN*) r=unknown ;; *) r="$out" ;; esac
 eq "and says so" "$r" unknown
-probe_fetch() { return 22; }
+probe_fetch() { return 56; }
 edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 >/dev/null 2>&1; eq "no answer returns 2" "$?" 2
 echo "== which failures are retried (N-1)"
-for code in 6 7 22 28 52 56; do
+for code in 6 7 28 52 56; do
   probe_fetch() { return "$code"; }
   edge_probe http://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 >/dev/null 2>&1; eq "curl exit $code is retried (return 2)" "$?" 2
 done
-for code in 1 3 35 60 77; do
+for code in 1 3 22 35 60 77; do
   probe_fetch() { return "$code"; }
   out="$(edge_probe https://edge/__edge-probe 10.89.0.0/24 10.89.0.1/32 2>&1)"; r=$?
   eq "curl exit $code stops the probe (return 4)" "$r" 4
