@@ -45,7 +45,7 @@ func tableReferenceAPIURL() string {
 
 const (
 	forbiddenReferenceWrite = "You need the EDITOR role or higher on this project to change table references, or the item does not exist."
-	forbiddenReferenceRead  = "You need access to this project to read its table references."
+	forbiddenReferenceRead  = "You need access to this project to read its table references, or the whiteboard does not exist."
 )
 
 // ── Request types ────────────────────────────────────────────────────────────

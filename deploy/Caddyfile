@@ -4,8 +4,8 @@
 	admin off
 	auto_https off
 	# Host nginx (reached via the Docker gateway) is the only peer. Trusting
-	# private ranges makes Caddy append to nginx's X-Forwarded-For instead of
-	# replacing it, so the app rate-limits by the real client IP.
+	# private ranges lets Caddy believe nginx's X-Forwarded-For when it works out
+	# {client_ip}; the handler below then passes that single address on.
 	servers {
 		trusted_proxies static private_ranges
 	}
@@ -34,6 +34,12 @@
 	#   /.well-known/oauth-authorization-server  /.well-known/jwks.json
 	#   /api/*  /socket.io/*  and the web UI.
 	handle {
-		reverse_proxy app:3000
+		# Overwrite, never append: the app trusts exactly one hop (TRUST_PROXY=1)
+		# and reads the last X-Forwarded-For entry. A header that carried the
+		# gateway address after the client's would put every client in one
+		# rate-limit bucket; one the client wrote would let it pick its own.
+		reverse_proxy app:3000 {
+			header_up X-Forwarded-For {client_ip}
+		}
 	}
 }

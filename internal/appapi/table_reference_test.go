@@ -264,3 +264,13 @@ func TestReferenceTokenFetchFailureIsConnectionError(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, mcperr.ConnectionError, codeOf(t, err))
 }
+
+func TestListReferencesForbiddenSaysTheWhiteboardMayNotExist(t *testing.T) {
+	serveReferenceAPI(t, statusOnly(http.StatusForbidden, nil))
+
+	_, err := ListTableReferences(context.Background(), "user-1", "wb-local")
+
+	require.Error(t, err)
+	assert.Equal(t, mcperr.Forbidden, codeOf(t, err))
+	assert.Contains(t, err.Error(), "or the whiteboard does not exist")
+}

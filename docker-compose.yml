@@ -31,15 +31,20 @@ services:
       RESEND_FROM: ${RESEND_FROM:-}
       TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
       TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
-      # The app sits behind Caddy (and possibly a host nginx in front of it):
-      # trust the X-Forwarded-For hop the proxy appends, so the per-IP rate
-      # limits see the real client and not one shared key.
+      # Number of trusted proxy hops in front of the app: Caddy is the only one
+      # that talks to it, and deploy/Caddyfile overwrites X-Forwarded-For with
+      # the client address, so the header holds exactly one entry. Accepts 1,
+      # true or a positive count; anything else means untrusted.
       TRUST_PROXY: "1"
       # Browsers may open collaboration sockets only from this origin.
       CLIENT_URL: ${PUBLIC_ORIGIN:-http://localhost:8080}
-      # Attachment blobs live on their own noexec volume (see `volumes` below),
-      # not inside the SQLite volume the mcp service also mounts.
+      # Attachment blobs live on their own volume (see `volumes` below), not
+      # inside the SQLite volume the mcp service also mounts. The entrypoint
+      # refuses to start unless /app/attachments is on a noexec mount (it reads
+      # /proc/mounts); deploy/run.sh makes the host directory noexec first.
+      # Set REQUIRE_NOEXEC_ATTACHMENTS=0 only for a throwaway development stack.
       ISSUE_ATTACHMENTS_DIR: /app/attachments
+      REQUIRE_NOEXEC_ATTACHMENTS: ${REQUIRE_NOEXEC_ATTACHMENTS:-1}
     volumes:
       - appdata:/app/data
       - appattachments:/app/attachments
@@ -112,15 +117,19 @@ services:
 
 volumes:
   appdata:
-  # Uploaded issue attachments. Mounted noexec,nosuid,nodev so nothing written
-  # here can ever be executed, and into the app service only: the mcp service
-  # needs the SQLite file in appdata and never sees a blob. The volume is a bind
-  # of a host directory because compose has no mount-option field for a plain
-  # named volume; deploy/run.sh creates the directory and sets
-  # ATTACHMENTS_HOST_DIR (an absolute path).
+  # Uploaded issue attachments, kept out of the SQLite volume (the mcp service
+  # mounts appdata and never sees a blob). Bind of a host directory.
+  #
+  # The mount options of a bind volume are NOT applied by Docker: `o:
+  # bind,noexec` leaves the container mount without noexec on an ext4/xfs host.
+  # A bind mount inherits its flags from the host mount it is made from, so the
+  # directory must be a noexec mount ON THE HOST first. deploy/run.sh does that
+  # (bind-mount the directory onto itself, remount noexec,nosuid,nodev; needs
+  # root on Linux), and the app entrypoint then refuses to start if
+  # /app/attachments is not noexec. See README, "Attachments volume".
   appattachments:
     driver: local
     driver_opts:
       type: none
-      o: bind,noexec,nosuid,nodev
+      o: bind
       device: ${ATTACHMENTS_HOST_DIR:-/var/lib/liz-whiteboard/attachments}

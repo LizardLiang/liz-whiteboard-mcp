@@ -47,6 +47,8 @@ services:
       context: ../liz-whiteboard
       args:
         VITE_E2E_HOOKS: "1"
+    environment:
+      REQUIRE_NOEXEC_ATTACHMENTS: "0" # named volume below, not a noexec host mount
     volumes:
       - ../liz-whiteboard/e2e:/app/e2e:ro
 
@@ -71,7 +73,8 @@ services:
 
 # 6. PLAIN ATTACHMENTS VOLUME. docker-compose.yml bind-mounts a host directory
 #    noexec for the attachment blobs; the throwaway e2e stack has no such
-#    directory, so the volume falls back to an ordinary named one.
+#    directory, so the volume falls back to an ordinary named one (and the app gets
+#    REQUIRE_NOEXEC_ATTACHMENTS=0, since that volume is not noexec).
 volumes:
   appattachments:
     driver_opts: !reset {}

@@ -263,10 +263,25 @@ See [`docker-compose.yml`](docker-compose.yml) and [`deploy/Caddyfile`](deploy/C
 ### Container user and attachment storage
 
 - The `app` container runs as the unprivileged `bun` user. Its entrypoint starts as root only to hand `/app/data` and `/app/attachments` to `bun`, so volumes written by the older root-running image keep working.
-- Uploaded attachments live on their own volume, `appattachments`, mounted at `/app/attachments` in the `app` service only, with `noexec,nosuid,nodev`. The `mcp` service mounts `appdata` (the SQLite file) and never sees an attachment blob.
-- `appattachments` is a bind of a host directory, because compose has no mount-option field for a plain named volume. `deploy/run.sh` creates `deploy/attachments/` and sets `ATTACHMENTS_HOST_DIR` to its absolute path. If you run `docker compose` yourself, export `ATTACHMENTS_HOST_DIR` (an existing absolute path) first.
-- `TRUST_PROXY=1` and `CLIENT_URL=$PUBLIC_ORIGIN` are set on `app`: the stack sits behind Caddy, so the app reads the client address from `X-Forwarded-For` for its per-IP rate limits and only accepts collaboration sockets from the public origin.
+- Uploaded attachments live on their own volume, `appattachments`, mounted at `/app/attachments` in the `app` service only. The `mcp` service mounts `appdata` (the SQLite file) and never sees an attachment blob.
+- `TRUST_PROXY=1` and `CLIENT_URL=$PUBLIC_ORIGIN` are set on `app`. `TRUST_PROXY` is the number of trusted proxy hops in front of the app (`1`, `true` or a positive integer; anything else, including `off`, means untrusted). The app takes the client address from that many entries from the right of `X-Forwarded-For`. `deploy/Caddyfile` overwrites the header with `{client_ip}`, so it holds one entry and every client gets its own rate-limit bucket. If you put more proxies between Caddy and the app, raise the count to match.
+- The app entrypoint refuses to start on a data directory that holds the application (`/`, `/app`, ...) and never follows a symbolic link or hard link while it hands data to `bun`. It drops privileges with `no_new_privs`.
 
+#### Attachments volume (noexec, a host step)
+
+Docker does **not** apply mount options to a bind volume: `o: bind,noexec,nosuid,nodev` leaves `/app/attachments` without `noexec` on an ext4 or xfs host. A bind mount only inherits the flags of the host mount it is made from, so the host directory must be a noexec mount before the container starts.
+
+- `deploy/run.sh` does this on Linux (it needs root, or passwordless `sudo`): it bind-mounts `deploy/attachments/` onto itself and remounts it `noexec,nosuid,nodev`. It stops with the exact commands when it cannot. `ALLOW_EXEC_ATTACHMENTS=1` skips the requirement for a throwaway stack.
+- The mount lasts until the host reboots. To keep it, add these lines to the host's `/etc/fstab` (use the absolute path of the directory):
+
+  ```
+  /srv/liz/attachments /srv/liz/attachments none bind 0 0
+  /srv/liz/attachments /srv/liz/attachments none remount,bind,noexec,nosuid,nodev 0 0
+  ```
+
+  A directory on its own partition or loop device can instead be mounted with `noexec,nosuid,nodev` directly.
+- The `app` entrypoint checks `/proc/mounts` inside the container and **refuses to start** unless `/app/attachments` is on a `noexec` mount (`REQUIRE_NOEXEC_ATTACHMENTS`, default `1` in `docker-compose.yml`). Set `REQUIRE_NOEXEC_ATTACHMENTS=0` only for development, and always on Docker Desktop, where the host step cannot be done: `run.sh` sets it itself there and prints a warning.
+- Files are stored mode `0600` with no execute bit either way; `noexec` is a second layer.
 **Upgrade step for an existing deployment** (data volume created by the root-running image). Run from this repository, with the new code checked out:
 
 ```bash
@@ -274,7 +289,8 @@ See [`docker-compose.yml`](docker-compose.yml) and [`deploy/Caddyfile`](deploy/C
 docker compose build app
 docker compose down
 
-# 2. Create the attachments host directory (deploy/run.sh does this too).
+# 2. Create the attachments host directory (deploy/run.sh does this too, and
+#    makes it a noexec mount; see "Attachments volume" above).
 export ATTACHMENTS_HOST_DIR="$PWD/deploy/attachments"
 mkdir -p "$ATTACHMENTS_HOST_DIR"
 
@@ -291,7 +307,7 @@ bash deploy/run.sh -d
 docker compose exec -u root app rm -rf /app/data/attachments
 ```
 
-Verify: `docker compose exec app sh -c 'grep ^Uid /proc/1/status; grep " /app/attachments " /proc/mounts'` prints `Uid: 1000 ...` (the server, PID 1, is not root) and a mount line containing `noexec,nosuid,nodev`. A bare `docker run` of the app image needs no step: the entrypoint repairs ownership of an old volume itself.
+Verify: `docker compose exec app sh -c 'grep ^Uid /proc/1/status; grep " /app/attachments " /proc/mounts'` prints `Uid: 1000 ...` (the server, PID 1, is not root) and a mount line containing `noexec,nosuid,nodev` (if the mount is not noexec, the container does not start). A bare `docker run` of the app image needs no step: the entrypoint repairs ownership of an old volume itself.
 
 ## Connect an MCP client (OAuth)
 

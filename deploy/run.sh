@@ -25,10 +25,44 @@ fi
 #   OAUTH_ACCESS_TOKEN_TTL=3600      # access token TTL in seconds (default 3600 = 1 hr)
 #   OAUTH_REFRESH_TOKEN_TTL=604800   # refresh token TTL in seconds (default 604800 = 7 days)
 
-# Attachments live in a host directory bind-mounted noexec,nosuid,nodev (see
-# the appattachments volume in docker-compose.yml). The path must be absolute.
+# Attachments live in a host directory that must be a noexec mount on the host:
+# Docker does not apply mount options to a bind volume, it only inherits the
+# flags of the host mount (see the appattachments volume in docker-compose.yml
+# and the README, "Attachments volume"). The path must be absolute.
 export ATTACHMENTS_HOST_DIR="${ATTACHMENTS_HOST_DIR:-$PWD/deploy/attachments}"
 mkdir -p "$ATTACHMENTS_HOST_DIR"
+
+host_mount_noexec() {
+  # Only a path that is itself a mount point counts: a plain directory on an
+  # exec-capable filesystem has no flag of its own.
+  findmnt -n -o OPTIONS --mountpoint "$ATTACHMENTS_HOST_DIR" 2>/dev/null |
+    tr "," "\n" | grep -qx noexec
+}
+
+if [[ "$(uname -s)" == "Linux" ]] && command -v findmnt >/dev/null 2>&1; then
+  if ! host_mount_noexec; then
+    SUDO=""
+    [[ "$(id -u)" == "0" ]] || SUDO="sudo -n"
+    echo "[run] making $ATTACHMENTS_HOST_DIR a noexec,nosuid,nodev mount"
+    if { findmnt -n --mountpoint "$ATTACHMENTS_HOST_DIR" >/dev/null 2>&1 ||
+         $SUDO mount --bind "$ATTACHMENTS_HOST_DIR" "$ATTACHMENTS_HOST_DIR"; } &&
+       $SUDO mount -o remount,bind,noexec,nosuid,nodev "$ATTACHMENTS_HOST_DIR" &&
+       host_mount_noexec; then
+      echo "[run] attachments mount is noexec (lasts until the host reboots; the README has the fstab lines that keep it)"
+    elif [[ "${ALLOW_EXEC_ATTACHMENTS:-0}" == "1" ]]; then
+      echo "[run] WARNING: attachments directory is NOT noexec; ALLOW_EXEC_ATTACHMENTS=1, continuing without that protection" >&2
+      export REQUIRE_NOEXEC_ATTACHMENTS=0
+    else
+      echo "[run] ERROR: could not make $ATTACHMENTS_HOST_DIR a noexec mount. Run as root, or once on the host:" >&2
+      echo "  sudo mount --bind $ATTACHMENTS_HOST_DIR $ATTACHMENTS_HOST_DIR && sudo mount -o remount,bind,noexec,nosuid,nodev $ATTACHMENTS_HOST_DIR" >&2
+      echo "  (or set ALLOW_EXEC_ATTACHMENTS=1 for a throwaway stack)" >&2
+      exit 1
+    fi
+  fi
+else
+  echo "[run] WARNING: not a Linux host with findmnt (Docker Desktop?): cannot make the attachments directory noexec. The app starts with REQUIRE_NOEXEC_ATTACHMENTS=0; do not run this way in production." >&2
+  export REQUIRE_NOEXEC_ATTACHMENTS=0
+fi
 
 echo "[run] stack → http://localhost:8080   (app at /, MCP at /mcp)"
 exec docker compose up --build "$@"
