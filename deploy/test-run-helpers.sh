@@ -453,6 +453,59 @@ eq "with the reason" "$r" refused
 eq "and never reaches docker compose up" "$(cat "$STUB_UP_LOG")" ""
 rm -rf "$STUB_DIR" "$RUN_DIR"
 unset STUB_UP_LOG
+
+echo "== a failing --profile '*' config never hands the gate an empty config"
+# A profiled service whose env_file is missing on this host: `--profile '*'
+# config` fails, plain `config` works. STUB_PLAIN picks what plain `config` does.
+STUB_DIR="$(mktemp -d)"
+cat >"$STUB_DIR/docker" <<'STUB'
+#!/bin/sh
+case "$*" in
+  "compose --profile * config")
+    echo 'env file /srv/nope.env not found' >&2
+    exit 1
+    ;;
+  "compose config")
+    case "$STUB_PLAIN" in
+      leak) printf 'name: p\nservices:\n  leak:\n    ports:\n      - mode: ingress\n        target: 8080\n        published: "4940"\n' ;;
+      loopback) printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n' ;;
+      empty) ;;
+      fail) echo 'yaml: line 3: mapping values are not allowed here' >&2; exit 1 ;;
+    esac
+    ;;
+  "compose up"*) echo "UP-RAN" >>"$STUB_UP_LOG" ;;
+esac
+exit 0
+STUB
+chmod +x "$STUB_DIR/docker"
+export STUB_UP_LOG="$STUB_DIR/up.log"
+RUN_DIR="$(mktemp -d)"
+mkdir -p "$RUN_DIR/deploy"
+cp "$PWD/run.sh" "$PWD/stack-config.sh" "$PWD/edge-probe.sh" "$RUN_DIR/deploy/"
+: >"$RUN_DIR/deploy/oauth-private.pem"
+printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"
+run_with_plain() { # <what plain config does>
+  : >"$STUB_UP_LOG"
+  out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_PLAIN="$1" ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh -d 2>&1)"; rc=$?
+}
+run_with_plain leak
+eq "profile config fails, plain config lists a default service on every interface: run.sh exits 1" "$rc" 1
+case "$out" in *ERROR*"leak 0.0.0.0:4940"*|*ERROR*"leak every interface:4940"*) r=judged-by-fallback ;; *) r="[$out]" ;; esac
+eq "the fallback config is judged, and the leak is named" "$r" judged-by-fallback
+eq "and never reaches docker compose up" "$(cat "$STUB_UP_LOG")" ""
+run_with_plain loopback
+eq "profile config fails, plain config is loopback only: run.sh goes on to up" "$rc" 0
+eq "and up ran" "$(cat "$STUB_UP_LOG")" "UP-RAN"
+for mode in empty fail; do
+  run_with_plain "$mode"
+  eq "both configs fail ($mode): run.sh exits 1" "$rc" 1
+  case "$out" in *"env file /srv/nope.env not found"*|*"mapping values are not allowed"*|*"no services in the config"*) r=prints-compose-error ;; *) r="[$out]" ;; esac
+  eq "and prints compose's error ($mode)" "$r" prints-compose-error
+  eq "and never reaches docker compose up ($mode)" "$(cat "$STUB_UP_LOG")" ""
+done
+PATH="$STUB_DIR:$PATH" STUB_PLAIN=empty stack_compose_config >/dev/null 2>&1; eq "stack_compose_config returns 1 for an empty config" "$?" 1
+rm -rf "$STUB_DIR" "$RUN_DIR"
+unset STUB_UP_LOG
 echo "== the project name and issuer are read without a pipe that can take SIGPIPE"
 parse_stack_config "$(printf 'name: first\nname: second\nservices:\n  app:\n    environment:\n      OAUTH_ISSUER: "http://a"\n      OAUTH_ISSUER: http://b\n')"
 eq "first name wins" "$PROJECT" "first"
