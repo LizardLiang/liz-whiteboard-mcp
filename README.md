@@ -264,8 +264,25 @@ See [`docker-compose.yml`](docker-compose.yml) and [`deploy/Caddyfile`](deploy/C
 
 - The `app` container runs as the unprivileged `bun` user. Its entrypoint starts as root only to hand `/app/data` and `/app/attachments` to `bun`, so volumes written by the older root-running image keep working.
 - Uploaded attachments live on their own volume, `appattachments`, mounted at `/app/attachments` in the `app` service only. The `mcp` service mounts `appdata` (the SQLite file) and never sees an attachment blob.
-- `TRUST_PROXY=1` and `CLIENT_URL=$PUBLIC_ORIGIN` are set on `app`. `TRUST_PROXY` is the number of trusted proxy hops in front of the app (`1`, `true` or a positive integer; anything else, including `off`, means untrusted). The app takes the client address from that many entries from the right of `X-Forwarded-For`. `deploy/Caddyfile` overwrites the header with `{client_ip}`, so it holds one entry and every client gets its own rate-limit bucket. If you put more proxies between Caddy and the app, raise the count to match.
-- The app entrypoint refuses to start on a data directory that holds the application (`/`, `/app`, ...) and never follows a symbolic link or hard link while it hands data to `bun`. It drops privileges with `no_new_privs`.
+- `TRUST_PROXY=1` and `CLIENT_URL=$PUBLIC_ORIGIN` are set on `app`. `TRUST_PROXY` is the number of trusted proxy hops in front of the app (`1`, `true` or a positive integer; anything else, including `off`, means untrusted). The app takes the client address from that many entries from the right of `X-Forwarded-For`. `deploy/Caddyfile` takes the client address from the right-most entry that is not a trusted proxy (`trusted_proxies_strict`) and overwrites the header with it, so the app sees one entry and every client gets its own rate-limit bucket. If you put more proxies between Caddy and the app, raise the count to match. See [Edge nginx](#edge-nginx).
+- The app entrypoint refuses to start on a data or attachments directory that holds the application (`/`, `/app`, ...), or whose path goes through a symbolic link (`DATABASE_URL` and `ISSUE_ATTACHMENTS_DIR` must name real directories; `..` segments are refused too), and never follows a symbolic link or hard link while it hands data to `bun`. It drops privileges with `no_new_privs`.
+
+#### Edge nginx
+
+Caddy listens on `127.0.0.1:8080`, so a reverse proxy on the host (nginx) is the public entry. **That nginx must overwrite `X-Forwarded-For`, not append to it**, so nothing the client wrote survives:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+```
+
+Do not use `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` here: it keeps the client's own entries to the left of the real address. Caddy's `trusted_proxies_strict` still picks the right-most (real) entry, so a client cannot choose its bucket even then, but a client whose real address is private (a LAN or VPN client) would fall through to an earlier, client-written entry. Overwriting at the edge closes that too.
+
+`bash deploy/test-proxy-chain.sh` runs the real `caddy:2` image and `deploy/Caddyfile` behind an nginx that overwrites and one that appends, sends a spoofed `X-Forwarded-For: 6.6.6.6, 1.2.3.4` from a public client address, and fails unless the app receives exactly the client's real address. Run it after any change to the Caddyfile, to `TRUST_PROXY` or to the nginx snippet above (needs Docker; images `caddy:2` and `nginx:alpine`).
 
 #### Attachments volume (noexec, a host step)
 
@@ -280,7 +297,8 @@ Docker does **not** apply mount options to a bind volume: `o: bind,noexec,nosuid
   ```
 
   A directory on its own partition or loop device can instead be mounted with `noexec,nosuid,nodev` directly.
-- The `app` entrypoint checks `/proc/mounts` inside the container and **refuses to start** unless `/app/attachments` is on a `noexec` mount (`REQUIRE_NOEXEC_ATTACHMENTS`, default `1` in `docker-compose.yml`). Set `REQUIRE_NOEXEC_ATTACHMENTS=0` only for development, and always on Docker Desktop, where the host step cannot be done: `run.sh` sets it itself there and prints a warning.
+- The `app` entrypoint checks `/proc/mounts` inside the container and **refuses to start** unless `/app/attachments` is on a `noexec` mount (`REQUIRE_NOEXEC_ATTACHMENTS`, default `1` in `docker-compose.yml`). The check runs whichever user the container starts as (root, `--user 1000`, Kubernetes `runAsUser`). Set `REQUIRE_NOEXEC_ATTACHMENTS=0` only for development, and always on Docker Desktop (macOS, Windows, and Linux with Docker Desktop, whose VM bind mount may not carry the host's `noexec`), where the host step cannot be done: `run.sh` sets it itself on a non-Linux host and prints a warning; on Linux Docker Desktop export `REQUIRE_NOEXEC_ATTACHMENTS=0` yourself.
+- Running `docker compose up` directly (not through `deploy/run.sh`) on an existing deployment now stops at boot with "is not on a noexec mount" until the host directory is a noexec mount (the steps above) or you set `REQUIRE_NOEXEC_ATTACHMENTS=0` for that run.
 - Files are stored mode `0600` with no execute bit either way; `noexec` is a second layer.
 **Upgrade step for an existing deployment** (data volume created by the root-running image). Run from this repository, with the new code checked out:
 

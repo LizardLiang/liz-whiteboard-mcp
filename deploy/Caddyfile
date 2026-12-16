@@ -6,8 +6,16 @@
 	# Host nginx (reached via the Docker gateway) is the only peer. Trusting
 	# private ranges lets Caddy believe nginx's X-Forwarded-For when it works out
 	# {client_ip}; the handler below then passes that single address on.
+	#
+	# trusted_proxies_strict makes {client_ip} the right-most entry that is not
+	# a trusted proxy. Without it Caddy takes the LEFT-most entry, which is
+	# whatever the client wrote when nginx appends to the header. The edge nginx
+	# should still overwrite the header (README, "Edge nginx"); this keeps a
+	# misconfigured edge from letting a client choose its own address.
+	# deploy/test-proxy-chain.sh proves both.
 	servers {
 		trusted_proxies static private_ranges
+		trusted_proxies_strict
 	}
 	# INFO is Caddy's default. The e2e compose override sets
 	# CADDY_LOG_LEVEL=DEBUG to log every upstream round trip.
