@@ -63,15 +63,42 @@ config_network_field() { # <field> <compose config text>
   ' <<<"$2"
 }
 
+# The "host port" lines of every entry in <service>'s `ports:` block of a
+# compose config (a range is expanded; * for every interface; ? for what could
+# not be read). Nothing when the service has no `ports:`.
+service_published_pairs() { # <service> <compose config text>
+  awk -v svc="$1" '
+    function flush(  n, r, lo, hi, p) {
+      if (!open) return
+      open = 0
+      if (published == "") { print host, "?"; return }
+      n = split(published, r, "-"); lo = r[1] + 0; hi = (n > 1 ? r[2] + 0 : lo)
+      for (p = lo; p <= hi && p - lo < 1024; p++) print host, p
+    }
+    $0 ~ "^  " svc ":" { in_svc = 1; in_ports = 0; next }
+    /^[^ ]|^  [^ ]/ { flush(); in_svc = 0; in_ports = 0 }
+    in_svc && /^    [^ ]/ { flush(); in_ports = ($0 ~ /^    ports:/); if (in_ports) saw = 1; next }
+    in_ports && /^ +- / {
+      flush()
+      line = $0; sub(/^ +- /, "", line)
+      if (line !~ /^[A-Za-z_]+:/) { print "?", "?"; entries++; next }
+      open = 1; host = "*"; published = ""; entries++
+      $0 = "  " line
+    }
+    in_ports && /^ +host_ip:/ { host = $2; gsub(/["\047]/, "", host) }
+    in_ports && /^ +published:/ { published = $2; gsub(/["\047]/, "", published) }
+    END { flush(); if (saw && !entries) print "?", "?" }
+  ' <<<"$2"
+}
 # Reads what `docker compose config` resolved (shell environment and .env) from
 # the lines where it puts them: the project name at column 0, the network under
 # the top-level `networks:`, the variable at its own indent. A value that holds
 # a line break becomes an indented block scalar, so it cannot add a line there.
 # Sets PROJECT, PUBLIC_URL (the public origin, empty when the config has none),
 # WANT_SUBNET (host bits cleared), WANT_GATEWAY and WANT_EDGE, the last three
-# falling back to the defaults of docker-compose.yml, and CADDY_PUBLISHED_PAIRS:
-# one "host port" line for every port the proxy service publishes (a range is
-# expanded; * for every interface), the default pair when the config shows none.
+# falling back to the defaults of docker-compose.yml, and the published ports:
+# PROXY_PUBLISHED_PAIRS and APP_PUBLISHED_PAIRS (see service_published_pairs),
+# CADDY_PUBLISHED_PAIRS (the proxy's, the default pair when the config shows none).
 # CADDY_PUBLISHED_HOST_IP and CADDY_PUBLISHED_PORT are the first pair.
 parse_stack_config() { # <compose config text>
   set -- "${1//$'\r'/}" # docker.exe prints CRLF
@@ -89,27 +116,19 @@ parse_stack_config() { # <compose config text>
     blk { found = 1; print v; exit }
     END { if (blk && !found) print v }
   ' <<<"$1" | tr -d "\"'")"
-  PROJECT="$(sed -n 's/^name: *//p' <<<"$1" | head -n 1 | tr -d "\"'")"
+  PROJECT="$(sed -n '/^name: */{s///p;q}' <<<"$1" | tr -d "\"'")"
   # The app's OAUTH_ISSUER is compose's PUBLIC_ORIGIN.
-  PUBLIC_URL="$(sed -n 's/^      OAUTH_ISSUER: *//p' <<<"$1" | head -n 1 | tr -d "\"'")"
-  # Every port the proxy service publishes: host_ip (absent = every interface,
-  # quotes dropped) and published, which compose prints in that order.
-  CADDY_PUBLISHED_PAIRS="$(awk -v dhost="$CADDY_DEFAULT_HOST_IP" -v dport="$CADDY_DEFAULT_PORT" '
-    BEGIN { host = "*" }
-    /^  proxy:/ { in_proxy = 1; next }
-    /^[^ ]|^  [^ ]/ { in_proxy = 0 }
-    in_proxy && /^ +- mode:/ { host = "*" }
-    in_proxy && /^ +host_ip:/ { host = $2; gsub(/["\047]/, "", host) }
-    in_proxy && /^ +published:/ {
-      v = $2; gsub(/["\047]/, "", v)
-      n = split(v, r, "-"); lo = r[1] + 0; hi = (n > 1 ? r[2] + 0 : lo)
-      for (p = lo; p <= hi && p - lo < 1024; p++) print host, p
-      found = 1
-    }
-    END { if (!found) print dhost, dport }
-  ' <<<"$1")"
-  read -r CADDY_PUBLISHED_HOST_IP CADDY_PUBLISHED_PORT <<<"$CADDY_PUBLISHED_PAIRS"
-  # These defaults must agree with docker-compose.yml and deploy/Caddyfile.
+  PUBLIC_URL="$(sed -n '/^      OAUTH_ISSUER: */{s///p;q}' <<<"$1" | tr -d "\"'")"
+  # Every port a service publishes, one "host port" line per entry: host_ip
+  # (absent = every interface, quotes dropped) and published, which compose
+  # prints in that order. An entry starts at its own `- ` line, so it never
+  # inherits the previous entry's host_ip. A missing published gives port `?`
+  # (the host is still judged); an entry that is not a `key: value` line, or a
+  # `ports:` block with no entry, gives host `?`.
+  PROXY_PUBLISHED_PAIRS="$(service_published_pairs proxy "$1")"
+  APP_PUBLISHED_PAIRS="$(service_published_pairs app "$1")"
+  CADDY_PUBLISHED_PAIRS="${PROXY_PUBLISHED_PAIRS:-$CADDY_DEFAULT_HOST_IP $CADDY_DEFAULT_PORT}"
+  read -r CADDY_PUBLISHED_HOST_IP CADDY_PUBLISHED_PORT <<<"$CADDY_PUBLISHED_PAIRS"  # These defaults must agree with docker-compose.yml and deploy/Caddyfile.
   WANT_SUBNET="$(normalize_cidr "${WANT_SUBNET:-${STACK_SUBNET:-10.89.0.0/24}}")"
   WANT_GATEWAY="${WANT_GATEWAY:-${STACK_GATEWAY:-10.89.0.1}}"
   WANT_EDGE="${WANT_EDGE:-$WANT_GATEWAY/32}"

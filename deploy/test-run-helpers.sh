@@ -121,7 +121,7 @@ eq "mapped public IPv6" "$(probed 'http://[::ffff:cb00:710a]')" "http://[::ffff:
 
 echo "== the published port comes from docker compose config"
 published() { # <host_ip line or empty> <published>
-  printf 'name: p\nservices:\n  app:\n    ports:\n      - mode: ingress\n        host_ip: 10.9.9.9\n        target: 3000\n        published: "3000"\n  proxy:\n    image: caddy:2\n    ports:\n      - mode: ingress\n%s        target: 8080\n        published: "%s"\n        protocol: tcp\n  mcp:\n    ports:\n      - mode: ingress\n        host_ip: 10.8.8.8\n        target: 1\n        published: "1"\n' "$1" "$2"
+  printf 'name: p\nservices:\n  app:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 3000\n        published: "3000"\n  proxy:\n    image: caddy:2\n    ports:\n      - mode: ingress\n%s        target: 8080\n        published: "%s"\n        protocol: tcp\n  mcp:\n    ports:\n      - mode: ingress\n        host_ip: 10.8.8.8\n        target: 1\n        published: "1"\n' "$1" "$2"
 }
 parse_stack_config "$(published '        host_ip: 127.0.0.1
 ' 8080)"
@@ -341,4 +341,39 @@ eq "the opt-in still warns loudly" "$r" warns
 parse_stack_config "$(published '        host_ip: 127.0.0.1
 ' 8080)"
 eq "a loopback binding prints nothing" "$(lan_publish_gate 2>&1)" ""
+echo "== a port entry the parser cannot misread (every entry starts at its own dash)"
+named_then_bare="$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4601"\n      - name: lan\n        mode: ingress\n        target: 8080\n        published: "4602"\n')"
+parse_stack_config "$named_then_bare"
+eq "a named entry without host_ip is every interface, not the previous loopback" "$(tr '\n' ',' <<<"$CADDY_PUBLISHED_PAIRS")" "127.0.0.1 4601,* 4602,"
+unset ALLOW_LAN_PROXY
+lan_publish_gate >/dev/null 2>&1; eq "a named port entry cannot ride on the previous loopback entry" "$?" 1
+no_published="$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 0.0.0.0\n        target: 8080\n        protocol: tcp\n')"
+parse_stack_config "$no_published"
+eq "an entry without published keeps its host and gets port ?" "$(tr '\n' ',' <<<"$CADDY_PUBLISHED_PAIRS")" "0.0.0.0 ?,"
+lan_publish_gate >/dev/null 2>&1; eq "a random host port on 0.0.0.0 is refused" "$?" 1
+random_all="$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        target: 8080\n        protocol: tcp\n')"
+parse_stack_config "$random_all"
+lan_publish_gate >/dev/null 2>&1; eq "a random host port with no host_ip is refused" "$?" 1
+parse_stack_config "$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        protocol: tcp\n')"
+lan_publish_gate >/dev/null 2>&1; eq "a random host port on loopback passes" "$?" 0
+parse_stack_config "$(printf 'name: p\nservices:\n  proxy:\n    ports:\n      - "8080:8080"\n')"
+eq "a ports entry that is not key: value reads as unknown" "$(tr '\n' ',' <<<"$CADDY_PUBLISHED_PAIRS")" "? ?,"
+lan_publish_gate >/dev/null 2>&1; eq "an entry the parser cannot read is refused" "$?" 1
+parse_stack_config "$(printf 'name: p\nservices:\n  proxy:\n    ports: []\n')"
+lan_publish_gate >/dev/null 2>&1; eq "a ports block with nothing parsed is refused" "$?" 1
+parse_stack_config "$(printf 'name: p\nservices:\n  app:\n    ports:\n      - mode: ingress\n        target: 3000\n        published: "3000"\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n')"
+lan_publish_gate >/dev/null 2>&1; eq "the app published on every interface is refused too" "$?" 1
+ALLOW_LAN_PROXY=1 lan_publish_gate >/dev/null 2>&1; eq "  and passes with ALLOW_LAN_PROXY=1" "$?" 0
+out="$(lan_publish_gate 2>&1 || true)"
+case "$out" in *"app every interface:3000"*) r=names-app ;; *) r="[$out]" ;; esac
+eq "the refusal names the service" "$r" names-app
+parse_stack_config "$(published '        host_ip: "::"
+' 4601)"
+out="$(lan_publish_gate 2>&1 || true)"
+case "$out" in *"proxy [::]:4601"*) r=bracketed ;; *) r="[$out]" ;; esac
+eq "an IPv6 host is bracketed in the refusal" "$r" bracketed
+echo "== the project name and issuer are read without a pipe that can take SIGPIPE"
+parse_stack_config "$(printf 'name: first\nname: second\nservices:\n  app:\n    environment:\n      OAUTH_ISSUER: "http://a"\n      OAUTH_ISSUER: http://b\n')"
+eq "first name wins" "$PROJECT" "first"
+eq "first issuer wins, quotes dropped" "$PUBLIC_URL" "http://a"
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASSED"; else echo "$FAILS FAILED"; exit 1; fi

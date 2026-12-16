@@ -83,7 +83,7 @@ NET_ID=""
 if [[ -n "$PROJECT" ]]; then
   NET_ID="$(docker network ls -q \
     --filter "label=com.docker.compose.project=$PROJECT" \
-    --filter "label=com.docker.compose.network=default" 2>/dev/null | head -n 1)"
+    --filter "label=com.docker.compose.network=default" 2>/dev/null | sed -n 1p)"
 fi
 if [[ -n "$NET_ID" ]]; then
   # One "subnet gateway" line per IPAM entry: an IPv6 entry beside the IPv4 one
@@ -117,9 +117,9 @@ probe_when_up() { # <probe url>
 PROBE_SKIP="$(probe_skip_reason "$PUBLIC_URL")"
 PROBE_URL=""
 [[ -n "$PROBE_SKIP" ]] || PROBE_URL="$(probe_url "$PUBLIC_URL")"
-echo "[run] stack → http://localhost:8080   (app at /, MCP at /mcp)"
+echo "[run] stack → ${PUBLIC_URL:-http://localhost:$CADDY_DEFAULT_PORT}   (app at /, MCP at /mcp)"
 echo "[run] Caddy trusts $WANT_EDGE as the edge; the app warns when a client is keyed by any address inside $WANT_SUBNET"
-echo "[run] people sign in only on PUBLIC_ORIGIN and the addresses in CLIENT_URL (.env): list every LAN IP or extra name users open, or sign-in says the address is not allowed"
+echo "[run] people sign in only on APP_BASE_URL (defaults to PUBLIC_ORIGIN) and the addresses in CLIENT_URL (.env): list every LAN IP or extra name users open, or sign-in says the address is not allowed"
 if [[ -n "$PROBE_SKIP" ]]; then
   echo "[run] edge probe skipped: $PROBE_SKIP. Set PUBLIC_ORIGIN in .env to the edge's public origin (https://host[:port], no path) to have this script check the trust after start."
 elif ! command -v curl >/dev/null 2>&1; then

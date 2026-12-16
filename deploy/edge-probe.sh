@@ -253,22 +253,55 @@ edge_published_address() { # <host_ip>
   echo "$address"
 }
 
-# 0 when every port the proxy service publishes is bound to loopback only. A
-# binding to every interface, to an unspecified address, to a LAN address or to
-# something that is not an address is beyond loopback.
-caddy_published_on_loopback_only() {
-  local host port address why
+# The proxy's published "host port" lines, the default pair when the caller has
+# not read a config. The one place that fallback is written.
+caddy_published_pairs() {
+  echo "${CADDY_PUBLISHED_PAIRS-$CADDY_DEFAULT_HOST_IP $CADDY_DEFAULT_PORT}"
+}
+
+# The address as written in a URL: IPv6 in brackets.
+edge_bracket_host() { # <host>
+  if [[ "$1" == *:* ]]; then echo "[$1]"; else echo "$1"; fi
+}
+
+# 0 when every "host port" line of <pairs> is bound to loopback only, and there
+# is at least one line. A binding to every interface, to an unspecified address,
+# to a LAN address or to something that is not an address (`?`) is beyond loopback.
+published_on_loopback_only() { # <pairs>
+  local host port address why seen=0
   while read -r host port; do
     [ -n "$host" ] || continue
+    seen=1
     address="$(edge_published_address "$host")" || return 1
     why="$(edge_address_is_here "$address")" || return 1
     [[ "$why" == *loopback* ]] || return 1
-  done <<<"${CADDY_PUBLISHED_PAIRS:-$CADDY_DEFAULT_HOST_IP $CADDY_DEFAULT_PORT}"
-  return 0
+  done <<<"$1"
+  [ "$seen" -eq 1 ]
 }
 
-# Decides whether run.sh may publish Caddy where compose says. Caddy trusts the
-# compose gateway as its proxy, and a LAN client that reaches a port published
+# 0 when every port the proxy service and the app service publish is bound to
+# loopback only. The app counts: it runs with TRUST_PROXY, so a LAN client that
+# reaches it directly can choose its X-Forwarded-For too.
+caddy_published_on_loopback_only() {
+  published_on_loopback_only "$(caddy_published_pairs)" &&
+    { [ -z "${APP_PUBLISHED_PAIRS:-}" ] || published_on_loopback_only "$APP_PUBLISHED_PAIRS"; }
+}
+
+# "service host:port, ..." for the refusal text.
+published_where() {
+  local host port out="" label
+  for label in proxy app; do
+    while read -r host port; do
+      [ -n "$host" ] || continue
+      [ "$host" != "*" ] || host="every interface"
+      out="${out:+$out, }$label $(edge_bracket_host "$host"):$port"
+    done <<<"$([ "$label" = proxy ] && caddy_published_pairs || echo "${APP_PUBLISHED_PAIRS:-}")"
+  done
+  echo "$out"
+}
+
+# Decides whether run.sh may publish the stack where compose says. Caddy trusts
+# the compose gateway as its proxy, and a LAN client that reaches a port published
 # beyond loopback arrives from that gateway too (Docker's NAT), so it can send any
 # X-Forwarded-For and every per-IP limit (login throttling) keys on a value it
 # chose. Returns 1 (with the reason) unless ALLOW_LAN_PROXY=1, which prints a
@@ -276,16 +309,15 @@ caddy_published_on_loopback_only() {
 lan_publish_gate() {
   caddy_published_on_loopback_only && return 0
   local where
-  where="$(tr '\n' ',' <<<"${CADDY_PUBLISHED_PAIRS:-}" | sed 's/ /:/g; s/,$//; s/\*:/every interface:/g')"
+  where="$(published_where)"
   if [ "${ALLOW_LAN_PROXY:-0}" = "1" ]; then
-    echo "[run] WARNING: docker-compose publishes Caddy beyond loopback ($where) and ALLOW_LAN_PROXY=1 lets it start. Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed. Put the edge nginx on the LAN address and publish Caddy on 127.0.0.1." >&2
+    echo "[run] WARNING: docker-compose publishes the stack beyond loopback ($where) and ALLOW_LAN_PROXY=1 lets it start. Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed. Put the edge nginx on the LAN address and publish Caddy on 127.0.0.1." >&2
     return 0
   fi
-  echo "[run] ERROR: docker-compose publishes Caddy beyond loopback ($where). Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed." >&2
-  echo "[run] Publish Caddy on 127.0.0.1 and let the edge nginx listen on the LAN address (README, \"Edge nginx\"). Set ALLOW_LAN_PROXY=1 only for a throwaway stack." >&2
+  echo "[run] ERROR: docker-compose publishes the stack beyond loopback or in a form this script cannot read ($where). Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed." >&2
+  echo "[run] Publish Caddy on 127.0.0.1 and let the edge nginx listen on the LAN address (README, \"Edge nginx\"); do not publish the app. Set ALLOW_LAN_PROXY=1 only for a throwaway stack." >&2
   return 1
 }
-
 # 0 when <address> (normalised) and <port> are where compose publishes Caddy on
 # one specific interface address: a request there reaches Caddy without the edge.
 edge_is_published_address() { # <normalised address> <port>
@@ -295,7 +327,7 @@ edge_is_published_address() { # <normalised address> <port>
     [ -n "$host" ] || continue
     published="$(edge_published_address "$host")" || continue
     [ "$port" = "$((10#$2))" ] && [ "$published" = "$1" ] && return 0
-  done <<<"${CADDY_PUBLISHED_PAIRS:-$CADDY_DEFAULT_HOST_IP $CADDY_DEFAULT_PORT}"
+  done <<<"$(caddy_published_pairs)"
   return 1
 }
 
