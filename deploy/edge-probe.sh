@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Helpers for deploy/run.sh, deploy/test-proxy-chain.sh and\n# deploy/test-run-helpers.sh (sourced, not run).
+# Helpers for deploy/run.sh, deploy/test-proxy-chain.sh and
+# deploy/test-run-helpers.sh (sourced, not run).
 #
 # A real client never has an address inside the compose network. When the
 # address Caddy hands the app as the client lies inside STACK_SUBNET, a proxy

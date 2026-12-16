@@ -95,15 +95,16 @@ fi
 # key inside the stack network means the trust is wrong (README, "Edge nginx").
 # Runs beside `docker compose up` and ends by itself.
 probe_when_up() {
-  local i
+  local i since
   for i in $(seq 1 120); do
     if probe_fetch "http://127.0.0.1:8080/__edge-probe" "$PROBE_AS" >/dev/null; then
+      since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       edge_probe "http://127.0.0.1:8080/__edge-probe" "$WANT_SUBNET" "$WANT_EDGE" || true
       # The app's own view: one request that reaches its rate limiter, then its
-      # log. The app warns once, the first time it keys a client inside the stack.
+      # log from this probe on (the app warns once per process, so an older line is not this probe's).
       curl -s -m 5 -o /dev/null -X POST -H "X-Forwarded-For: $PROBE_AS" http://127.0.0.1:8080/api/collab-token || true
       sleep 1
-      if docker compose logs --no-log-prefix app 2>/dev/null | grep -F '[rate-limit] a client is keyed by'; then
+      if docker compose logs --since "$since" --no-log-prefix app 2>/dev/null | grep -F '[rate-limit] a client is keyed by'; then
         echo "[run] WARNING: the app reports the line above: its clients share one rate-limit key." >&2
       fi
       return 0
