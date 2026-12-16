@@ -52,3 +52,29 @@ func TestAckErrorIsTimeout_IgnoresErrorText(t *testing.T) {
 	// Disconnected → reconnect needed (false), regardless of message content.
 	assert.False(t, ackErrorIsTimeout(opErr, false))
 }
+
+// TestDropOnServerError_RemovesOnlyThatConnection: a server_error cut evicts the
+// pooled socket of that namespace/resource/user and leaves every other one.
+func TestDropOnServerError_RemovesOnlyThatConnection(t *testing.T) {
+	mine := socketKey{namespace: NamespaceWhiteboard, resourceID: "wb1", userID: "u1"}
+	other := socketKey{namespace: NamespaceCanvas, resourceID: "wb1", userID: "u1"}
+	mu.Lock()
+	connections[mine] = nil
+	connections[other] = nil
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		delete(connections, mine)
+		delete(connections, other)
+		mu.Unlock()
+	})
+
+	dropOnServerError(NamespaceWhiteboard, "wb1", "u1")
+
+	mu.Lock()
+	defer mu.Unlock()
+	_, mineLeft := connections[mine]
+	_, otherLeft := connections[other]
+	assert.False(t, mineLeft)
+	assert.True(t, otherLeft)
+}

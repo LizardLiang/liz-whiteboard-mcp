@@ -222,6 +222,14 @@ func removeConnection(namespace, resourceID, userID string) {
 	}
 }
 
+// dropOnServerError evicts the pooled socket the server cut with `server_error`.
+func dropOnServerError(namespace, resourceID, userID string) {
+	fmt.Fprintf(os.Stderr,
+		"[liz-whiteboard MCP] Server could not verify the session on %s %s (user %s). "+
+			"Will reconnect on next write.\n", namespace, resourceID, userID)
+	removeConnection(namespace, resourceID, userID)
+}
+
 // GetConnection returns (or lazily creates) the Socket.IO connection for
 // (namespace, resourceID, userID). On a stale-but-cached socket it reconnects.
 // On connect failure it returns CONNECTION_ERROR.
