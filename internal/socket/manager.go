@@ -284,6 +284,13 @@ func GetConnection(ctx context.Context, namespace, resourceID, userID string) (*
 			removeConnection(namespace, resourceID, userID)
 		})
 
+		// The server could not check the session (its database was unreachable): the
+		// session is still valid, so keep the cached collab JWT and only drop the
+		// pooled socket. The next call opens a fresh one.
+		sock.On("server_error", func(...any) {
+			dropOnServerError(namespace, resourceID, userID)
+		})
+
 		mu.Lock()
 		connections[key] = sock
 		mu.Unlock()
