@@ -123,8 +123,8 @@ func (k socketKey) dialKey() string {
 	return k.namespace + ":" + k.resourceID + ":" + k.userID
 }
 
-// Events of the collaboration protocol, written once. The server sends
-// eventServerError in src/lib/socket-retry.ts (SERVER_ERROR_EVENT).
+// Events of the collaboration protocol, written once. The server defines
+// them in src/lib/socket-protocol.ts (SERVER_ERROR_EVENT, SESSION_EXPIRED_EVENT).
 const (
 	eventConnected      = "connected"
 	eventConnectError   = "connect_error"

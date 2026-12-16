@@ -32,6 +32,17 @@
 }
 
 :8080 {
+	# What deploy/run.sh asks after start: the address Caddy keys this request
+	# by, which is the value it hands the app as the client address. Needs the
+	# header, so a browser or crawler never lands here.
+	@edgeprobe {
+		path /__edge-probe
+		header X-Edge-Probe 1
+	}
+	handle @edgeprobe {
+		respond "{client_ip}"
+	}
+
 	# MCP Resource Server: the streamable endpoint and its Protected Resource
 	# Metadata (RFC 9728) live on the MCP server.
 	@mcp path /mcp /mcp/*

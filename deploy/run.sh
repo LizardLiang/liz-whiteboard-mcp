@@ -69,26 +69,53 @@ fi
 # the network, and a container Compose does not recreate rejoins it without its
 # service alias (Caddy answers 502 "no such host"). When the existing network
 # differs from the pinned one, recreate every container (one downtime, once).
-# Read the values the way compose resolves them (shell environment and .env).
-COMPOSE_CONFIG="$(docker compose config 2>/dev/null || true)"
-WANT_SUBNET="$(awk '/- subnet:/ {print $3; exit}' <<<"$COMPOSE_CONFIG")"
-WANT_GATEWAY="$(awk '/^ +gateway:/ {print $2; exit}' <<<"$COMPOSE_CONFIG")"
-WANT_EDGE="$(awk '/EDGE_TRUSTED_PROXY:/ {print $2; exit}' <<<"$COMPOSE_CONFIG")"
-WANT_SUBNET="${WANT_SUBNET:-${STACK_SUBNET:-10.89.0.0/24}}"
-WANT_GATEWAY="${WANT_GATEWAY:-${STACK_GATEWAY:-10.89.0.1}}"
-WANT_EDGE="${WANT_EDGE:-$WANT_GATEWAY/32}"
+# Read the values the way compose resolves them (see parse_stack_config).
+# shellcheck source=deploy/edge-probe.sh
+. "$(dirname "$0")/edge-probe.sh"
+parse_stack_config "$(docker compose config 2>/dev/null || true)"
 RECREATE=()
-NET_ID="$(docker network ls -q \
-  --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:-liz-whiteboard-stack}" \
-  --filter "label=com.docker.compose.network=default" 2>/dev/null | head -n 1)"
+NET_ID=""
+if [[ -n "$PROJECT" ]]; then
+  NET_ID="$(docker network ls -q \
+    --filter "label=com.docker.compose.project=$PROJECT" \
+    --filter "label=com.docker.compose.network=default" 2>/dev/null | head -n 1)"
+fi
 if [[ -n "$NET_ID" ]]; then
-  HAVE="$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}}' "$NET_ID" 2>/dev/null || true)"
-  if [[ "$HAVE" != "$WANT_SUBNET $WANT_GATEWAY" ]]; then
-    echo "[run] the stack network is ${HAVE:-unknown}, not $WANT_SUBNET $WANT_GATEWAY: recreating the containers so they rejoin the new network"
+  # One "subnet gateway" line per IPAM entry: an IPv6 entry beside the IPv4 one
+  # must not make the match fail.
+  HAVE="$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{"\n"}}{{end}}' "$NET_ID" 2>/dev/null || true)"
+  if ! network_matches "$HAVE" "$WANT_SUBNET" "$WANT_GATEWAY"; then
+    echo "[run] the stack network is $(tr '\n' ',' <<<"${HAVE:-unknown}"), not $WANT_SUBNET $WANT_GATEWAY: recreating the containers so they rejoin the new network"
     RECREATE=(--force-recreate)
   fi
 fi
 
+# Once the stack answers, send one request through the edge as a stand-in
+# client and print the address Caddy keyed it by next to the one it trusts. A
+# key inside the stack network means the trust is wrong (README, "Edge nginx").
+# Runs beside `docker compose up` and ends by itself.
+probe_when_up() {
+  local i
+  for i in $(seq 1 120); do
+    if probe_fetch "http://127.0.0.1:8080/__edge-probe" "$PROBE_AS" >/dev/null; then
+      edge_probe "http://127.0.0.1:8080/__edge-probe" "$WANT_SUBNET" "$WANT_EDGE" || true
+      # The app's own view: one request that reaches its rate limiter, then its
+      # log. The app warns once, the first time it keys a client inside the stack.
+      curl -s -m 5 -o /dev/null -X POST -H "X-Forwarded-For: $PROBE_AS" http://127.0.0.1:8080/api/collab-token || true
+      sleep 1
+      if docker compose logs --no-log-prefix app 2>/dev/null | grep -F '[rate-limit] a client is keyed by'; then
+        echo "[run] WARNING: the app reports the line above: its clients share one rate-limit key." >&2
+      fi
+      return 0
+    fi
+    sleep 2
+  done
+  echo "[run] edge probe skipped: http://127.0.0.1:8080 did not answer within 4 minutes"
+}
+
 echo "[run] stack → http://localhost:8080   (app at /, MCP at /mcp)"
-echo "[run] Caddy trusts $WANT_EDGE as the edge; if the edge reaches it from another address, set EDGE_TRUSTED_PROXY (the app logs a warning when clients are keyed by $WANT_GATEWAY)"
+echo "[run] Caddy trusts $WANT_EDGE as the edge; the app warns when a client is keyed by any address inside $WANT_SUBNET, and this script probes once after start"
+if command -v curl >/dev/null 2>&1; then
+  probe_when_up &
+fi
 exec docker compose up --build ${RECREATE[@]+"${RECREATE[@]}"} "$@"
