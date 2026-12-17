@@ -279,10 +279,10 @@ published_on_loopback_only() { # <pairs>
   [ "$seen" -eq 1 ]
 }
 
-# 0 when every port any service publishes is bound to loopback only. The app
-# counts: it runs with TRUST_PROXY, so a LAN client that reaches it directly can
-# choose its X-Forwarded-For too, and so does any other service a deployment
-# adds (a second Caddy, a renamed proxy, an `extends` copy).
+# 0 when every port any service publishes is bound to loopback only. Every
+# service counts, not only Caddy: a published app port bypasses the proxy, and
+# so does any other service a deployment adds (a second Caddy, a renamed proxy,
+# an `extends` copy).
 stack_published_on_loopback_only() {
   local service host port rest=""
   while read -r service host port; do
@@ -305,49 +305,86 @@ published_where() {
   echo "$out"
 }
 
-# Decides whether run.sh may publish the stack where compose says. Caddy trusts
-# the compose gateway as its proxy, and a LAN client that reaches a port published
-# beyond loopback arrives from that gateway too (Docker's NAT), so it can send any
-# X-Forwarded-For and every per-IP limit (login throttling) keys on a value it
-# chose. Returns 1 (with the reason) unless ALLOW_LAN_PROXY=1, which prints a
-# warning and returns 0.
+# The risk every refusal and warning below names, written once.
+LAN_RISK="A client that can reach a port published beyond loopback arrives at Caddy from the compose gateway too (Docker's NAT), which Caddy trusts as its edge, so it can send any X-Forwarded-For and per-IP limits (login throttling) can be bypassed."
+LAN_FIX="Publish Caddy on 127.0.0.1 and let the edge nginx listen on the LAN address (README, \"Edge nginx\"); do not publish the app. Set ALLOW_LAN_PROXY=1 only for a throwaway stack."
+
+# Decides whether run.sh may publish the stack where compose says. Returns 1 (with
+# the reason) unless ALLOW_LAN_PROXY=1, which prints a warning and returns 0.
+# Judged: every published port, a service on the host network or sharing a
+# container outside the stack, and every network whose driver or options give
+# containers a LAN address (macvlan, ipvlan, gateway_mode routed or
+# nat-unprotected).
 lan_publish_gate() {
-  local hostnet where="" ports_ok=1
-  hostnet="$(host_network_services)"
+  local foreign where="" ports_ok=1 networks
+  foreign="$(foreign_network_services)"
+  networks="${ALL_NETWORK_OFFENDERS:-}"
   stack_published_on_loopback_only || ports_ok=0
-  [ "$ports_ok" -eq 1 ] && [ -z "$hostnet" ] && return 0
+  [ "$ports_ok" -eq 1 ] && [ -z "$foreign" ] && [ -z "$networks" ] && return 0
   [ "$ports_ok" -eq 1 ] || where="$(published_where)"
-  [ -z "$hostnet" ] || where="${where:+$where, }${hostnet//$'\n'/, } (a service on the host network listens on every host interface)"
+  [ -z "$foreign" ] || where="${where:+$where, }${foreign//$'\n'/, }"
+  [ -z "$networks" ] || where="${where:+$where, }${networks//$'\n'/, }"
   if [ "${ALLOW_LAN_PROXY:-0}" = "1" ]; then
-    echo "[run] WARNING: docker-compose publishes the stack beyond loopback ($where) and ALLOW_LAN_PROXY=1 lets it start. Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed. Put the edge nginx on the LAN address and publish Caddy on 127.0.0.1." >&2
+    echo "[run] WARNING: docker-compose exposes the stack beyond loopback ($where) and ALLOW_LAN_PROXY=1 lets it start. $LAN_RISK" >&2
     return 0
   fi
-  echo "[run] ERROR: docker-compose publishes the stack beyond loopback, puts a service on the host network, or is in a form this script cannot read ($where). Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed." >&2
-  echo "[run] Publish Caddy on 127.0.0.1 and let the edge nginx listen on the LAN address (README, \"Edge nginx\"); do not publish the app. Set ALLOW_LAN_PROXY=1 only for a throwaway stack." >&2
+  echo "[run] ERROR: docker-compose publishes the stack beyond loopback, shares the host network or one outside the stack, gives a service a LAN address, or is in a form this script cannot read ($where). $LAN_RISK" >&2
+  echo "[run] $LAN_FIX" >&2
   return 1
 }
 
-# "service network_mode: <mode>" for every service on the host network or
+# "service network_mode: <mode> (why)" for every service on the host network or
 # sharing a container that is not a service of this config (`container:<name>`
 # is never one). Nothing when none.
-host_network_services() {
+foreign_network_services() {
   local service mode
   while read -r service mode; do
     [ -n "$service" ] || continue
-    case "$mode" in host|container:*) echo "$service network_mode: $mode" ;; esac
+    case "$mode" in
+      host) echo "$service network_mode: host (listens on every host interface)" ;;
+      container:*) echo "$service network_mode: $mode (shares the network of a container outside this stack)" ;;
+    esac
   done <<<"${ALL_NETWORK_MODES:-}"
 }
 
-# One line per container of the project that listens beyond loopback or shares
-# the host network or another project's container, read from `docker inspect`
-# lines "<id> <name> <network mode> <HostIp|HostPort/target/proto>...".
-live_exposure_offenders() { # <inspect lines>
-  local lines="$1" id name mode rest tok hostip port target oid oname ok
-  while read -r id name mode rest; do
+# What `docker inspect` is asked for, one line per container:
+#   <id> <name> <state> <restart policy> <network mode> <compose service or -> then
+#   publishall (-P), <HostIp>|<port>/<proto> for every binding in
+#   HostConfig.PortBindings (what was configured: it holds in every state) and in
+#   NetworkSettings.Ports (what is bound now: empty while the container waits to
+#   restart or is paused), and net:<name> for each attached network.
+INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{.HostConfig.RestartPolicy.Name}} {{.HostConfig.NetworkMode}} {{with index .Config.Labels "com.docker.compose.service"}}{{.}}{{else}}-{{end}}{{if .HostConfig.PublishAllPorts}} publishall{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $p, $b := .NetworkSettings.Ports}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $n, $v := .NetworkSettings.Networks}} net:{{$n}}{{end}}'
+
+# One "<id> <description>" line per container that is, or can come back as, a
+# listener beyond loopback, from the lines of INSPECT_FORMAT and the verdicts of
+# live_network_verdicts ("<network> <reason>", or "<network> ?" when it could
+# not be read). A container counts when it runs, is restarting or is paused, and
+# when it is stopped but its restart policy (always, unless-stopped, on-failure)
+# can start it again (a daemon restart, a reboot). A stopped container with
+# restart policy `no` is not counted: it is what this gate leaves behind after an
+# offence (see live_stop_offenders), and nothing starts it again without an
+# operator command. A container whose compose service the config does not name
+# is an orphan `up --remove-orphans` removes: it is skipped until
+# LIVE_ORPHAN_GRACE_UNTIL ($SECONDS) has passed, so the poll does not refuse a
+# stack for a container compose is about to remove.
+live_exposure_offenders() { # <inspect lines> <network verdicts>
+  local lines="$1" verdicts="$2" id name state restart mode service rest tok hostip port target oid oname ok vname vreason
+  local alive
+  while read -r id name state restart mode service rest; do
     [ -n "$id" ] || continue
     name="${name#/}"
+    case "$state" in
+      running|restarting|paused) alive=1 ;;
+      *)
+        alive=0
+        case "$restart" in always|unless-stopped|on-failure) ;; *) continue ;; esac ;;
+    esac
+    if [ -n "${ALL_SERVICES:-}" ] && [ "$service" != "-" ] && [ "$SECONDS" -lt "${LIVE_ORPHAN_GRACE_UNTIL:-0}" ] &&
+       ! grep -qxF -- "$service" <<<"$ALL_SERVICES"; then
+      continue
+    fi
     case "$mode" in
-      host) echo "$name network_mode: host" ;;
+      host) echo "$id $name network_mode: host" ;;
       container:*)
         target="${mode#container:}"; ok=0
         while read -r oid oname _; do
@@ -357,50 +394,154 @@ live_exposure_offenders() { # <inspect lines>
           [ "${#target}" -lt 12 ] || case "$oid" in "$target"*) ok=1 ;; esac
           [ "$oname" != "$target" ] || ok=1
         done <<<"$lines"
-        [ "$ok" -eq 1 ] || echo "$name network_mode: $mode (a container outside the project)" ;;
+        [ "$ok" -eq 1 ] || echo "$id $name network_mode: $mode (a container outside the project)" ;;
     esac
     for tok in $rest; do
-      hostip="${tok%%|*}"; port="${tok#*|}"; port="${port%%/*}"
-      case "$hostip" in 127.*|::1) continue ;; esac
-      [ -n "$hostip" ] || hostip="every interface"
-      echo "$name $(edge_bracket_host "$hostip"):$port"
+      case "$tok" in
+        publishall) echo "$id $name publishes every exposed port (-P) on every interface" ;;
+        net:*)
+          while read -r vname vreason; do
+            [ "${tok#net:}" = "$vname" ] || continue
+            if [ "$vreason" = "?" ]; then
+              [ "$alive" -eq 0 ] || echo "$id $name network $vname could not be inspected"
+            else
+              echo "$id $name network $vname: $vreason"
+            fi
+          done <<<"$verdicts" ;;
+        *)
+          hostip="${tok%%|*}"; port="${tok#*|}"; port="${port%%/*}"
+          case "$hostip" in 127.*|::1) continue ;; esac
+          [ -n "$hostip" ] || hostip="0.0.0.0"
+          echo "$id $name $(edge_bracket_host "$hostip"):$port" ;;
+      esac
     done
   done <<<"$lines"
 }
 
-# After `up`: judges what is LISTENING, whatever started it (an old container
-# `--no-recreate` kept, an orphan the config no longer names, network_mode).
-# Every running container labelled with the compose project is inspected. When
-# one listens beyond loopback, or cannot be read, the project is stopped (not
-# removed: volumes stay) and this returns 1, naming each. ALLOW_LAN_PROXY=1
-# skips it, as it skips lan_publish_gate.
-live_exposure_gate() {
-  [ "${ALLOW_LAN_PROXY:-0}" = "1" ] && return 0
-  local ids lines bad stop=(docker compose --profile "*")
-  [ -z "${PROJECT:-}" ] || stop=(docker compose -p "$PROJECT" --profile "*")
-  if [ -n "${PROJECT:-}" ]; then
-    ids="$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter status=running --filter status=restarting)" || ids="?"
-  else
-    ids="$(docker compose ps -q)" || ids="?"
-  fi
-  bad=""
-  if [ "$ids" = "?" ]; then
-    bad="the containers of the project could not be listed"
-  elif [ -n "$ids" ]; then
-    # shellcheck disable=SC2086
-    if lines="$(docker inspect -f '{{.Id}} {{.Name}} {{.HostConfig.NetworkMode}}{{range $p, $b := .NetworkSettings.Ports}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}' $ids)"; then
-      bad="$(live_exposure_offenders "$lines")"
+# Reads the project's containers, every state, into LIVE_LINES. A container that
+# vanishes between the list and the inspect (a one-off container, an orphan being
+# removed) is not an error: the list is read again. Returns 1 when the
+# containers cannot be listed, 2 when they still cannot be inspected after three
+# lists.
+live_snapshot() {
+  local tries=0 ids id line failed
+  while [ "$tries" -lt 3 ]; do
+    tries=$((tries + 1))
+    if [ -n "${PROJECT:-}" ]; then
+      ids="$(docker ps -a -q --filter "label=com.docker.compose.project=$PROJECT")" || return 1
     else
-      bad="the containers of the project could not be inspected"
+      ids="$(docker compose ps -a -q)" || return 1
     fi
+    LIVE_LINES=""
+    [ -n "$ids" ] || return 0
+    # shellcheck disable=SC2086
+    if LIVE_LINES="$(docker inspect -f "$INSPECT_FORMAT" $ids 2>/dev/null)"; then
+      return 0
+    fi
+    LIVE_LINES=""; failed=0
+    for id in $ids; do
+      if line="$(docker inspect -f "$INSPECT_FORMAT" "$id" 2>/dev/null)"; then
+        LIVE_LINES+="$line"$'\n'
+      else
+        failed=1
+      fi
+    done
+    [ "$failed" -eq 0 ] && return 0
+  done
+  LIVE_LINES=""
+  return 2
+}
+
+# "<network> <reason>" for every network the lines are attached to that
+# network_lan_reason refuses, and "<network> ?" for one that cannot be read.
+live_network_verdicts() { # <inspect lines>
+  local name out driver opts why
+  while read -r name; do
+    [ -n "$name" ] || continue
+    if ! out="$(docker network inspect -f '{{.Driver}} {{json .Options}}' "$name" 2>/dev/null)"; then
+      echo "$name ?"
+      continue
+    fi
+    read -r driver opts <<<"$out"
+    why="$(network_lan_reason "$driver" "$opts")" || continue
+    echo "$name $why"
+  done <<<"$(printf '%s\n' "$1" | tr ' ' '\n' | sed -n 's/^net://p' | sort -u)"
+}
+
+# The offenders of the project now, as "<id> <description>" lines (id `-` for a
+# problem that is not one container). Returns 0 and prints nothing when clean.
+live_exposure_find() {
+  local status=0 verdicts
+  live_snapshot || status=$?
+  case "$status" in
+    1) echo "- the containers of the project could not be listed"; return 0 ;;
+    2) echo "- the containers of the project could not be inspected"; return 0 ;;
+  esac
+  [ -n "$LIVE_LINES" ] || return 0
+  verdicts="$(live_network_verdicts "$LIVE_LINES")"
+  live_exposure_offenders "$LIVE_LINES" "$verdicts" | awk '!seen[$0]++'
+}
+
+# Stops the offending containers for good: restart policy `no` first (so a
+# daemon restart or a reboot cannot bring them back, and a container in restart
+# back-off does not start again between two commands), unpause (a paused
+# container ignores a stop), then stop. Prints an ERROR for every step that
+# failed, then looks again and prints an ERROR for every offender that is still
+# there. The rest of the project is stopped by the caller.
+live_stop_offenders() { # <container ids>
+  local id name left
+  [ "$#" -gt 0 ] || return 0
+  docker update --restart=no "$@" >/dev/null 2>&1 ||
+    echo "[run] ERROR: \`docker update --restart=no\` failed for some container: it can start again after a daemon restart" >&2
+  for id in "$@"; do
+    [ "$(docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null)" != paused ] || docker unpause "$id" >/dev/null 2>&1 ||
+      echo "[run] ERROR: could not unpause $id" >&2
+  done
+  docker stop "$@" >/dev/null 2>&1 ||
+    echo "[run] ERROR: \`docker stop\` failed for some container" >&2
+  LIVE_ORPHAN_GRACE_UNTIL=0
+  left="$(live_exposure_find | awk '$1 != "-" && !seen[$2]++')"
+  [ -z "$left" ] && return 0
+  while read -r id name _; do
+    echo "[run] ERROR: $name is still listening or can start again: stop it by hand (docker update --restart=no $name; docker stop $name)" >&2
+  done <<<"$left"
+}
+
+# After `up`: judges what is LISTENING or can come back, whatever started it (an
+# old container `--no-recreate` kept, one in restart back-off or paused, an
+# orphan the config no longer names, network_mode, a network with a LAN
+# address). See live_exposure_offenders for what counts. On an offence the
+# offenders are neutralised (live_stop_offenders), the rest of the project is
+# stopped (not removed: volumes stay) and this returns 1, naming each. A caller
+# that has `up` running sets LIVE_BEFORE_STOP to a command that ends it first.
+# ALLOW_LAN_PROXY=1 prints the same findings as one warning and lets the stack
+# run; a warning is printed again only when the findings change.
+live_exposure_gate() {
+  local bad ids stop=(docker compose --profile "*")
+  bad="$(live_exposure_find)"
+  if [ -z "$bad" ]; then
+    LIVE_WARNED=""
+    return 0
   fi
-  [ -n "$bad" ] || return 0
-  echo "[run] ERROR: after start, the project listens beyond loopback or could not be judged:" >&2
-  sed 's/^/[run]   /' <<<"$bad" >&2
-  echo "[run] Any client that can reach that port can send any X-Forwarded-For, so per-IP limits (login throttling) can be bypassed. Stopping the project (containers kept, volumes kept)." >&2
-  # Compose stop skips an orphan and a service under an inactive profile it was not asked for; stop every listed container directly as well.
+  if [ "${ALLOW_LAN_PROXY:-0}" = "1" ]; then
+    if [ "$bad" != "${LIVE_WARNED:-}" ]; then
+      LIVE_WARNED="$bad"
+      echo "[run] WARNING: after start, the project listens beyond loopback or could not be judged, and ALLOW_LAN_PROXY=1 lets it run:" >&2
+      sed 's/^[^ ]* /[run]   /' <<<"$bad" >&2
+      echo "[run] $LAN_RISK" >&2
+    fi
+    return 0
+  fi
+  echo "[run] ERROR: after start, the project listens beyond loopback, can start listening again, or could not be judged:" >&2
+  sed 's/^[^ ]* /[run]   /' <<<"$bad" >&2
+  echo "[run] $LAN_RISK Stopping the project (containers kept, volumes kept; the offenders get restart policy no)." >&2
+  [ -z "${PROJECT:-}" ] || stop=(docker compose -p "$PROJECT" --profile "*")
+  # `up` may still be starting containers: end it first, or it starts one again after the stop.
+  [ -z "${LIVE_BEFORE_STOP:-}" ] || "$LIVE_BEFORE_STOP"
+  ids="$(awk '$1 != "-" {print $1}' <<<"$bad" | sort -u)"
   # shellcheck disable=SC2086
-  [ "$ids" = "?" ] || [ -z "$ids" ] || docker stop $ids >&2 || true
+  live_stop_offenders $ids
+  # Compose stop skips an orphan and a service under an inactive profile it was not asked for: the offenders were stopped above.
   "${stop[@]}" stop >&2 || echo "[run] ERROR: \`${stop[*]} stop\` failed: stop the project by hand" >&2
   echo "[run] Fix docker-compose.yml so nothing listens beyond 127.0.0.1 and run deploy/run.sh again, or set ALLOW_LAN_PROXY=1 for a throwaway stack." >&2
   return 1

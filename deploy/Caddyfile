@@ -69,8 +69,8 @@
 	#   /.well-known/oauth-authorization-server  /.well-known/jwks.json
 	#   /api/*  /socket.io/*  and the web UI.
 	handle {
-		# Overwrite, never append: the app trusts exactly one hop (TRUST_PROXY=1)
-		# and reads the last X-Forwarded-For entry. A header that carried the
+		# Overwrite, never append: the app believes X-Forwarded-For only from this
+		# proxy's own address (TRUSTED_PROXY_IPS) and reads the last entry. A header that carried the
 		# gateway address after the client's would put every client in one
 		# rate-limit bucket; one the client wrote would let it pick its own.
 		reverse_proxy app:3000 {

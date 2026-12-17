@@ -69,33 +69,88 @@ config_network_field() { # <field> <compose config text>
 # starts it anyway). The flag first exists in Compose v2.35.0. `ports:` never
 # depends on an env_file's contents, and `${VAR}` interpolation still applies.
 # Compose v5.0.0 and later also tolerate an env_file missing on this host with
-# the flag; v2.35 to v2.40 still fail on one, so there the file must exist (it
+# the flag; v2.35 to v2.40.3 still fail on one, so there the file must exist (it
 # can be empty). There is no second attempt with a smaller view: when this
 # cannot build the config (a compose without the flag, bad YAML, a missing
 # `extends` or env_file), or the config has no `services:`, it prints compose's
 # error and returns 1. A hint follows only when the error is the known cause.
 stack_compose_config() {
-  local out err err_file
+  local out err err_file saved_int saved_term
+  saved_int="$(trap -p INT)"
+  saved_term="$(trap -p TERM)"
   err_file="$(mktemp)" || { echo "[run] ERROR: cannot create a temporary file to read the compose config" >&2; return 1; }
   trap 'rm -f "$err_file"; exit 130' INT TERM
   if out="$(docker compose --profile '*' config --no-env-resolution 2>"$err_file")" && grep -q '^services:' <<<"$out"; then
     rm -f "$err_file"
-    trap - INT TERM
+    eval "${saved_int:-trap - INT}"; eval "${saved_term:-trap - TERM}"
     printf '%s\n' "$out"
     return 0
   fi
   err="$(cat "$err_file")"
   rm -f "$err_file"
-  trap - INT TERM
+  eval "${saved_int:-trap - INT}"; eval "${saved_term:-trap - TERM}"
   echo "[run] ERROR: \`docker compose --profile '*' config --no-env-resolution\` did not give a readable config, so the ports it publishes cannot be judged:" >&2
   echo "${err:-(no error output, and no services in the config)}" >&2
   case "$err" in
     *"unknown flag: --no-env-resolution"*)
       echo "[run] this Docker Compose ($(docker compose version --short 2>/dev/null || echo unknown)) lacks --no-env-resolution: it needs Compose v2.35.0 or newer" >&2 ;;
     *"env file "*"not found"*|*"env_file"*"not found"*)
-      echo "[run] create the missing env_file (it can be empty): Compose v2.35 to v2.40 reads env_file even with --no-env-resolution; only v5.0.0 and later tolerate a missing one" >&2 ;;
+      echo "[run] create the missing env_file (it can be empty): Compose v2.35 to v2.40.3 reads env_file even with --no-env-resolution; only v5.0.0 and later tolerate a missing one" >&2 ;;
   esac
   return 1
+}
+
+# The service names of a compose config, one per line.
+service_names() { # <compose config text>
+  awk '
+    /^services:/ { in_services = 1; next }
+    /^[^ ]/ { in_services = 0 }
+    in_services && /^  [^ ]/ { n = $0; sub(/^ +/, "", n); sub(/:.*/, "", n); gsub(/["\047]/, "", n); print n }
+  ' <<<"$1"
+}
+
+# "network driver options" for every network under the top-level `networks:` of
+# a compose config: the driver is `-` when none is set, the options are the
+# `key: value` pairs of driver_opts on one line.
+config_networks() { # <compose config text>
+  awk '
+    function flush() { if (cur != "") print cur, (driver == "" ? "-" : driver), opts; cur = ""; driver = ""; opts = ""; in_opts = 0 }
+    /^networks:/ { in_networks = 1; next }
+    /^[^ ]/ { flush(); in_networks = 0 }
+    !in_networks { next }
+    /^  [^ ]/ { flush(); cur = $0; sub(/^ +/, "", cur); sub(/:.*/, "", cur); gsub(/["\047]/, "", cur); next }
+    /^    driver:/ { driver = $2; gsub(/["\047]/, "", driver); in_opts = 0; next }
+    /^    driver_opts:/ { in_opts = 1; next }
+    /^    [^ ]/ { in_opts = 0; next }
+    in_opts && /^      [^ ]/ { line = $0; sub(/^ +/, "", line); opts = opts " " line }
+    END { flush() }
+  ' <<<"$1"
+}
+
+# Words for why a network gives its containers an address beyond the host's own
+# NAT bridge (macvlan and ipvlan put them on the LAN, `host` shares the host's
+# stack, a bridge with gateway_mode routed or nat-unprotected lets a remote host
+# reach any container port by routing), or nothing (returns 1). Read from a
+# compose config (`key: value`) and from `docker network inspect` JSON alike.
+network_lan_reason() { # <driver> <options text>
+  local re='gateway_mode_ipv([46])[^a-z]{1,6}(routed|nat-unprotected)'
+  case "$1" in macvlan|ipvlan|host) echo "driver $1"; return 0 ;; esac
+  if [[ "$2" =~ $re ]]; then
+    echo "gateway_mode_ipv${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+    return 0
+  fi
+  return 1
+}
+
+# "network NAME: reason" for every network of a compose config that
+# network_lan_reason refuses. Nothing when none.
+config_network_offenders() { # <compose config text>
+  local name driver opts why
+  while read -r name driver opts; do
+    [ -n "$name" ] || continue
+    why="$(network_lan_reason "$driver" "$opts")" || continue
+    echo "network $name: $why"
+  done <<<"$(config_networks "$1")"
 }
 
 # "service mode" for every service that sets network_mode (one line each).
@@ -177,7 +232,10 @@ caddy_pairs_or_default() { # <pairs>
 # falling back to the defaults of docker-compose.yml, and the published ports:
 # PROXY_PUBLISHED_PAIRS (the proxy's "host port" lines), ALL_PUBLISHED_PAIRS
 # (every service's, "service host port"; see service_published_pairs),
-# ALL_NETWORK_MODES ("service mode" per service that sets network_mode) and
+# ALL_NETWORK_MODES ("service mode" per service that sets network_mode),
+# ALL_SERVICES (the service names), ALL_NETWORK_OFFENDERS ("network NAME: reason"
+# per network that gives a LAN address, see network_lan_reason), WANT_APP_TRUSTED
+# (the TRUSTED_PROXY_IPS the app gets) and
 # CADDY_PUBLISHED_PAIRS (the proxy's, the default pair when the config shows none).
 # CADDY_PUBLISHED_HOST_IP and CADDY_PUBLISHED_PORT are the first pair.
 parse_stack_config() { # <compose config text>
@@ -210,6 +268,9 @@ parse_stack_config() { # <compose config text>
   PROXY_PUBLISHED_PAIRS="$(service_published_pairs proxy "$1")"
   ALL_PUBLISHED_PAIRS="$(service_published_pairs '*' "$1")"
   ALL_NETWORK_MODES="$(service_network_modes "$1")"
+  ALL_SERVICES="$(service_names "$1")"
+  ALL_NETWORK_OFFENDERS="$(config_network_offenders "$1")"
+  WANT_APP_TRUSTED="$(sed -n '/^      TRUSTED_PROXY_IPS: */{s///p;q}' <<<"$1" | tr -d "\"'")"
   CADDY_PUBLISHED_PAIRS="$(caddy_pairs_or_default "$PROXY_PUBLISHED_PAIRS")"
   # These defaults must agree with docker-compose.yml and deploy/Caddyfile.
   read -r CADDY_PUBLISHED_HOST_IP CADDY_PUBLISHED_PORT <<<"$CADDY_PUBLISHED_PAIRS"
@@ -218,6 +279,36 @@ parse_stack_config() { # <compose config text>
   WANT_EDGE="${WANT_EDGE:-$WANT_GATEWAY/32}"
 }
 
+# 0 when <address> is inside <cidr> (both IPv4).
+ip_in_cidr() { # <dotted IPv4> <a.b.c.d/n>
+  local mask
+  mask="$(cidr_mask "${2#*/}")"
+  (( ($(ip_to_int "$1") & mask) == ($(ip_to_int "${2%/*}") & mask) ))
+}
+
+# Judges the address the app trusts for X-Forwarded-For (the proxy service's own
+# address, pinned in the stack network). Prints "ERROR <why>" when an address is
+# outside the stack subnet or is the gateway (Docker could not give it to Caddy),
+# "WARNING <why>" when the app trusts nobody, and nothing when it is fine.
+proxy_address_problem() { # <stack subnet> <gateway> <app TRUSTED_PROXY_IPS>
+  local entry
+  if [ -z "$3" ]; then
+    echo "WARNING the app service has no TRUSTED_PROXY_IPS, so it believes no X-Forwarded-For and every client shares Caddy's rate-limit key. Set it to the address of the proxy service (STACK_PROXY_IP)."
+    return 0
+  fi
+  is_cidr "$1" || return 0
+  for entry in ${3//,/ }; do
+    is_ipv4 "$entry" || continue
+    if [ "$entry" = "$2" ]; then
+      echo "ERROR TRUSTED_PROXY_IPS ($entry) is the network gateway, not the proxy container: set STACK_PROXY_IP to an unused address in $1."
+      return 0
+    fi
+    if ! ip_in_cidr "$entry" "$1"; then
+      echo "ERROR TRUSTED_PROXY_IPS ($entry) is outside the stack subnet $1, so Docker cannot give it to the proxy container: set STACK_PROXY_IP to an unused address in STACK_SUBNET (it must also be below the addresses Docker hands out first; the default is the last usable one)."
+      return 0
+    fi
+  done
+}
 # 0 when one of the network's IPAM entries ("subnet gateway" per line) is the wanted one.
 network_matches() { # <IPAM lines> <subnet> <gateway>
   grep -qxF "$2 $3" <<<"$1"

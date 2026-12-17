@@ -31,11 +31,14 @@ services:
       RESEND_FROM: ${RESEND_FROM:-}
       TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
       TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
-      # Number of trusted proxy hops in front of the app: Caddy is the only one
-      # that talks to it, and deploy/Caddyfile overwrites X-Forwarded-For with
-      # the client address, so the header holds exactly one entry. Accepts 1,
-      # true or a positive count; anything else means untrusted.
-      TRUST_PROXY: "1"
+      # The app believes X-Forwarded-For (and X-Forwarded-Proto) only from this
+      # TCP peer: Caddy, pinned to this address on the stack network (see the
+      # proxy service). deploy/Caddyfile overwrites the header with the client
+      # address, so it holds exactly one entry. A request from any other peer,
+      # such as a LAN client that reaches a published app port, is keyed by its
+      # own address whatever header it sends. The retired TRUST_PROXY hop count
+      # is refused by the app.
+      TRUSTED_PROXY_IPS: ${STACK_PROXY_IP:-10.89.0.254}
       # The stack network. A real client never has an address inside it, so the
       # app logs one warning when a client is keyed by such an address: a proxy
       # hop was not recognised as trusted (see EDGE_TRUSTED_PROXY on the proxy
@@ -126,6 +129,14 @@ services:
     image: caddy:2
     ports:
       - "127.0.0.1:8080:8080"
+    # A fixed address, the one the app trusts (TRUSTED_PROXY_IPS on the app).
+    # The last usable address of the default subnet: Docker hands out the other
+    # containers' addresses from the bottom, so none of them can take it first.
+    # It must lie inside STACK_SUBNET and not be the gateway: set STACK_PROXY_IP
+    # together with STACK_SUBNET and STACK_GATEWAY.
+    networks:
+      default:
+        ipv4_address: ${STACK_PROXY_IP:-10.89.0.254}
     environment:
       # The one address the edge nginx reaches Caddy from; see deploy/Caddyfile.
       EDGE_TRUSTED_PROXY: ${EDGE_TRUSTED_PROXY:-${STACK_GATEWAY:-10.89.0.1}/32}
@@ -142,9 +153,11 @@ services:
 
 # Fixed subnet and gateway so the address Caddy sees the edge nginx from is known:
 # a request to the published 127.0.0.1:8080 reaches Caddy from this gateway, and
-# deploy/Caddyfile trusts only that address. Override both (and nothing else is
-# needed) when 10.89.0.0/24 is taken: STACK_SUBNET=10.90.0.0/24 STACK_GATEWAY=10.90.0.1.
-# The defaults also sit in deploy/Caddyfile and deploy/stack-config.sh and must
+# deploy/Caddyfile trusts only that address. Override all three (and nothing
+# else is needed) when 10.89.0.0/24 is taken: STACK_SUBNET=10.90.0.0/24
+# STACK_GATEWAY=10.90.0.1 STACK_PROXY_IP=10.90.0.254 (the proxy's own address,
+# the one the app trusts).
+# The defaults also sit in deploy/Caddyfile, deploy/stack-config.sh and deploy/run.sh and must
 # agree with these: change all of them together.
 networks:
   default:

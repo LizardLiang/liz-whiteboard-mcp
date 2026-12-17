@@ -453,18 +453,64 @@ unset STUB_UP_LOG
 
 echo "== the gate reads one config, and refuses when it cannot be built"
 # Compose's view of this stack: `--profile '*' config --no-env-resolution` is the
-# only read. A plain `config` (what the old fallback judged) lists the default
-# service only, so a profiled service on every interface would pass it. STUB_MODE
-# picks what the one read does; the plain `config` stub is always loopback only,
-# so a fallback to it would let the leak through.
+# only read. A plain `config` lists the default service only, so a profiled
+# service on every interface would pass it: the stub answers a plain `config` with
+# a loopback-only stack, so a read of it would let the leak through. STUB_MODE
+# picks what the one read does. The live state of `docker ps/inspect` is the
+# two files live.txt (one INSPECT_FORMAT line per container) and nets.txt (one
+# "<network> <driver> <options json>" line per network); `update`, `unpause`
+# and `stop` change live.txt the way Docker does, and log what they did.
 STUB_DIR="$(mktemp -d)"
+export STUB_DIR
+cat >"$STUB_DIR/loopback.yml" <<'YML'
+name: p
+services:
+  proxy:
+    ports:
+      - mode: ingress
+        host_ip: 127.0.0.1
+        target: 8080
+        published: "8080"
+  app:
+    environment:
+      TRUSTED_PROXY_IPS: 10.89.0.254
+  web:
+    image: x
+  db:
+    image: x
+  side:
+    image: x
+YML
+sed 's/^      TRUSTED_PROXY_IPS: 10.89.0.254$/      TRUSTED_PROXY_IPS: 10.89.0.254\n      OAUTH_ISSUER: https:\/\/edge.example.test/' "$STUB_DIR/loopback.yml" >"$STUB_DIR/probe.yml"
+{
+  cat "$STUB_DIR/loopback.yml"
+  printf 'networks:\n  default:\n    ipam:\n      config:\n        - subnet: 10.89.0.0/24\n'
+} >"$STUB_DIR/pinned.yml"
+{
+  cat "$STUB_DIR/loopback.yml"
+  printf 'networks:\n  lan:\n    driver: macvlan\n    driver_opts:\n      parent: eth0\n'
+} >"$STUB_DIR/macvlan.yml"
+{
+  cat "$STUB_DIR/loopback.yml"
+  printf 'networks:\n  routed:\n    driver: bridge\n    driver_opts:\n      com.docker.network.bridge.gateway_mode_ipv6: routed\n  natok:\n    driver: bridge\n    driver_opts:\n      com.docker.network.bridge.gateway_mode_ipv4: nat\n'
+} >"$STUB_DIR/routed.yml"
+{
+  cat "$STUB_DIR/loopback.yml"
+  printf 'networks:\n  natok:\n    driver: bridge\n    driver_opts:\n      com.docker.network.bridge.gateway_mode_ipv4: nat\n'
+} >"$STUB_DIR/natok.yml"
 cat >"$STUB_DIR/docker" <<'STUB'
 #!/bin/sh
+D="$STUB_DIR"
+setfield() { # <id> <field number> <value>
+  awk -v id="$1" -v n="$2" -v v="$3" '$1 == id { $n = v } { print }' "$D/live.txt" >"$D/live.tmp" && mv "$D/live.tmp" "$D/live.txt"
+}
 case "$*" in
   "compose --profile * config --no-env-resolution")
     case "$STUB_MODE" in
       lanproxy) printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n  lanproxy:\n    profiles:\n      - lan\n    ports:\n      - mode: ingress\n        target: 8080\n        published: "4945"\n  prof:\n    profiles:\n      - other\n    image: x\n' ;;
-      loopback) printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n' ;;
+      loopback|probe|pinned|macvlan|routed|natok) cat "$D/$STUB_MODE.yml" ;;
+      badproxy) sed 's/10.89.0.254/10.99.0.5/' "$D/loopback.yml" ;;
+      noproxy) grep -v TRUSTED_PROXY_IPS "$D/loopback.yml" ;;
       hostnet) printf 'name: p\nservices:\n  web:\n    network_mode: host\n    image: x\n' ;;
       containernet) printf 'name: p\nservices:\n  web:\n    network_mode: "container:other"\n    image: x\n' ;;
       servicenet) printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n  side:\n    network_mode: service:web\n    image: x\n' ;;
@@ -475,10 +521,8 @@ case "$*" in
       fail) echo 'yaml: line 3: mapping values are not allowed here' >&2; exit 1 ;;
     esac
     ;;
-  # Tripwires: the gate reads only the one config above. A plain `config`
-  # (the old fallback's view) or a read without --no-env-resolution would
-  # let the leak through, so these two answer with a loopback-only stack
-  # or a failure that no longer matters.
+  # Tripwires: the gate reads only the one config above. A plain `config` or a
+  # read without --no-env-resolution would let the leak through.
   "compose --profile * config")
     echo 'env file /srv/nope.env not found' >&2
     exit 1
@@ -488,45 +532,90 @@ case "$*" in
     ;;
   "compose up"*)
     echo "UP-RAN $*" >>"$STUB_UP_LOG"
-    # An attached `up` stays until the project is stopped (SIGTERM).
-    case " $* " in *" -d "*) ;; *) exec sleep "${STUB_UP_SECS:-20}" ;; esac
+    # `up --remove-orphans` removes the containers whose service the config does not name.
+    if [ -n "$STUB_UP_REMOVES" ]; then
+      sleep 1
+      awk -v svc="$STUB_UP_REMOVES" '$6 != svc' "$D/live.txt" >"$D/live.tmp" && mv "$D/live.tmp" "$D/live.txt"
+    fi
+    # An attached `up` stays until it gets SIGTERM; a detached one returns at once, or
+    # after STUB_DETACHED_SECS (`up -d --wait` waiting for a healthcheck).
+    case " $* " in
+      *" -d "*) [ -z "$STUB_DETACHED_SECS" ] || exec sleep "$STUB_DETACHED_SECS" ;;
+      *) exec sleep "${STUB_UP_SECS:-20}" ;;
+    esac
     ;;
   "compose -p p --profile * stop") echo "STOPPED" >>"$STUB_UP_LOG" ;;
-  "ps -q"*)
-    [ -z "$STUB_LIVE" ] || printf 'aaa111\nbbb222\n'
+  "ps -a -q --filter label=com.docker.compose.project=p")
+    [ "$STUB_FAIL" != list ] || exit 1
+    [ ! -s "$D/live.txt" ] || cut -d' ' -f1 "$D/live.txt"
     ;;
-  "inspect "*)
-    # The live state: what `docker inspect` says about the project's containers.
-    case "$STUB_LIVE" in
-      clean) printf 'aaa111 /p-web-1 p_default 127.0.0.1|4944/8080/tcp\nbbb222 /p-db-1 p_default\n' ;;
-      orphan) printf 'aaa111 /p-web-1 p_default 127.0.0.1|4944/8080/tcp\nbbb222 /p-extra-1 p_default 0.0.0.0|4993/9000/tcp\n' ;;
-      keepold) printf 'aaa111 /p-web-1 p_default 0.0.0.0|4944/8080/tcp ::|4944/8080/tcp\n' ;;
-      emptyhostip) printf 'aaa111 /p-web-1 p_default |4944/8080/tcp\n' ;;
-      hostnet) printf 'aaa111 /p-web-1 host\n' ;;
-      insidecontainer) printf 'aaa111 /p-web-1 p_default 127.0.0.1|4944/8080/tcp\nbbb222 /p-side-1 container:p-web-1\n' ;;
-      outsidecontainer) printf 'aaa111 /p-web-1 p_default 127.0.0.1|4944/8080/tcp\nbbb222 /p-side-1 container:elsewhere\n' ;;
-      unreadable) exit 1 ;;
-    esac
+  "inspect -f {{.State.Status}} "*)
+    awk -v id="$4" '$1 == id { print $3 }' "$D/live.txt"
+    ;;
+  "inspect -f "*)
+    [ "$STUB_FAIL" != inspect ] || exit 1
+    shift 3
+    # One container vanishes between the list and the first inspect.
+    if [ -n "$STUB_VANISH" ] && [ ! -e "$D/vanished" ]; then
+      : >"$D/vanished"
+      awk -v id="$STUB_VANISH" '$1 != id' "$D/live.txt" >"$D/live.tmp" && mv "$D/live.tmp" "$D/live.txt"
+    fi
+    rc=0
+    for id in "$@"; do
+      line="$(awk -v id="$id" '$1 == id' "$D/live.txt")"
+      if [ -n "$line" ]; then printf '%s\n' "$line"; else echo "Error: No such object: $id" >&2; rc=1; fi
+    done
+    exit "$rc"
+    ;;
+  "network inspect -f "*)
+    awk -v n="$5" '$1 == n { sub(/^[^ ]+ /, ""); print; found = 1 } END { exit !found }' "$D/nets.txt" || exit 1
+    ;;
+  "update --restart=no "*)
+    shift 2
+    [ -z "$STUB_UPDATE_FAILS" ] || { echo "update failed" >&2; exit 1; }
+    for id in "$@"; do echo "UPDATE $id" >>"$STUB_UP_LOG"; setfield "$id" 4 no; done
+    ;;
+  "unpause "*)
+    [ -z "$STUB_UNPAUSE_FAILS" ] || { echo "unpause failed" >&2; exit 1; }
+    echo "UNPAUSE $2" >>"$STUB_UP_LOG"; setfield "$2" 3 running
+    ;;
+  "stop "*)
+    shift
+    [ -z "$STUB_STOP_FAILS" ] || { echo "stop failed" >&2; exit 1; }
+    for id in "$@"; do echo "STOP $id" >>"$STUB_UP_LOG"; setfield "$id" 3 exited; done
     ;;
 esac
 exit 0
 STUB
 chmod +x "$STUB_DIR/docker"
+printf '#!/bin/sh\nexit 7\n' >"$STUB_DIR/curl"
+chmod +x "$STUB_DIR/curl"
 export STUB_UP_LOG="$STUB_DIR/up.log"
 RUN_DIR="$(mktemp -d)"
 mkdir -p "$RUN_DIR/deploy"
 cp "$PWD/run.sh" "$PWD/stack-config.sh" "$PWD/edge-probe.sh" "$RUN_DIR/deploy/"
 : >"$RUN_DIR/deploy/oauth-private.pem"
 printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"
-run_with_mode() { # <what the one read does> [run.sh args]; LIVE = what docker inspect reports after up
+run_with_mode() { # <what the one read does> [run.sh args]; the live state is what set_live wrote
   local mode="$1"; shift
   : >"$STUB_UP_LOG"
-  out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE="$mode" STUB_LIVE="${LIVE:-}" RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh -d "$@" 2>&1)"; rc=$?
+  out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE="$mode" RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh -d "$@" 2>&1)"; rc=$?
 }
 run_attached() { # <read mode> : run.sh without -d
   : >"$STUB_UP_LOG"
-  out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE="$1" STUB_LIVE="${LIVE:-}" STUB_UP_SECS=4 RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh 2>&1)"; rc=$?
+  out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE="$1" STUB_UP_SECS=4 RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh 2>&1)"; rc=$?
 }
+# The containers Docker would report: the web container in the given state, a db beside it.
+set_live() { # <state> <restart policy> <network mode> <tokens, space separated> [networks]
+  local nets="${5:-net:p_default}"
+  printf 'aaa111 /p-web-1 %s %s %s web %s %s\nbbb222 /p-db-1 running unless-stopped p_default db net:p_default\n' "$1" "$2" "$3" "$4" "$nets" >"$STUB_DIR/live.txt"
+  printf 'p_default bridge {"com.docker.network.bridge.enable_icc":"true"}\n' >"$STUB_DIR/nets.txt"
+}
+state_of() { awk -v id="$1" '$1 == id { print $3 }' "$STUB_DIR/live.txt"; } # <id>
+restart_of() { awk -v id="$1" '$1 == id { print $4 }' "$STUB_DIR/live.txt"; } # <id>
+log_count() { grep -cE -- "$1" "$STUB_UP_LOG" || true; } # <extended regex>
+reset_live() { set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"; }
+reset_live
 run_with_mode lanproxy lanproxy # the second word is the service name run.sh forwards to `up`
 eq "a profiled service on every interface, another profile with a missing env_file: run.sh -d lanproxy exits 1" "$rc" 1
 case "$out" in *ERROR*"lanproxy every interface:4945"*|*ERROR*"lanproxy 0.0.0.0:4945"*) r=judged ;; *) r="[$out]" ;; esac
@@ -563,13 +652,15 @@ echo "== network_mode host or an outside container is refused before up"
 unset ALLOW_LAN_PROXY
 run_with_mode hostnet
 eq "a service on network_mode: host: run.sh exits 1" "$rc" 1
-case "$out" in *ERROR*"web network_mode: host"*) r=names-web ;; *) r="[$out]" ;; esac
-eq "and names the service" "$r" names-web
+case "$out" in *ERROR*"web network_mode: host (listens on every host interface)"*) r=names-web ;; *) r="[$out]" ;; esac
+eq "and names the service, with the reason for host" "$r" names-web
 eq "before up runs" "$(cat "$STUB_UP_LOG")" ""
 run_with_mode containernet
 eq "network_mode: container:<name> exits 1" "$rc" 1
-case "$out" in *ERROR*"web network_mode: container:other"*) r=names-web ;; *) r="[$out]" ;; esac
-eq "and names it" "$r" names-web
+case "$out" in *ERROR*"web network_mode: container:other (shares the network of a container outside this stack)"*) r=names-web ;; *) r="[$out]" ;; esac
+eq "and names it, with the reason for a container, not the host-network one" "$r" names-web
+case "$out" in *"web network_mode: container:other (listens on every host interface)"*) r="[host wording for a container]" ;; *) r=own-wording ;; esac
+eq "the host-interface wording is not used for container:" "$r" own-wording
 eq "before up runs" "$(cat "$STUB_UP_LOG")" ""
 run_with_mode servicenet
 eq "network_mode: service:web inside the stack passes" "$rc" 0
@@ -578,45 +669,265 @@ eq "network_mode: host with ALLOW_LAN_PROXY=1 passes" "$rc" 0
 case "$out" in *WARNING*"web network_mode: host"*) r=warns ;; *) r="[$out]" ;; esac
 eq "and warns" "$r" warns
 
-echo "== after up, what is listening is judged, whatever started it"
-for live in orphan keepold emptyhostip hostnet outsidecontainer unreadable; do
-  LIVE="$live" run_with_mode loopback
-  eq "live $live: run.sh -d exits 1" "$rc" 1
-  eq "live $live: the project is stopped, not removed" "$(grep -c '^STOPPED$' "$STUB_UP_LOG")" 1
+echo "== a network that gives a LAN address is refused before up (R18-S3)"
+unset ALLOW_LAN_PROXY
+run_with_mode macvlan
+eq "driver macvlan: run.sh exits 1" "$rc" 1
+case "$out" in *ERROR*"network lan: driver macvlan"*) r=names-network ;; *) r="[$out]" ;; esac
+eq "and names the network and the driver" "$r" names-network
+eq "before up runs" "$(cat "$STUB_UP_LOG")" ""
+run_with_mode routed
+eq "gateway_mode_ipv6 routed: run.sh exits 1" "$rc" 1
+case "$out" in *ERROR*"network routed: gateway_mode_ipv6 routed"*) r=names-network ;; *) r="[$out]" ;; esac
+eq "and names it" "$r" names-network
+case "$out" in *"network natok"*) r="[named the nat network]" ;; *) r=only-offender ;; esac
+eq "while gateway_mode_ipv4 nat is not an offender" "$r" only-offender
+run_with_mode natok
+eq "a network with gateway_mode nat passes" "$rc" 0
+ALLOW_LAN_PROXY=1 run_with_mode macvlan
+eq "macvlan with ALLOW_LAN_PROXY=1 starts" "$rc" 0
+case "$out" in *WARNING*"network lan: driver macvlan"*) r=warns ;; *) r="[$out]" ;; esac
+eq "and warns" "$r" warns
+unset ALLOW_LAN_PROXY
+parse_stack_config "$(printf 'name: p\nservices:\n  web:\n    image: x\nnetworks:\n  a:\n    driver: ipvlan\n  b:\n    driver: host\n  c:\n    driver_opts:\n      com.docker.network.bridge.gateway_mode_ipv4: nat-unprotected\n  d:\n    driver: bridge\n')"
+eq "ipvlan, host and nat-unprotected are refused, a plain bridge is not" "$(tr '\n' ',' <<<"$ALL_NETWORK_OFFENDERS")" "network a: driver ipvlan,network b: driver host,network c: gateway_mode_ipv4 nat-unprotected,"
+eq "the same judge reads docker network inspect JSON" "$(network_lan_reason bridge '{"com.docker.network.bridge.gateway_mode_ipv6":"routed"}')" "gateway_mode_ipv6 routed"
+network_lan_reason bridge '{"com.docker.network.bridge.gateway_mode_ipv4":"nat","x":"routed"}' >/dev/null; eq "a routed value of another key does not count" "$?" 1
+network_lan_reason bridge '{"com.docker.network.bridge.default_bridge":"true"}' >/dev/null; eq "the default bridge's options are fine" "$?" 1
+
+echo "== the address the app trusts is checked before up"
+run_with_mode badproxy
+eq "a TRUSTED_PROXY_IPS outside the stack subnet: run.sh exits 1" "$rc" 1
+case "$out" in *ERROR*"TRUSTED_PROXY_IPS (10.99.0.5) is outside the stack subnet 10.89.0.0/24"*) r=says-why ;; *) r="[$out]" ;; esac
+eq "and says why" "$r" says-why
+eq "before up runs" "$(cat "$STUB_UP_LOG")" ""
+run_with_mode noproxy
+eq "no TRUSTED_PROXY_IPS on the app: run.sh still starts" "$rc" 0
+case "$out" in *WARNING*"no TRUSTED_PROXY_IPS"*) r=warns ;; *) r="[$out]" ;; esac
+eq "and warns that every client shares Caddy's key" "$r" warns
+eq "an address in the subnet is fine" "$(proxy_address_problem 10.89.0.0/24 10.89.0.1 10.89.0.254)" ""
+case "$(proxy_address_problem 10.89.0.0/24 10.89.0.1 10.89.0.1)" in "ERROR "*"gateway"*) r=refused ;; *) r=missed ;; esac
+eq "the gateway is refused" "$r" refused
+eq "a CIDR or an IPv6 entry is not judged" "$(proxy_address_problem 10.89.0.0/24 10.89.0.1 'fd00::2 10.89.0.0/24')" ""
+
+echo "== after up, what is listening or can come back is judged, whatever started it"
+unset ALLOW_LAN_PROXY
+# <name> <state> <restart> <mode> <tokens> -> must be refused, and the offender neutralised
+check_refused() { # <name> <state> <restart> <network mode> <tokens> [networks]
+  set_live "$2" "$3" "$4" "$5" "${6:-net:p_default}"
+  run_with_mode loopback
+  eq "$1: run.sh -d exits 1" "$rc" 1
+  eq "$1: the project is stopped, not removed" "$(log_count '^STOPPED$')" 1
   case "$out" in *ERROR*"after start"*) r=refused ;; *) r="[$out]" ;; esac
-  eq "live $live: with the reason" "$r" refused
+  eq "$1: with the reason" "$r" refused
+  eq "$1: the offender gets restart policy no" "$(log_count '^UPDATE aaa111$')" 1
+  eq "$1: and is stopped" "$(log_count '^STOP aaa111$')" 1
+  eq "$1: restart policy is no afterwards" "$(restart_of aaa111)" no
+  eq "$1: and it is not running" "$(state_of aaa111)" exited
+  eq "$1: the loopback db is not touched" "$(restart_of bbb222)" unless-stopped
+}
+check_refused "a 0.0.0.0 container" running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
+check_refused "an empty HostIp" running unless-stopped p_default "|4944/8080/tcp"
+check_refused "a published :: binding" running unless-stopped p_default "127.0.0.1|4944/8080/tcp ::|4944/8080/tcp"
+check_refused "network_mode host" running unless-stopped host ""
+check_refused "network_mode of an outside container" running unless-stopped container:elsewhere ""
+check_refused "a container in restart back-off (runtime Ports empty, PortBindings 0.0.0.0) [R18-S1]" restarting always p_default "0.0.0.0|4944/8080/tcp"
+check_refused "a paused container [R18-S1]" paused no p_default "|4944/8080/tcp"
+check_refused "an exited container with restart always [R18-S2]" exited always p_default "0.0.0.0|4944/8080/tcp"
+check_refused "an exited container with restart unless-stopped" exited unless-stopped p_default "0.0.0.0|4944/8080/tcp"
+check_refused "an exited container with restart on-failure" exited on-failure p_default "0.0.0.0|4944/8080/tcp"
+check_refused "a created container with restart always" created always p_default "0.0.0.0|4944/8080/tcp"
+check_refused "docker run -P" running unless-stopped p_default "publishall"
+set_live paused no p_default "|4944/8080/tcp"; run_with_mode loopback
+eq "a paused offender is unpaused before it is stopped" "$(grep -n -e '^UNPAUSE aaa111$' -e '^STOP aaa111$' "$STUB_UP_LOG" | cut -d: -f2 | tr '\n' ',')" "UNPAUSE aaa111,STOP aaa111,"
+case "$(grep -n -e '^UPDATE aaa111$' -e '^UNPAUSE aaa111$' "$STUB_UP_LOG" | cut -d: -f2 | tr '\n' ',')" in "UPDATE aaa111,UNPAUSE aaa111,") r=update-first ;; *) r="[$(cat "$STUB_UP_LOG")]" ;; esac
+eq "and restart policy no comes first" "$r" update-first
+echo "-- a container that is not an offender is not named, whatever state it is in"
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; run_with_mode loopback
+case "$out" in *"p-web-1 0.0.0.0:4944"*) r=names-binding ;; *) r="[$out]" ;; esac
+eq "a 0.0.0.0 container is named with its binding" "$r" names-binding
+case "$out" in *"p-db-1"*) r="[named the loopback container]" ;; *) r=only-offender ;; esac
+eq "and the loopback db is not named" "$r" only-offender
+for state in "running unless-stopped" "restarting always" "paused no" "exited unless-stopped" "exited always" "exited no" "created no" "exited on-failure"; do
+  set_live $state p_default "127.0.0.1|4944/8080/tcp"; run_with_mode loopback
+  eq "a loopback-only container ($state) passes" "$rc" 0
 done
-LIVE=orphan run_with_mode loopback
+echo "-- what the gate leaves behind does not block the next run"
+set_live exited no p_default "0.0.0.0|4944/8080/tcp"; run_with_mode loopback
+eq "an exited container with restart policy no is the gate's own leftover: run.sh -d exits 0" "$rc" 0
+eq "and nothing is stopped" "$(log_count '^STOPPED$')" 0
+set_live restarting always p_default "0.0.0.0|4944/8080/tcp"; run_with_mode loopback
+eq "after an offence run.sh exits 1" "$rc" 1
+run_with_mode loopback
+eq "and the same containers, left as the gate stopped them, do not block the rerun" "$rc" 0
+echo "-- the gate says so when it could not neutralise an offender [R18-8]"
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; STUB_STOP_FAILS=1 run_with_mode loopback
+eq "docker stop fails: run.sh exits 1" "$rc" 1
+case "$out" in *ERROR*"docker stop"*"failed"*) r=says-stop ;; *) r="[$out]" ;; esac
+eq "and prints an ERROR for the failed stop" "$r" says-stop
+case "$out" in *ERROR*"p-web-1 is still listening or can start again"*) r=checks-after ;; *) r="[$out]" ;; esac
+eq "and checks after the stop that it is gone, naming the container" "$r" checks-after
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; STUB_UPDATE_FAILS=1 run_with_mode loopback
+case "$out" in *ERROR*"restart=no"*"failed"*) r=says-update ;; *) r="[$out]" ;; esac
+eq "docker update fails: an ERROR says the container can start again" "$r" says-update
+set_live paused no p_default "|4944/8080/tcp"; STUB_UNPAUSE_FAILS=1 run_with_mode loopback
+case "$out" in *ERROR*"could not unpause"*) r=says-unpause ;; *) r="[$out]" ;; esac
+eq "docker unpause fails: an ERROR says so" "$r" says-unpause
+echo "-- a network with a LAN address is judged live too [R18-S3]"
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp" "net:lanmac"
+printf 'lanmac macvlan {"parent":"eth0"}\n' >>"$STUB_DIR/nets.txt"
+run_with_mode loopback
+eq "a container on a macvlan network: run.sh exits 1" "$rc" 1
+case "$out" in *"p-web-1 network lanmac: driver macvlan"*) r=names-network ;; *) r="[$out]" ;; esac
+eq "naming the network and its driver" "$r" names-network
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp" "net:routednet"
+printf 'routednet bridge {"com.docker.network.bridge.gateway_mode_ipv4":"routed"}\n' >>"$STUB_DIR/nets.txt"
+run_with_mode loopback
+eq "a bridge with gateway_mode_ipv4 routed: run.sh exits 1" "$rc" 1
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp" "net:unprot"
+printf 'unprot bridge {"com.docker.network.bridge.gateway_mode_ipv6":"nat-unprotected"}\n' >>"$STUB_DIR/nets.txt"
+run_with_mode loopback
+eq "a bridge with gateway_mode_ipv6 nat-unprotected: run.sh exits 1" "$rc" 1
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp" "net:gone"
+run_with_mode loopback
+eq "a running container on a network that cannot be read: run.sh exits 1" "$rc" 1
+case "$out" in *"p-web-1 network gone could not be inspected"*) r=says-unreadable ;; *) r="[$out]" ;; esac
+eq "and says it could not be inspected" "$r" says-unreadable
+set_live exited no p_default "127.0.0.1|4944/8080/tcp" "net:gone"
+run_with_mode loopback
+eq "a stopped container (restart no) on a network that is gone is not judged" "$rc" 0
+echo "-- the list or the inspect cannot be read"
+reset_live; STUB_FAIL=list run_with_mode loopback
+eq "the container list fails: run.sh exits 1" "$rc" 1
+case "$out" in *"the containers of the project could not be listed"*) r=says-list ;; *) r="[$out]" ;; esac
+eq "and says so" "$r" says-list
+reset_live; STUB_FAIL=inspect run_with_mode loopback
+eq "docker inspect fails for good: run.sh exits 1" "$rc" 1
+case "$out" in *"the containers of the project could not be inspected"*) r=says-inspect ;; *) r="[$out]" ;; esac
+eq "and says so" "$r" says-inspect
+echo "-- a container that vanishes between the list and the inspect is listed again [R18-9]"
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
+rm -f "$STUB_DIR/vanished"; STUB_VANISH=bbb222 run_with_mode loopback
+eq "the project is not stopped for it: run.sh exits 0" "$rc" 0
+eq "and nothing is stopped" "$(log_count '^STOPPED$')" 0
+case "$out" in *"could not be inspected"*) r="[reported]" ;; *) r=quiet ;; esac
+eq "and nothing is reported" "$r" quiet
+reset_live
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
+printf 'ccc333 /p-extra-1 running unless-stopped p_default extra 0.0.0.0|4993/9000/tcp net:p_default\n' >>"$STUB_DIR/live.txt"
+run_with_mode loopback
+eq "an orphan on 0.0.0.0 that up could not remove: the final check refuses (run.sh -d exits 1)" "$rc" 1
 case "$out" in *"p-extra-1 0.0.0.0:4993"*) r=names-binding ;; *) r="[$out]" ;; esac
-eq "an orphan on 0.0.0.0 is named with its binding" "$r" names-binding
-case "$out" in *"p-web-1"*) r="[named a loopback container]" ;; *) r=only-offender ;; esac
-eq "and the loopback container is not named" "$r" only-offender
-LIVE=keepold run_with_mode loopback --no-recreate
+eq "naming the binding" "$r" names-binding
+case "$(cat "$STUB_UP_LOG")" in *"--remove-orphans"*) r=removes-orphans ;; *) r=no ;; esac
+eq "up always gets --remove-orphans" "$r" removes-orphans
+echo "-- ALLOW_LAN_PROXY=1 judges and warns [R18-4]"
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp ::|4944/8080/tcp"
+ALLOW_LAN_PROXY=1 run_with_mode loopback --no-recreate
+eq "an old 0.0.0.0 and :: container with ALLOW_LAN_PROXY=1: run.sh exits 0" "$rc" 0
+case "$out" in *WARNING*"after start"*"p-web-1 0.0.0.0:4944"*"p-web-1 [::]:4944"*) r=warns-both ;; *) r="[$out]" ;; esac
+eq "and a WARNING names both bindings" "$r" warns-both
+eq "and nothing is stopped or changed" "$(log_count '^(STOPPED|UPDATE|STOP )')" 0
+reset_live
+ALLOW_LAN_PROXY=1 run_with_mode loopback
+case "$out" in *"WARNING: after start"*) r="[warned for a clean stack]" ;; *) r=quiet ;; esac
+eq "a clean stack with ALLOW_LAN_PROXY=1 prints no live warning" "$r" quiet
+echo "-- the same checks, with --no-recreate"
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp ::|4944/8080/tcp"
+run_with_mode loopback --no-recreate
 case "$out" in *"p-web-1 0.0.0.0:4944"*"p-web-1 [::]:4944"*) r=names-both ;; *) r="[$out]" ;; esac
 eq "--no-recreate keeping an old 0.0.0.0 and :: binding: both named" "$r" names-both
 case "$(cat "$STUB_UP_LOG")" in *"--no-recreate"*"STOPPED"*) r=ran-then-stopped ;; *) r="[$(cat "$STUB_UP_LOG")]" ;; esac
 eq "and up ran before the stop" "$r" ran-then-stopped
-case "$(cat "$STUB_UP_LOG")" in *"--remove-orphans"*) r=removes-orphans ;; *) r=no ;; esac
-eq "up always gets --remove-orphans" "$r" removes-orphans
-LIVE=clean run_with_mode loopback
+reset_live
+run_with_mode loopback
 eq "a loopback-only stack passes the live check" "$rc" 0
-eq "and is not stopped" "$(grep -c '^STOPPED$' "$STUB_UP_LOG")" 0
-LIVE=insidecontainer run_with_mode loopback
-eq "container:<id> naming a container of the project passes" "$rc" 0
-LIVE=orphan ALLOW_LAN_PROXY=1 run_with_mode loopback
-eq "ALLOW_LAN_PROXY=1 skips the live check: a 0.0.0.0 orphan passes" "$rc" 0
-eq "and nothing is stopped" "$(grep -c '^STOPPED$' "$STUB_UP_LOG")" 0
+eq "and is not stopped" "$(log_count '^STOPPED$')" 0
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
+printf 'ddd444 /p-side-1 running unless-stopped container:p-web-1 side net:p_default\n' >>"$STUB_DIR/live.txt"
+run_with_mode loopback
+eq "container:<name> naming a container of the project passes" "$rc" 0
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
+printf 'aaa111aaa111aaa111 /p-web-1 running unless-stopped p_default web 127.0.0.1|4944/8080/tcp net:p_default\nddd444 /p-side-1 running unless-stopped container:aaa111aaa111 side net:p_default\n' >"$STUB_DIR/live.txt"
+run_with_mode loopback
+eq "container:<12+ chars of an id of the project> passes" "$rc" 0
+case "$INSPECT_FORMAT" in *HostConfig.PortBindings*) case "$INSPECT_FORMAT" in *NetworkSettings.Ports*) case "$INSPECT_FORMAT" in *RestartPolicy*) r=reads-config ;; *) r="[no restart policy]" ;; esac ;; *) r="[no runtime ports]" ;; esac ;; *) r="[no PortBindings]" ;; esac
+eq "docker inspect is asked for the configured bindings and the runtime ones, and the restart policy" "$r" reads-config
 
-echo "== attached: the live check polls while up runs"
-LIVE=orphan run_attached loopback
-eq "run.sh without -d, an orphan on 0.0.0.0: exits 1" "$rc" 1
-eq "the project is stopped" "$(grep -c '^STOPPED$' "$STUB_UP_LOG")" 1
+echo "== attached and detached: the live check polls while up runs"
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
+SECONDS=0
+run_attached loopback
+eq "run.sh without -d, a container on 0.0.0.0: exits 1" "$rc" 1
+eq "quickly: up (20 s) is not waited for" "$([ "$SECONDS" -lt 4 ] && echo yes || echo "no ($SECONDS s)")" yes
+eq "the project is stopped" "$(log_count '^STOPPED$')" 1
+case "$out" in *"p-web-1 0.0.0.0:4944"*) r=names-binding ;; *) r="[$out]" ;; esac
+eq "naming the binding" "$r" names-binding
+reset_live
+run_attached loopback
+eq "without -d, a loopback-only stack: up runs to its end and run.sh exits 0" "$rc" 0
+eq "and nothing is stopped" "$(log_count '^STOPPED$')" 0
+echo "-- detached: up -d --wait is polled during the wait [R18-5]"
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
+SECONDS=0
+: >"$STUB_UP_LOG"
+out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE=loopback STUB_DETACHED_SECS=8 RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh -d --wait 2>&1)"; rc=$?
+eq "up -d --wait with a 0.0.0.0 container: exits 1" "$rc" 1
+eq "during the wait, not after it" "$([ "$SECONDS" -lt 6 ] && echo yes || echo "no ($SECONDS s)")" yes
+eq "and the project is stopped" "$(log_count '^STOPPED$')" 1
+echo "-- an orphan up is about to remove is not judged during the first seconds [R18-9]"
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
+printf 'ccc333 /p-extra-1 running unless-stopped p_default extra 0.0.0.0|4993/9000/tcp net:p_default\n' >>"$STUB_DIR/live.txt"
+: >"$STUB_UP_LOG"
+out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE=loopback STUB_UP_REMOVES=extra STUB_UP_SECS=4 RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh 2>&1)"; rc=$?
+eq "attached: an orphan on 0.0.0.0 that --remove-orphans removes does not stop the project (exits 0)" "$rc" 0
+eq "and nothing is stopped" "$(log_count '^STOPPED$')" 0
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
+printf 'ccc333 /p-extra-1 running unless-stopped p_default extra 0.0.0.0|4993/9000/tcp net:p_default\n' >>"$STUB_DIR/live.txt"
+run_attached loopback
+eq "attached: an orphan that stays is refused by the final check (exits 1)" "$rc" 1
 case "$out" in *"p-extra-1 0.0.0.0:4993"*) r=names-binding ;; *) r="[$out]" ;; esac
 eq "naming the binding" "$r" names-binding
-LIVE=clean run_attached loopback
-eq "without -d, a loopback-only stack: up runs to its end and run.sh exits 0" "$rc" 0
-eq "and nothing is stopped" "$(grep -c '^STOPPED$' "$STUB_UP_LOG")" 0
-unset LIVE
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
+printf 'ccc333 /p-extra-1 running unless-stopped p_default extra 0.0.0.0|4993/9000/tcp net:p_default\n' >>"$STUB_DIR/live.txt"
+: >"$STUB_UP_LOG"
+out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE=loopback RUN_ORPHAN_GRACE=0 STUB_UP_SECS=4 RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh 2>&1)"; rc=$?
+eq "RUN_ORPHAN_GRACE=0 judges an orphan from the first poll" "$rc" 1
+echo "-- ALLOW_LAN_PROXY=1 prints the warning once, not at every poll"
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
+ALLOW_LAN_PROXY=1 run_attached loopback
+eq "attached with ALLOW_LAN_PROXY=1: run.sh exits 0" "$rc" 0
+eq "and the warning is printed once" "$(grep -c 'WARNING: after start' <<<"$out")" 1
+unset ALLOW_LAN_PROXY
+
+echo "== signals and the edge probe"
+# A SIGTERM or SIGHUP to run.sh ends up, ends the poll and the probe, and exits.
+reset_live
+for sig in TERM HUP; do
+  : >"$STUB_UP_LOG"
+  SECONDS=0
+  ( cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE=loopback STUB_UP_SECS=30 RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" exec bash deploy/run.sh >"$STUB_DIR/sig.out" 2>&1 ) &
+  sig_pid=$!
+  sleep 2
+  kill -"$sig" "$sig_pid" 2>/dev/null
+  wait "$sig_pid" 2>/dev/null; rc=$?
+  eq "SIG$sig to run.sh: it exits (rc $rc, not 0) within seconds" "$([ "$rc" -ne 0 ] && [ "$SECONDS" -lt 12 ] && echo yes || echo "no (rc $rc, $SECONDS s)")" yes
+  alive=gone
+  if command -v pgrep >/dev/null 2>&1 && pgrep -f 'sleep 30' >/dev/null 2>&1; then alive=alive; fi
+  eq "SIG$sig: the up it started is gone" "$alive" gone
+done
+# The probe runs while up runs and is killed when run.sh ends: with a refusal at the first poll, nothing of it is printed after the ERROR and the pipe closes at once.
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
+SECONDS=0
+run_attached probe
+eq "with the edge probe running, a refusal exits 1" "$rc" 1
+eq "and returns at once: the probe does not hold the output open" "$([ "$SECONDS" -lt 10 ] && echo yes || echo "no ($SECONDS s)")" yes
+case "$out" in *"probing https://edge.example.test/__edge-probe"*) r=probe-started ;; *) r="[$out]" ;; esac
+eq "the probe was started" "$r" probe-started
+case "$(tail -n 1 <<<"$out")" in *"edge probe"*) r="[a probe message after the error]" ;; *) r=nothing-after ;; esac
+eq "and no edge probe message follows the error" "$r" nothing-after
+unset STUB_FAIL
+rm -f "$STUB_DIR/live.txt" "$STUB_DIR/nets.txt"
 
 echo "== a SIGTERM during the config read removes the temporary file"
 SIG_TMP="$(mktemp -d)"

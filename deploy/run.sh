@@ -76,6 +76,11 @@ fi
 . "$(dirname "$0")/edge-probe.sh"
 STACK_CONFIG="$(stack_compose_config)" || exit 1
 parse_stack_config "$STACK_CONFIG"
+PROXY_PROBLEM="$(proxy_address_problem "$WANT_SUBNET" "$WANT_GATEWAY" "$WANT_APP_TRUSTED")"
+case "$PROXY_PROBLEM" in
+  "ERROR "*) echo "[run] ERROR: ${PROXY_PROBLEM#ERROR }" >&2; exit 1 ;;
+  "WARNING "*) echo "[run] WARNING: ${PROXY_PROBLEM#WARNING }" >&2 ;;
+esac
 # Caddy published beyond loopback lets a LAN client choose its own rate-limit
 # key (X-Forwarded-For): refuse unless ALLOW_LAN_PROXY=1.
 lan_publish_gate || exit 1
@@ -99,27 +104,40 @@ fi
 # Once the stack answers, ask Caddy through the PUBLIC URL (the way a client
 # reaches it, so the edge in between is part of the test) whether it keys the
 # request by an address inside the stack network. Runs beside
-# `docker compose up` and stops by itself after four minutes. The answer is
-# Caddy's own: no request reaches the app. One fetch per try: its answer is the
-# verdict. A fetch that failed for a reason asking again cannot fix (an edge
-# certificate this host does not trust) is reported once and the probe stops.
+# `docker compose up` and stops by itself after four minutes, or when run.sh
+# ends (it is killed on every exit, so nothing is printed after the verdict of
+# the live check). The answer is Caddy's own: no request reaches the app. One
+# fetch per try: its answer is the verdict. A fetch that failed for a reason
+# asking again cannot fix (an edge certificate this host does not trust) is
+# reported once and the probe stops.
 probe_when_up() { # <probe url>
-  local deadline=$((SECONDS + 240)) status
+  local deadline=$((SECONDS + 240)) status nap=""
+  trap 'kill "$nap" 2>/dev/null; exit 0' TERM
   edge_check_subnet "$WANT_SUBNET" || return 0
   while (( SECONDS < deadline )); do
     status=0
     edge_try "$1" "$WANT_SUBNET" "$WANT_EDGE" || status=$?
     [ "$status" -eq 2 ] || return 0
-    sleep 2
+    sleep 2 &
+    nap=$!
+    wait "$nap" || true
   done
   echo "[run] edge probe skipped: $1 did not answer within 4 minutes"
 }
 
 PROBE_SKIP="$(probe_skip_reason "$PUBLIC_URL")"
 PROBE_URL=""
+PROBE_PID=""
+WATCH_SLEEP=""
 [[ -n "$PROBE_SKIP" ]] || PROBE_URL="$(probe_url "$PUBLIC_URL")"
+# Every way out of this script ends the probe and the watch sleep.
+finish() {
+  [[ -z "$PROBE_PID" ]] || kill -TERM "$PROBE_PID" 2>/dev/null || true
+  [[ -z "$WATCH_SLEEP" ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null || true
+}
+trap finish EXIT
 echo "[run] stack → ${PUBLIC_URL:-http://localhost:$CADDY_DEFAULT_PORT}   (app at /, MCP at /mcp)"
-echo "[run] Caddy trusts $WANT_EDGE as the edge; the app warns when a client is keyed by any address inside $WANT_SUBNET"
+echo "[run] Caddy trusts $WANT_EDGE as the edge; the app trusts $WANT_APP_TRUSTED (Caddy) for X-Forwarded-For; it warns when a client is keyed by any address inside $WANT_SUBNET"
 echo "[run] people sign in only on APP_BASE_URL (defaults to PUBLIC_ORIGIN) and the addresses in CLIENT_URL (.env): list every LAN IP or extra name users open, or sign-in says the address is not allowed"
 if [[ -n "$PROBE_SKIP" ]]; then
   echo "[run] edge probe skipped: $PROBE_SKIP. Set PUBLIC_ORIGIN in .env to the edge's public origin (https://host[:port], no path) to have this script check the trust after start."
@@ -128,42 +146,49 @@ elif ! command -v curl >/dev/null 2>&1; then
 else
   echo "[run] probing $PROBE_URL once after start"
   probe_when_up "$PROBE_URL" &
+  PROBE_PID=$!
 fi
 # The config gate above judges what the config says. The live gate judges what
-# is listening after `up`, whatever started it: a container `--no-recreate`
-# kept, an orphan the config no longer names, `network_mode`. Orphans are
-# removed. Detached (-d, --detach, --wait): one check after `up` returns.
-# Attached: `up` runs in the background and the live gate polls until it ends
-# (every RUN_WATCH_INTERVAL seconds, default 3; every 30 after ten minutes). A
-# violation stops the project and ends `up`. Ctrl-C reaches `up` as SIGTERM,
-# which stops the stack the same way. Either way the exposure window is the
-# seconds between a container starting and the check.
-detached=0
-for arg in "$@"; do
-  case "$arg" in -d|--detach|--wait) detached=1 ;; esac
-done
+# is listening, or can come back, after `up` starts: a container `--no-recreate`
+# kept (running, in restart back-off, paused or stopped with a restart policy),
+# an orphan the config no longer names, network_mode, a network with a LAN
+# address. `up` runs in the background, attached or detached (-d, --detach,
+# --wait), and the live gate polls until it ends (every RUN_WATCH_INTERVAL
+# seconds, default 3; every 30 after ten minutes), then once more. An orphan
+# `--remove-orphans` is about to remove is not judged for RUN_ORPHAN_GRACE
+# seconds (default 30) of the poll, and is judged in the final check. A
+# violation neutralises the offenders (restart policy no, stop), stops the
+# project and ends `up`. A signal (Ctrl-C, SIGTERM, SIGHUP) is passed to `up`
+# as SIGTERM, which stops the stack the way compose does, and the final check
+# still runs.
 UP=(docker compose up --build --remove-orphans ${RECREATE[@]+"${RECREATE[@]}"} "$@")
-if [[ "$detached" -eq 1 ]]; then
-  up_rc=0
-  "${UP[@]}" || up_rc=$?
-  live_exposure_gate || exit 1
-  exit "$up_rc"
-fi
+INTERRUPTED=0
+stop_up() {
+  INTERRUPTED=1
+  kill -TERM "$UP_PID" 2>/dev/null || true
+  [[ -z "$WATCH_SLEEP" ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null || true
+}
 "${UP[@]}" &
 UP_PID=$!
-trap 'kill -TERM "$UP_PID" 2>/dev/null || true' INT TERM
-watch_started=$SECONDS
+# An offence ends `up` before the offenders are stopped: a running `up` starts a container again.
+halt_up() {
+  kill -TERM "$UP_PID" 2>/dev/null || true
+  wait "$UP_PID" 2>/dev/null || true
+}
+LIVE_BEFORE_STOP=halt_up
+trap stop_up INT TERM HUP
+WATCH_STARTED=$SECONDS
+LIVE_ORPHAN_GRACE_UNTIL=$((SECONDS + ${RUN_ORPHAN_GRACE:-30}))
 while kill -0 "$UP_PID" 2>/dev/null; do
-  if ! live_exposure_gate; then
-    kill -TERM "$UP_PID" 2>/dev/null || true
-    wait "$UP_PID" 2>/dev/null || true
-    exit 1
-  fi
-  if (( SECONDS - watch_started < 600 )); then sleep "${RUN_WATCH_INTERVAL:-3}" & else sleep 30 & fi
-  wait $! 2>/dev/null || true # a trapped Ctrl-C ends the wait at once
+  live_exposure_gate || exit 1
+  if (( SECONDS - WATCH_STARTED < 600 )); then sleep "${RUN_WATCH_INTERVAL:-3}" & else sleep 30 & fi
+  WATCH_SLEEP=$!
+  wait "$WATCH_SLEEP" 2>/dev/null || true # a trapped signal ends the wait at once
 done
-up_rc=0
-wait "$UP_PID" || up_rc=$?
-trap - INT TERM
+UP_RC=0
+wait "$UP_PID" || UP_RC=$?
+trap - INT TERM HUP
+LIVE_ORPHAN_GRACE_UNTIL=0
 live_exposure_gate || exit 1
-exit "$up_rc"
+[[ "$INTERRUPTED" -eq 0 || "$UP_RC" -ne 0 ]] || UP_RC=130
+exit "$UP_RC"

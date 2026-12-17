@@ -7,7 +7,7 @@
 #   client (public / 10.x / 192.168.x / 100.64.x) --> edge nginx --> Caddy --> stub app
 #
 # The stub app is a second Caddy that answers with the X-Forwarded-For it
-# received. The app (TRUST_PROXY=1) uses the last entry as its rate-limit key,
+# received. The app (TRUSTED_PROXY_IPS = Caddy) uses the last entry as its rate-limit key,
 # so each check compares that header with the client's real address (one entry).
 # A last case talks to Caddy directly, as a peer that is NOT the edge, and must
 # get its own address too whatever it writes.
