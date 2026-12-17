@@ -654,7 +654,8 @@ live_stop_offenders() { # <container ids>
 # ALLOW_LAN_PROXY=1 prints the same findings as one warning and lets the stack
 # run; a warning is printed again only when the findings change.
 live_exposure_gate() {
-  local bad ids rc stop=(compose --profile "*")  bad="$(live_exposure_find)"
+  local bad ids rc stop=(compose --profile "*")
+  bad="$(live_exposure_find)"
   if [ -z "$bad" ]; then
     LIVE_WARNED=""
     return 0
