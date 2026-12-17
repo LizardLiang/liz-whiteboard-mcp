@@ -532,6 +532,19 @@ case "$*" in
     ;;
   "compose up"*)
     echo "UP-RAN $*" >>"$STUB_UP_LOG"
+    # An `up` that ignores SIGTERM: only SIGKILL ends it.
+    if [ -n "$STUB_UP_IGNORES_TERM" ]; then
+      trap '' TERM
+      exec >/dev/null 2>&1 # a killed run.sh must not leave its caller waiting on this pipe
+      while :; do sleep 1; done
+    fi
+    # An `up` that ends after STUB_DETACHED_SECS leaving the web container on 0.0.0.0, and makes `ps` slow from then on.
+    if [ -n "$STUB_UP_FINAL" ]; then
+      sleep "${STUB_DETACHED_SECS:-1}"
+      awk '{ sub(/127\.0\.0\.1\|4944/, "0.0.0.0|4944"); print }' "$D/live.txt" >"$D/live.tmp" && mv "$D/live.tmp" "$D/live.txt"
+      : >"$D/slowps"
+      exit 0
+    fi
     # `up --remove-orphans` removes the containers whose service the config does not name.
     if [ -n "$STUB_UP_REMOVES" ]; then
       sleep 1
@@ -547,6 +560,8 @@ case "$*" in
   "compose -p p --profile * stop") echo "STOPPED" >>"$STUB_UP_LOG" ;;
   "ps -a -q --filter label=com.docker.compose.project=p")
     [ "$STUB_FAIL" != list ] || exit 1
+    if [ "$STUB_FAIL" = list_once ] && [ ! -e "$D/listfailed" ]; then : >"$D/listfailed"; exit 1; fi
+    [ ! -e "$D/slowps" ] || sleep 2
     [ ! -s "$D/live.txt" ] || cut -d' ' -f1 "$D/live.txt"
     ;;
   "inspect -f {{.State.Status}} "*)
@@ -583,6 +598,11 @@ case "$*" in
     shift
     [ -z "$STUB_STOP_FAILS" ] || { echo "stop failed" >&2; exit 1; }
     for id in "$@"; do echo "STOP $id" >>"$STUB_UP_LOG"; setfield "$id" 3 exited; done
+    # A container `up` created after the snapshot appears while the first one is stopped.
+    if [ -n "$STUB_STOP_ADDS" ] && [ ! -e "$D/added" ]; then
+      : >"$D/added"
+      printf 'eee555 /p-late-1 running unless-stopped p_default late 0.0.0.0|4950/9000/tcp net:p_default\n' >>"$D/live.txt"
+    fi
     ;;
 esac
 exit 0
@@ -618,7 +638,7 @@ reset_live() { set_live running unless-stopped p_default "127.0.0.1|4944/8080/tc
 reset_live
 run_with_mode lanproxy lanproxy # the second word is the service name run.sh forwards to `up`
 eq "a profiled service on every interface, another profile with a missing env_file: run.sh -d lanproxy exits 1" "$rc" 1
-case "$out" in *ERROR*"lanproxy every interface:4945"*|*ERROR*"lanproxy 0.0.0.0:4945"*) r=judged ;; *) r="[$out]" ;; esac
+case "$out" in *ERROR*"lanproxy every interface:4945"*) r=judged ;; *) r="[$out]" ;; esac
 eq "lanproxy is judged and named" "$r" judged
 eq "and never reaches docker compose up" "$(cat "$STUB_UP_LOG")" ""
 run_with_mode loopback
@@ -926,6 +946,67 @@ case "$out" in *"probing https://edge.example.test/__edge-probe"*) r=probe-start
 eq "the probe was started" "$r" probe-started
 case "$(tail -n 1 <<<"$out")" in *"edge probe"*) r="[a probe message after the error]" ;; *) r=nothing-after ;; esac
 eq "and no edge probe message follows the error" "$r" nothing-after
+echo "== R19: the final check survives a signal, and the gate's other edges"
+# S4: a signal while the final check runs must not end it half-way (no check, no stop).
+for sig in TERM HUP; do
+  set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
+  rm -f "$STUB_DIR/slowps"; : >"$STUB_UP_LOG"
+  ( cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=1 RUN_WATCH_INTERVAL=2 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" exec bash deploy/run.sh -d >"$STUB_DIR/sig.out" 2>&1 ) &
+  sig_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -e "$STUB_DIR/slowps" ] && break; sleep 0.5; done
+  sleep 1.5 # up ended at 1 s, the loop wakes at 2 s: this lands inside the slow `docker ps` of the final check
+  kill -"$sig" "$sig_pid" 2>/dev/null
+  wait "$sig_pid" 2>/dev/null; rc=$?
+  eq "SIG$sig during the final check: the check still judges the 0.0.0.0 container (run.sh exits 1, not 128+n)" "$rc" 1
+  eq "SIG$sig during the final check: the offender is stopped" "$(log_count '^STOP aaa111$')" 1
+  eq "SIG$sig during the final check: and the project is stopped" "$(log_count '^STOPPED$')" 1
+done
+rm -f "$STUB_DIR/slowps"
+# R19-7: an `up` that ignores SIGTERM is killed after RUN_UP_STOP_WAIT seconds, and the offender is stopped.
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; : >"$STUB_UP_LOG"
+SECONDS=0
+out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE=loopback STUB_UP_IGNORES_TERM=1 RUN_UP_STOP_WAIT=2 RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" timeout 30 bash deploy/run.sh -d 2>&1)"; rc=$?
+eq "an up that ignores SIGTERM: run.sh exits 1 (not a timeout)" "$rc" 1
+eq "after about RUN_UP_STOP_WAIT seconds (SECONDS counts whole clock seconds), not never" "$([ "$SECONDS" -ge 1 ] && [ "$SECONDS" -lt 15 ] && echo yes || echo "no ($SECONDS s)")" yes
+eq "and the offender is stopped" "$(log_count '^STOP aaa111$')" 1
+# R19-5: a probe still waiting when a clean `up -d` ends is reported, not dropped without a word.
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"; : >"$STUB_UP_LOG"
+out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE=probe RUN_PROBE_WAIT=1 RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" timeout 60 bash deploy/run.sh -d 2>&1)"; rc=$?
+eq "a clean up -d with a probe that has no answer yet: run.sh exits 0" "$rc" 0
+case "$out" in *"edge probe not finished"*"https://edge.example.test/__edge-probe"*) r=says-unfinished ;; *) r="[$out]" ;; esac
+eq "and says the probe did not finish, with the URL to ask" "$r" says-unfinished
+# R19-8: a one-off container (compose run) is not an orphan up removes: it is judged from the first poll.
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
+printf 'ccc333 /p-extra-run-1 running no p_default extra 0.0.0.0|4993/9000/tcp oneoff net:p_default\n' >>"$STUB_DIR/live.txt"
+: >"$STUB_UP_LOG"
+out="$(cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE=loopback STUB_UP_REMOVES=extra STUB_UP_SECS=4 RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh 2>&1)"; rc=$?
+eq "attached: a one-off container on 0.0.0.0 is refused during the grace" "$rc" 1
+case "$out" in *"p-extra-run-1 0.0.0.0:4993"*) r=names-binding ;; *) r="[$out]" ;; esac
+eq "and named" "$r" names-binding
+case "$INSPECT_FORMAT" in *com.docker.compose.oneoff*) r=asks-oneoff ;; *) r=missing ;; esac
+eq "docker inspect is asked for the one-off label" "$r" asks-oneoff
+# R19-10: an offender that appeared after the snapshot is stopped by a second pass.
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; rm -f "$STUB_DIR/added"; : >"$STUB_UP_LOG"
+STUB_STOP_ADDS=1 run_with_mode loopback
+eq "a container up created after the snapshot: run.sh exits 1" "$rc" 1
+eq "and it is stopped too" "$(log_count '^STOP eee555$')" 1
+case "$out" in *"p-late-1 is still listening"*) r="[left running]" ;; *) r=stopped ;; esac
+eq "so nothing is left to stop by hand" "$r" stopped
+# R19-9: Docker's own message is printed, naming the ids.
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; STUB_UPDATE_FAILS=1 run_with_mode loopback
+case "$out" in *ERROR*"restart=no"*"aaa111"*"update failed"*) r=says-why ;; *) r="[$out]" ;; esac
+eq "a failed docker update prints docker's message and the id" "$r" says-why
+# R19-11: one failed list is read again, one second later; a list that never works is still refused.
+reset_live; rm -f "$STUB_DIR/listfailed"; STUB_FAIL=list_once run_with_mode loopback
+eq "one failed docker ps does not stop the project (run.sh exits 0)" "$rc" 0
+eq "and nothing is stopped" "$(log_count '^STOPPED$')" 0
+unset STUB_FAIL
+# R19-12: a line break inside a label or a network name cannot hide a listener.
+split_lines="$(printf 'aaa111 /p-web-1 running unless-stopped p_default web\n0.0.0.0|4944/8080/tcp net:p_default\nbbb222 /p-db-1 running unless-stopped p_default db net:p_default\n')"
+eq "a label with a line break: the container before the break is named" "$(live_exposure_offenders "$split_lines" "" | awk '{print $1}' | sort -u | tr '\n' ' ')" "aaa111 "
+case "$(live_exposure_offenders "$split_lines" "")" in *"line break"*) r=says-why ;; *) r=silent ;; esac
+eq "and the reason is a line break" "$r" says-why
+eq "a clean list has no such offender" "$(live_exposure_offenders "bbb222 /p-db-1 running unless-stopped p_default db net:p_default" "")" ""
 unset STUB_FAIL
 rm -f "$STUB_DIR/live.txt" "$STUB_DIR/nets.txt"
 

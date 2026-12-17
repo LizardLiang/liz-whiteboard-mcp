@@ -306,7 +306,7 @@ published_where() {
 }
 
 # The risk every refusal and warning below names, written once.
-LAN_RISK="A client that can reach a port published beyond loopback arrives at Caddy from the compose gateway too (Docker's NAT), which Caddy trusts as its edge, so it can send any X-Forwarded-For and per-IP limits (login throttling) can be bypassed."
+LAN_RISK="Something here listens beyond loopback (a published port, the host network, or a container with a LAN address), so a LAN client can reach the stack without the edge nginx. Through a published port it arrives at Caddy from the compose gateway (Docker's NAT), which Caddy trusts as its edge; either way it can send any X-Forwarded-For, and per-IP limits (login throttling) can be bypassed."
 LAN_FIX="Publish Caddy on 127.0.0.1 and let the edge nginx listen on the LAN address (README, \"Edge nginx\"); do not publish the app. Set ALLOW_LAN_PROXY=1 only for a throwaway stack."
 
 # Decides whether run.sh may publish the stack where compose says. Returns 1 (with
@@ -349,11 +349,12 @@ foreign_network_services() {
 
 # What `docker inspect` is asked for, one line per container:
 #   <id> <name> <state> <restart policy> <network mode> <compose service or -> then
-#   publishall (-P), <HostIp>|<port>/<proto> for every binding in
+#   publishall (-P), <HostIp>|<HostPort>/<containerPort>/<proto> for every binding in
 #   HostConfig.PortBindings (what was configured: it holds in every state) and in
 #   NetworkSettings.Ports (what is bound now: empty while the container waits to
-#   restart or is paused), and net:<name> for each attached network.
-INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{or .HostConfig.RestartPolicy.Name "-"}} {{.HostConfig.NetworkMode}} {{with index .Config.Labels "com.docker.compose.service"}}{{.}}{{else}}-{{end}}{{if .HostConfig.PublishAllPorts}} publishall{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $p, $b := .NetworkSettings.Ports}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $n, $v := .NetworkSettings.Networks}} net:{{$n}}{{end}}'
+#   restart or is paused), `oneoff` for a `compose run` container, and net:<name>
+#   for each attached network.
+INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{or .HostConfig.RestartPolicy.Name "-"}} {{.HostConfig.NetworkMode}} {{with index .Config.Labels "com.docker.compose.service"}}{{.}}{{else}}-{{end}}{{if .HostConfig.PublishAllPorts}} publishall{{end}}{{if eq (index .Config.Labels "com.docker.compose.oneoff") "True"}} oneoff{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $p, $b := .NetworkSettings.Ports}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $n, $v := .NetworkSettings.Networks}} net:{{$n}}{{end}}'
 
 # One "<id> <description>" line per container that is, or can come back as, a
 # listener beyond loopback, from the lines of INSPECT_FORMAT and the verdicts of
@@ -366,12 +367,21 @@ INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{or .HostConfig.RestartPoli
 # operator command. A container whose compose service the config does not name
 # is an orphan `up --remove-orphans` removes: it is skipped until
 # LIVE_ORPHAN_GRACE_UNTIL ($SECONDS) has passed, so the poll does not refuse a
-# stack for a container compose is about to remove.
+# stack for a container compose is about to remove. A one-off container
+# (`compose run`) is never removed that way and is judged from the first poll.
+# A line whose first field is not a container id (a line break inside a name,
+# a label or a network name split it) is reported with the id before it, as
+# unreadable.
 live_exposure_offenders() { # <inspect lines> <network verdicts>
   local lines="$1" verdicts="$2" id name state restart mode service rest tok hostip port target oid oname ok vname vreason
-  local alive
+  local alive prev=""
   while read -r id name state restart mode service rest; do
     [ -n "$id" ] || continue
+    if ! [[ "$id" =~ ^[0-9a-f]{6,64}$ ]]; then
+      echo "${prev:--} container data holds a line break (in a name, label or network name) and cannot be judged"
+      continue
+    fi
+    prev="$id"
     name="${name#/}"
     case "$state" in
       running|restarting|paused) alive=1 ;;
@@ -380,7 +390,7 @@ live_exposure_offenders() { # <inspect lines> <network verdicts>
         case "$restart" in always|unless-stopped|on-failure) ;; *) continue ;; esac ;;
     esac
     if [ -n "${ALL_SERVICES:-}" ] && [ "$service" != "-" ] && [ "$SECONDS" -lt "${LIVE_ORPHAN_GRACE_UNTIL:-0}" ] &&
-       ! grep -qxF -- "$service" <<<"$ALL_SERVICES"; then
+       ! grep -qxF -- "$service" <<<"$ALL_SERVICES" && [[ " $rest " != *" oneoff "* ]]; then
       continue
     fi
     case "$mode" in
@@ -399,6 +409,7 @@ live_exposure_offenders() { # <inspect lines> <network verdicts>
     for tok in $rest; do
       case "$tok" in
         publishall) echo "$id $name publishes every exposed port (-P) on every interface" ;;
+        oneoff) ;;
         net:*)
           while read -r vname vreason; do
             [ "${tok#net:}" = "$vname" ] || continue
@@ -420,17 +431,19 @@ live_exposure_offenders() { # <inspect lines> <network verdicts>
 
 # Reads the project's containers, every state, into LIVE_LINES. A container that
 # vanishes between the list and the inspect (a one-off container, an orphan being
-# removed) is not an error: the list is read again. Returns 1 when the
-# containers cannot be listed, 2 when they still cannot be inspected after three
-# lists.
+# removed) is not an error, and neither is one failed call of the daemon: the
+# list is read again, up to three lists a second apart. Returns 1 when the
+# containers could not be listed, 2 when they could not be inspected, both
+# after the last list.
 live_snapshot() {
-  local tries=0 ids id line failed
+  local tries=0 ids id line failed status=1
   while [ "$tries" -lt 3 ]; do
+    [ "$tries" -eq 0 ] || sleep 1
     tries=$((tries + 1))
     if [ -n "${PROJECT:-}" ]; then
-      ids="$(docker ps -a -q --filter "label=com.docker.compose.project=$PROJECT")" || return 1
+      ids="$(docker ps -a -q --filter "label=com.docker.compose.project=$PROJECT")" || { status=1; continue; }
     else
-      ids="$(docker compose ps -a -q)" || return 1
+      ids="$(docker compose ps -a -q)" || { status=1; continue; }
     fi
     LIVE_LINES=""
     [ -n "$ids" ] || return 0
@@ -447,11 +460,11 @@ live_snapshot() {
       fi
     done
     [ "$failed" -eq 0 ] && return 0
+    status=2
   done
   LIVE_LINES=""
-  return 2
+  return "$status"
 }
-
 # "<network> <reason>" for every network the lines are attached to that
 # network_lan_reason refuses, and "<network> ?" for one that cannot be read.
 live_network_verdicts() { # <inspect lines>
@@ -482,31 +495,44 @@ live_exposure_find() {
   live_exposure_offenders "$LIVE_LINES" "$verdicts" | awk '!seen[$0]++'
 }
 
-# Stops the offending containers for good: restart policy `no` first (so a
-# daemon restart or a reboot cannot bring them back, and a container in restart
-# back-off does not start again between two commands), unpause (a paused
-# container ignores a stop), then stop. Prints an ERROR for every step that
-# failed, then looks again and prints an ERROR for every offender that is still
-# there. The rest of the project is stopped by the caller.
-live_stop_offenders() { # <container ids>
-  local id name left
-  [ "$#" -gt 0 ] || return 0
-  docker update --restart=no "$@" >/dev/null 2>&1 ||
-    echo "[run] ERROR: \`docker update --restart=no\` failed for some container: it can start again after a daemon restart" >&2
+# One round of neutralising: restart policy `no` first (so a daemon restart or a
+# reboot cannot bring them back, and a container in restart back-off does not
+# start again between two commands), unpause (a paused container ignores a stop),
+# then stop. Prints an ERROR with Docker's own message for each command that
+# failed.
+live_stop_pass() { # <container ids>
+  local id out
+  out="$(docker update --restart=no "$@" 2>&1 >/dev/null)" ||
+    echo "[run] ERROR: \`docker update --restart=no\` failed for $*: ${out:-no message}. A container can start again after a daemon restart" >&2
   for id in "$@"; do
-    [ "$(docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null)" != paused ] || docker unpause "$id" >/dev/null 2>&1 ||
-      echo "[run] ERROR: could not unpause $id" >&2
+    [ "$(docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null)" != paused ] ||
+      out="$(docker unpause "$id" 2>&1 >/dev/null)" ||
+      echo "[run] ERROR: could not unpause $id: ${out:-no message}" >&2
   done
-  docker stop "$@" >/dev/null 2>&1 ||
-    echo "[run] ERROR: \`docker stop\` failed for some container" >&2
+  out="$(docker stop "$@" 2>&1 >/dev/null)" ||
+    echo "[run] ERROR: \`docker stop\` failed for $*: ${out:-no message}" >&2
+}
+
+# Stops the offending containers for good (live_stop_pass), then looks again:
+# one that is still an offender, or that appeared after the snapshot, gets a
+# second pass, and one still there after that is named in an ERROR. The rest of
+# the project is stopped by the caller.
+live_stop_offenders() { # <container ids>
+  local name left ids
+  [ "$#" -gt 0 ] || return 0
+  live_stop_pass "$@"
   LIVE_ORPHAN_GRACE_UNTIL=0
   left="$(live_exposure_find | awk '$1 != "-" && !seen[$2]++')"
   [ -z "$left" ] && return 0
-  while read -r id name _; do
+  ids="$(awk '{print $1}' <<<"$left" | sort -u)"
+  # shellcheck disable=SC2086
+  live_stop_pass $ids
+  left="$(live_exposure_find | awk '$1 != "-" && !seen[$2]++')"
+  [ -z "$left" ] && return 0
+  while read -r _ name _; do
     echo "[run] ERROR: $name is still listening or can start again: stop it by hand (docker update --restart=no $name; docker stop $name)" >&2
   done <<<"$left"
 }
-
 # After `up`: judges what is LISTENING or can come back, whatever started it (an
 # old container `--no-recreate` kept, one in restart back-off or paused, an
 # orphan the config no longer names, network_mode, a network with a LAN

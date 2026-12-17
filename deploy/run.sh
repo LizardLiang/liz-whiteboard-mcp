@@ -130,10 +130,30 @@ PROBE_URL=""
 PROBE_PID=""
 WATCH_SLEEP=""
 [[ -n "$PROBE_SKIP" ]] || PROBE_URL="$(probe_url "$PUBLIC_URL")"
-# Every way out of this script ends the probe and the watch sleep.
+UP_PID=""
+# Every way out of this script ends the probe, the watch sleep and an `up` still
+# running. A probe still waiting when run.sh ends cleanly (up -d returns before
+# the stack answers) gets RUN_PROBE_WAIT seconds (default 10), then the verdict
+# is left to the operator.
 finish() {
-  [[ -z "$PROBE_PID" ]] || kill -TERM "$PROBE_PID" 2>/dev/null || true
+  local rc=$? waited=0
+  if [[ -n "$PROBE_PID" ]] && kill -0 "$PROBE_PID" 2>/dev/null; then
+    if [[ "$rc" -eq 0 ]]; then
+      while kill -0 "$PROBE_PID" 2>/dev/null && (( waited < ${RUN_PROBE_WAIT:-10} )); do
+        sleep 1
+        waited=$((waited + 1))
+      done
+    fi
+    if kill -0 "$PROBE_PID" 2>/dev/null; then
+      [[ "$rc" -ne 0 ]] || echo "[run] edge probe not finished: ask Caddy through the public URL later with: curl -s $PROBE_URL (it answers ok or shared)"
+      kill -TERM "$PROBE_PID" 2>/dev/null || true
+    fi
+  fi
+  PROBE_PID=""
   [[ -z "$WATCH_SLEEP" ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null || true
+  WATCH_SLEEP=""
+  [[ -z "$UP_PID" ]] || kill -TERM "$UP_PID" 2>/dev/null || true
+  UP_PID=""
 }
 trap finish EXIT
 echo "[run] stack → ${PUBLIC_URL:-http://localhost:$CADDY_DEFAULT_PORT}   (app at /, MCP at /mcp)"
@@ -156,27 +176,43 @@ fi
 # --wait), and the live gate polls until it ends (every RUN_WATCH_INTERVAL
 # seconds, default 3; every 30 after ten minutes), then once more. An orphan
 # `--remove-orphans` is about to remove is not judged for RUN_ORPHAN_GRACE
-# seconds (default 30) of the poll, and is judged in the final check. A
-# violation neutralises the offenders (restart policy no, stop), stops the
+# seconds (default 30) of the poll, and is judged in the final check; a one-off
+# container (`compose run`) is never removed that way and is judged from the first
+# poll. A violation neutralises the offenders (restart policy no, stop), stops the
 # project and ends `up`. A signal (Ctrl-C, SIGTERM, SIGHUP) is passed to `up`
-# as SIGTERM, which stops the stack the way compose does, and the final check
-# still runs.
+# as SIGTERM, which stops the stack the way compose does. The final check runs
+# with those signals ignored, so a second Ctrl-C or a closing terminal cannot
+# end it half-way.
 UP=(docker compose up --build --remove-orphans ${RECREATE[@]+"${RECREATE[@]}"} "$@")
 INTERRUPTED=0
 stop_up() {
   INTERRUPTED=1
-  kill -TERM "$UP_PID" 2>/dev/null || true
+  [[ -z "$UP_PID" ]] || kill -TERM "$UP_PID" 2>/dev/null || true
   [[ -z "$WATCH_SLEEP" ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null || true
 }
+# Installed before `up` starts: a signal between the two ends `up` right after it starts.
+trap stop_up INT TERM HUP
 "${UP[@]}" &
 UP_PID=$!
+[[ "$INTERRUPTED" -eq 0 ]] || kill -TERM "$UP_PID" 2>/dev/null || true
 # An offence ends `up` before the offenders are stopped: a running `up` starts a container again.
+# `up` gets RUN_UP_STOP_WAIT seconds (default 15) to end after SIGTERM, then SIGKILL.
+await_up_end() {
+  local waited=0
+  while kill -0 "$UP_PID" 2>/dev/null && (( waited < ${RUN_UP_STOP_WAIT:-15} )); do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  kill -KILL "$UP_PID" 2>/dev/null || true
+}
 halt_up() {
+  [[ -n "$UP_PID" ]] || return 0
   kill -TERM "$UP_PID" 2>/dev/null || true
+  await_up_end
   wait "$UP_PID" 2>/dev/null || true
+  UP_PID=""
 }
 LIVE_BEFORE_STOP=halt_up
-trap stop_up INT TERM HUP
 WATCH_STARTED=$SECONDS
 LIVE_ORPHAN_GRACE_UNTIL=$((SECONDS + ${RUN_ORPHAN_GRACE:-30}))
 while kill -0 "$UP_PID" 2>/dev/null; do
@@ -184,11 +220,18 @@ while kill -0 "$UP_PID" 2>/dev/null; do
   if (( SECONDS - WATCH_STARTED < 600 )); then sleep "${RUN_WATCH_INTERVAL:-3}" & else sleep 30 & fi
   WATCH_SLEEP=$!
   wait "$WATCH_SLEEP" 2>/dev/null || true # a trapped signal ends the wait at once
+  WATCH_SLEEP=""
 done
 UP_RC=0
 wait "$UP_PID" || UP_RC=$?
-trap - INT TERM HUP
+if kill -0 "$UP_PID" 2>/dev/null; then # a trapped signal ended the wait: `up` is still stopping the stack
+  await_up_end
+  wait "$UP_PID" || UP_RC=$?
+fi
+UP_PID=""
+trap '' INT TERM HUP
 LIVE_ORPHAN_GRACE_UNTIL=0
 live_exposure_gate || exit 1
+trap - INT TERM HUP
 [[ "$INTERRUPTED" -eq 0 || "$UP_RC" -ne 0 ]] || UP_RC=130
 exit "$UP_RC"

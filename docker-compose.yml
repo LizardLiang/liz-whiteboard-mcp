@@ -31,14 +31,19 @@ services:
       RESEND_FROM: ${RESEND_FROM:-}
       TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
       TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
-      # The app believes X-Forwarded-For (and X-Forwarded-Proto) only from this
-      # TCP peer: Caddy, pinned to this address on the stack network (see the
-      # proxy service). deploy/Caddyfile overwrites the header with the client
-      # address, so it holds exactly one entry. A request from any other peer,
-      # such as a LAN client that reaches a published app port, is keyed by its
-      # own address whatever header it sends. The retired TRUST_PROXY hop count
-      # is refused by the app.
+      # In production the app believes X-Forwarded-For (and X-Forwarded-Proto)
+      # only from this TCP peer: Caddy, pinned to this address on the stack
+      # network (see the proxy service). Keep it one exact address: a range
+      # holding the gateway would believe every client that reaches a published
+      # port. deploy/Caddyfile overwrites the header with the client address, so
+      # it holds exactly one entry. A request from any other peer, such as a LAN
+      # client that reaches a published app port, is keyed by its own address
+      # whatever header it sends. The app refuses a TRUST_PROXY hop count.
       TRUSTED_PROXY_IPS: ${STACK_PROXY_IP:-10.89.0.254}
+      # The gateway of the stack network, the address a request to a published
+      # port arrives from. The app refuses to start when TRUSTED_PROXY_IPS
+      # contains it (set it with STACK_SUBNET and STACK_PROXY_IP).
+      STACK_GATEWAY: ${STACK_GATEWAY:-10.89.0.1}
       # The stack network. A real client never has an address inside it, so the
       # app logs one warning when a client is keyed by such an address: a proxy
       # hop was not recognised as trusted (see EDGE_TRUSTED_PROXY on the proxy
