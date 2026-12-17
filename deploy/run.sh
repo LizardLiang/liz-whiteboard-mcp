@@ -131,18 +131,23 @@ PROBE_PID=""
 WATCH_SLEEP=""
 [[ -n "$PROBE_SKIP" ]] || PROBE_URL="$(probe_url "$PUBLIC_URL")"
 UP_PID=""
+# Waits until <pid> has ended, at most <seconds>.
+await_pid() { # <pid> <seconds>
+  local waited=0
+  while kill -0 "$1" 2>/dev/null && (( waited < $2 )); do
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
 # Every way out of this script ends the probe, the watch sleep and an `up` still
 # running. A probe still waiting when run.sh ends cleanly (up -d returns before
 # the stack answers) gets RUN_PROBE_WAIT seconds (default 10), then the verdict
 # is left to the operator.
 finish() {
-  local rc=$? waited=0
+  local rc=$?
   if [[ -n "$PROBE_PID" ]] && kill -0 "$PROBE_PID" 2>/dev/null; then
     if [[ "$rc" -eq 0 ]]; then
-      while kill -0 "$PROBE_PID" 2>/dev/null && (( waited < ${RUN_PROBE_WAIT:-10} )); do
-        sleep 1
-        waited=$((waited + 1))
-      done
+      await_pid "$PROBE_PID" "${RUN_PROBE_WAIT:-10}"
     fi
     if kill -0 "$PROBE_PID" 2>/dev/null; then
       [[ "$rc" -ne 0 ]] || echo "[run] edge probe not finished: ask Caddy through the public URL later with: curl -s $PROBE_URL (it answers ok or shared)"
@@ -181,8 +186,11 @@ fi
 # poll. A violation neutralises the offenders (restart policy no, stop), stops the
 # project and ends `up`. A signal (Ctrl-C, SIGTERM, SIGHUP) is passed to `up`
 # as SIGTERM, which stops the stack the way compose does. The final check runs
-# with those signals ignored, so a second Ctrl-C or a closing terminal cannot
-# end it half-way.
+# as its own process group (see run_final_check), so a Ctrl-C held at the terminal
+# or a closing terminal never reaches its docker calls (the Docker CLI turns INT
+# and TERM back on even when the shell ignores them). Every docker call of the
+# check is bounded by a timeout, and a call a signal ended is made again. A
+# `kill` of run.sh alone does not end the check either: the timeouts do.
 UP=(docker compose up --build --remove-orphans ${RECREATE[@]+"${RECREATE[@]}"} "$@")
 INTERRUPTED=0
 stop_up() {
@@ -197,18 +205,11 @@ UP_PID=$!
 [[ "$INTERRUPTED" -eq 0 ]] || kill -TERM "$UP_PID" 2>/dev/null || true
 # An offence ends `up` before the offenders are stopped: a running `up` starts a container again.
 # `up` gets RUN_UP_STOP_WAIT seconds (default 15) to end after SIGTERM, then SIGKILL.
-await_up_end() {
-  local waited=0
-  while kill -0 "$UP_PID" 2>/dev/null && (( waited < ${RUN_UP_STOP_WAIT:-15} )); do
-    sleep 1
-    waited=$((waited + 1))
-  done
-  kill -KILL "$UP_PID" 2>/dev/null || true
-}
 halt_up() {
   [[ -n "$UP_PID" ]] || return 0
   kill -TERM "$UP_PID" 2>/dev/null || true
-  await_up_end
+  await_pid "$UP_PID" "${RUN_UP_STOP_WAIT:-15}"
+  kill -KILL "$UP_PID" 2>/dev/null || true
   wait "$UP_PID" 2>/dev/null || true
   UP_PID=""
 }
@@ -219,15 +220,29 @@ while kill -0 "$UP_PID" 2>/dev/null; do
   live_exposure_gate || exit 1
   if (( SECONDS - WATCH_STARTED < 600 )); then sleep "${RUN_WATCH_INTERVAL:-3}" & else sleep 30 & fi
   WATCH_SLEEP=$!
+  [[ "$INTERRUPTED" -eq 0 ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null || true # a signal between `sleep &` and here
   wait "$WATCH_SLEEP" 2>/dev/null || true # a trapped signal ends the wait at once
   WATCH_SLEEP=""
 done
+# The final check, as its own process group: job control is on for the one launch
+# only, so a signal the terminal sends to run.sh's group does not reach it. The
+# wait goes on after a trapped signal until the check itself has ended.
+run_final_check() {
+  local pid rc=0
+  set -m
+  ( trap '' HUP; live_exposure_gate ) </dev/null &
+  pid=$!
+  set +m
+  while :; do
+    wait "$pid" && rc=0 || rc=$?
+    kill -0 "$pid" 2>/dev/null || break
+  done
+  return "$rc"
+}
 UP_RC=0
 wait "$UP_PID" || UP_RC=$?
 UP_PID=""
-trap '' INT TERM HUP
 LIVE_ORPHAN_GRACE_UNTIL=0
-live_exposure_gate || exit 1
-trap - INT TERM HUP
+run_final_check || exit 1
 [[ "$INTERRUPTED" -eq 0 || "$UP_RC" -ne 0 ]] || UP_RC=130
 exit "$UP_RC"

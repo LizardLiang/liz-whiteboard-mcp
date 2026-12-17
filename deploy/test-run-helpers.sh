@@ -501,6 +501,11 @@ sed 's/^      TRUSTED_PROXY_IPS: 10.89.0.254$/      TRUSTED_PROXY_IPS: 10.89.0.2
 cat >"$STUB_DIR/docker" <<'STUB'
 #!/bin/sh
 D="$STUB_DIR"
+# Like the real Docker CLI, which turns INT and TERM back on although its parent
+# ignores them: re-run this stub with both at their default.
+if [ -n "$STUB_DOCKER_TAKES_SIGNALS" ] && [ -z "$STUB_REEXEC" ]; then
+  STUB_REEXEC=1 exec perl -e '$SIG{INT} = "DEFAULT"; $SIG{TERM} = "DEFAULT"; exec "/bin/sh", @ARGV' "$0" "$@"
+fi
 setfield() { # <id> <field number> <value>
   awk -v id="$1" -v n="$2" -v v="$3" '$1 == id { $n = v } { print }' "$D/live.txt" >"$D/live.tmp" && mv "$D/live.tmp" "$D/live.txt"
 }
@@ -532,6 +537,7 @@ case "$*" in
     ;;
   "compose up"*)
     echo "UP-RAN $*" >>"$STUB_UP_LOG"
+    echo $$ >"$D/up.pid"
     # An `up` that ignores SIGTERM: only SIGKILL ends it.
     if [ -n "$STUB_UP_IGNORES_TERM" ]; then
       trap '' TERM
@@ -560,6 +566,13 @@ case "$*" in
   "compose -p p --profile * stop") echo "STOPPED" >>"$STUB_UP_LOG" ;;
   "ps -a -q --filter label=com.docker.compose.project=p")
     [ "$STUB_FAIL" != list ] || exit 1
+    [ "$STUB_FAIL" != list_after_stop ] || [ ! -e "$D/stopped" ] || exit 1
+    [ "$STUB_FAIL" != hang ] || exec sleep 30
+    if [ "$STUB_FAIL" = signals3 ]; then
+      n="$(cat "$D/signals3" 2>/dev/null || echo 0)"
+      echo $((n + 1)) >"$D/signals3"
+      [ "$n" -ge 3 ] || exit 130
+    fi
     if [ "$STUB_FAIL" = list_once ] && [ ! -e "$D/listfailed" ]; then : >"$D/listfailed"; exit 1; fi
     [ ! -e "$D/slowps" ] || sleep 2
     [ ! -s "$D/live.txt" ] || cut -d' ' -f1 "$D/live.txt"
@@ -586,11 +599,16 @@ case "$*" in
     done
     exit "$rc"
     ;;
+  'network inspect -f {{printf "%q" .Name}} '*)
+    awk -v n="$6" '$1 == n { found = 1 } END { exit !found }' "$D/nets.txt" || exit 1
+    printf '"%s"\n' "$6"
+    ;;
   "network inspect -f "*)
     awk -v n="$5" '$1 == n { sub(/^[^ ]+ /, ""); print; found = 1 } END { exit !found }' "$D/nets.txt" || exit 1
     ;;
   "update --restart=no "*)
     shift 2
+    [ "$STUB_UPDATE_FAILS" != silent ] || exit 3
     [ -z "$STUB_UPDATE_FAILS" ] || { echo "update failed" >&2; exit 1; }
     for id in "$@"; do echo "UPDATE $id" >>"$STUB_UP_LOG"; setfield "$id" 4 no; done
     ;;
@@ -601,6 +619,7 @@ case "$*" in
   "stop "*)
     shift
     [ -z "$STUB_STOP_FAILS" ] || { echo "stop failed" >&2; exit 1; }
+    : >"$D/stopped"
     for id in "$@"; do echo "STOP $id" >>"$STUB_UP_LOG"; setfield "$id" 3 exited; done
     # A container `up` created after the snapshot appears while the first one is stopped.
     if [ -n "$STUB_STOP_ADDS" ] && [ ! -e "$D/added" ]; then
@@ -929,6 +948,7 @@ echo "== signals and the edge probe"
 reset_live
 for sig in TERM HUP; do
   : >"$STUB_UP_LOG"
+  rm -f "$STUB_DIR/up.pid"
   SECONDS=0
   ( cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE=loopback STUB_UP_SECS=30 RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" exec bash deploy/run.sh >"$STUB_DIR/sig.out" 2>&1 ) &
   sig_pid=$!
@@ -937,7 +957,7 @@ for sig in TERM HUP; do
   wait "$sig_pid" 2>/dev/null; rc=$?
   eq "SIG$sig to run.sh: it exits (rc $rc, not 0) within seconds" "$([ "$rc" -ne 0 ] && [ "$SECONDS" -lt 12 ] && echo yes || echo "no (rc $rc, $SECONDS s)")" yes
   alive=gone
-  if command -v pgrep >/dev/null 2>&1 && pgrep -f 'sleep 30' >/dev/null 2>&1; then alive=alive; fi
+  if [ -s "$STUB_DIR/up.pid" ] && kill -0 "$(cat "$STUB_DIR/up.pid")" 2>/dev/null; then alive=alive; fi
   eq "SIG$sig: the up it started is gone" "$alive" gone
 done
 # The probe runs while up runs and is killed when run.sh ends: with a refusal at the first poll, nothing of it is printed after the ERROR and the pipe closes at once.
@@ -994,6 +1014,7 @@ set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; rm -f "$STUB_
 STUB_STOP_ADDS=1 run_with_mode loopback
 eq "a container up created after the snapshot: run.sh exits 1" "$rc" 1
 eq "and it is stopped too" "$(log_count '^STOP eee555$')" 1
+[ "$(log_count '^STOP eee555$')" = 1 ] || { echo "---- output of that run"; echo "$out"; echo "---- stub log"; cat "$STUB_UP_LOG"; echo "---- containers"; cat "$STUB_DIR/live.txt"; }
 case "$out" in *"p-late-1 is still listening"*) r="[left running]" ;; *) r=stopped ;; esac
 eq "so nothing is left to stop by hand" "$r" stopped
 # R19-9: Docker's own message is printed, naming the ids.
@@ -1018,6 +1039,77 @@ eq "and the containers are stopped by id (twice: the split persists)" "$(log_cou
 case "$out" in *"a label holds a line break"*) r=says-why ;; *) r="[$out]" ;; esac
 eq "and the reason is a line break" "$r" says-why
 unset STUB_FAIL
+
+echo "== R20: the final check is a process group of its own, and every docker call is bounded"
+# R20-S4: a Ctrl-C held at the terminal is SIGINT to run.sh's whole process group, over and over.
+# The stub turns INT back on the way the Docker CLI does, so a call in that group is killed.
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
+rm -f "$STUB_DIR/slowps"; : >"$STUB_UP_LOG"
+set -m
+( cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_DOCKER_TAKES_SIGNALS=1 STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=1 RUN_WATCH_INTERVAL=2 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" exec bash deploy/run.sh -d >"$STUB_DIR/sig.out" 2>&1 ) &
+sig_pid=$!
+set +m
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -e "$STUB_DIR/slowps" ] && break; sleep 0.5; done
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+  kill -INT -- "-$sig_pid" 2>/dev/null || break
+  sleep 0.2
+done
+wait "$sig_pid" 2>/dev/null; rc=$?
+out="$(cat "$STUB_DIR/sig.out")"
+eq "a held Ctrl-C during the final check: run.sh exits 1" "$rc" 1
+eq "the 0.0.0.0 listener is still stopped" "$(log_count '^STOP aaa111$')" 1
+eq "and the project is stopped" "$(log_count '^STOPPED$')" 1
+case "$out" in *"p-web-1 0.0.0.0:4944"*) r=names-listener ;; *) r="[$out]" ;; esac
+eq "and the listener is named" "$r" names-listener
+rm -f "$STUB_DIR/slowps"
+# R20-S4: a call that a signal ended (exit 130) is made again and is not one of the three tries.
+reset_live; rm -f "$STUB_DIR/signals3"
+STUB_FAIL=signals3 run_with_mode loopback
+eq "three signalled lists, then a good one: run.sh exits 0" "$rc" 0
+eq "and nothing is stopped" "$(log_count '^STOPPED$')" 0
+unset STUB_FAIL
+# R20-S4: a call that never answers is cut off, and the list is then refused.
+reset_live
+SECONDS=0
+STUB_FAIL=hang DOCKER_CALL_TIMEOUT=1 run_with_mode loopback
+eq "a docker ps that never answers: run.sh exits 1" "$rc" 1
+eq "within seconds, not at the stub's 30 s" "$([ "$SECONDS" -lt 25 ] && echo yes || echo "no ($SECONDS s)")" yes
+case "$out" in *"could not be listed"*) r=says-list ;; *) r="[$out]" ;; esac
+eq "and says the containers could not be listed" "$r" says-list
+unset STUB_FAIL
+SECONDS=0; bounded 1 sleep 20; r=$?
+eq "bounded: a command that runs out of time ends with 124" "$r" 124
+eq "bounded: after the time, not after the command" "$([ "$SECONDS" -lt 10 ] && echo yes || echo "no ($SECONDS s)")" yes
+bounded 5 true; eq "bounded: a command that ends in time keeps its status (0)" "$?" 0
+bounded 5 sh -c 'exit 7'; eq "bounded: and its status (7)" "$?" 7
+SECONDS=0; r="$(bounded 20 echo said)"
+eq "bounded: output is returned without waiting for the timer" "$r $([ "$SECONDS" -lt 10 ] && echo fast || echo slow)" "said fast"
+# R20-S4: Docker's exit status is printed, with or without a message.
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; STUB_UPDATE_FAILS=silent run_with_mode loopback
+case "$out" in *"restart=no"*"failed for aaa111 (exit status 3)"*) r=says-status ;; *) r="[$out]" ;; esac
+eq "a failed docker update with no message prints its exit status" "$r" says-status
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; STUB_STOP_FAILS=1 run_with_mode loopback
+case "$out" in *"docker stop"*"(exit status 1: stop failed)"*) r=says-status-and-message ;; *) r="[$out]" ;; esac
+eq "a failed docker stop prints its exit status and Docker's message" "$r" says-status-and-message
+# R20-5: a re-list that fails after the stop is a refusal that names the container, never clean.
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; rm -f "$STUB_DIR/stopped"
+STUB_FAIL=list_after_stop run_with_mode loopback
+eq "the list fails after the stop: run.sh exits 1" "$rc" 1
+case "$out" in *"could not be read again after the stop"*"aaa111"*) r=names-it ;; *) r="[$out]" ;; esac
+eq "and says aaa111 may still be listening" "$r" names-it
+eq "and the offender gets a second stop pass" "$(log_count '^STOP aaa111$')" 2
+unset STUB_FAIL
+# R20-17: networks are read by id, and the service label is quoted: a line break in either cannot split a line.
+case "$INSPECT_FORMAT" in *'net:{{$v.NetworkID}}'*'{{printf "%q" .}}'* | *'{{printf "%q" .}}'*'net:{{$v.NetworkID}}'*) r=by-id-and-quoted ;; *) r=missing ;; esac
+eq "docker inspect is asked for the network id and the quoted service label" "$r" by-id-and-quoted
+dk() { printf '"lanmac"\n'; }
+eq "a plain network name is shown as written" "$(network_label abc123)" lanmac
+dk() { printf '"a\\nb"\n'; }
+eq "a name with a line break is shown quoted, on one line" "$(network_label abc123)" '"a\nb"'
+dk() { return 1; }
+eq "a name that cannot be read is shown as its id" "$(network_label abc123)" abc123
+unset -f dk
+. ./edge-probe.sh
 rm -f "$STUB_DIR/live.txt" "$STUB_DIR/nets.txt"
 
 echo "== a SIGTERM during the config read removes the temporary file"

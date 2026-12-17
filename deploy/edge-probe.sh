@@ -347,14 +347,54 @@ foreign_network_services() {
   done <<<"${ALL_NETWORK_MODES:-}"
 }
 
+# Runs a command for at most <seconds>, then kills it: the status is 124 when it
+# ran out. Pure bash (macOS has no `timeout`). Its output goes where the caller's
+# goes; a trapped signal in the caller does not end the wait.
+bounded() { # <seconds> <command...>
+  local secs="$1" pid watcher rc=0
+  shift
+  "$@" </dev/null &
+  pid=$!
+  ( sleep "$secs" & nap=$!
+    trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+    wait "$nap" && kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+  watcher=$!
+  while :; do
+    { wait "$pid" && rc=0 || rc=$?; } 2>/dev/null
+    kill -0 "$pid" 2>/dev/null || break
+  done
+  kill -TERM "$watcher" 2>/dev/null || true
+  wait "$watcher" 2>/dev/null || true
+  [ "$rc" -ne 137 ] || rc=124
+  return "$rc"
+}
+
+# Every docker call of the live check goes through here. It is bounded
+# (DOCKER_CALL_TIMEOUT seconds, default 60). The Docker CLI turns INT and TERM
+# back on even when the shell ignores them, so a call that a signal ended (exit
+# 130 or 143) is made again; those calls do not count as a try of the caller
+# (at most 20 in a row).
+dk() { # <docker arguments>
+  local rc signals=0
+  while :; do
+    rc=0
+    bounded "${DOCKER_CALL_TIMEOUT:-60}" docker "$@" || rc=$?
+    case "$rc" in
+      130|143) signals=$((signals + 1)); [ "$signals" -le 20 ] || return "$rc" ;;
+      *) return "$rc" ;;
+    esac
+  done
+}
+
 # What `docker inspect` is asked for, one line per container:
 #   <id> <name> <state> <restart policy> <network mode> <compose service or -> then
 #   publishall (-P), <HostIp>|<HostPort>/<containerPort>/<proto> for every binding in
 #   HostConfig.PortBindings (what was configured: it holds in every state) and in
 #   NetworkSettings.Ports (what is bound now: empty while the container waits to
-#   restart or is paused), `oneoff` for a `compose run` container, and net:<name>
-#   for each attached network.
-INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{or .HostConfig.RestartPolicy.Name "-"}} {{.HostConfig.NetworkMode}} {{with index .Config.Labels "com.docker.compose.service"}}{{.}}{{else}}-{{end}}{{if .HostConfig.PublishAllPorts}} publishall{{end}}{{if eq (index .Config.Labels "com.docker.compose.oneoff") "True"}} oneoff{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $p, $b := .NetworkSettings.Ports}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $n, $v := .NetworkSettings.Networks}} net:{{$n}}{{end}}'
+#   restart or is paused), `oneoff` for a `compose run` container, and net:<id>
+#   for each attached network (its id, never its name, and the service label
+#   quoted: a line break in either would split the line).
+INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{or .HostConfig.RestartPolicy.Name "-"}} {{.HostConfig.NetworkMode}} {{with index .Config.Labels "com.docker.compose.service"}}{{printf "%q" .}}{{else}}-{{end}}{{if .HostConfig.PublishAllPorts}} publishall{{end}}{{if eq (index .Config.Labels "com.docker.compose.oneoff") "True"}} oneoff{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $p, $b := .NetworkSettings.Ports}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $n, $v := .NetworkSettings.Networks}} net:{{$v.NetworkID}}{{end}}'
 
 # One "<id> <description>" line per container that is, or can come back as, a
 # listener beyond loopback, from the lines of INSPECT_FORMAT and the verdicts of
@@ -375,6 +415,8 @@ live_exposure_offenders() { # <inspect lines> <network verdicts>
   while read -r id name state restart mode service rest; do
     [ -n "$id" ] || continue
     name="${name#/}"
+    service="${service#\"}"
+    service="${service%\"}"
     case "$state" in
       running|restarting|paused) alive=1 ;;
       *)
@@ -406,9 +448,9 @@ live_exposure_offenders() { # <inspect lines> <network verdicts>
           while read -r vname vreason; do
             [ "${tok#net:}" = "$vname" ] || continue
             if [ "$vreason" = "?" ]; then
-              [ "$alive" -eq 0 ] || echo "$id $name network $vname could not be inspected"
+              [ "$alive" -eq 0 ] || echo "$id $name network $(network_label "$vname") could not be inspected"
             else
-              echo "$id $name network $vname: $vreason"
+              echo "$id $name network $(network_label "$vname"): $vreason"
             fi
           done <<<"$verdicts" ;;
         *)
@@ -419,6 +461,17 @@ live_exposure_offenders() { # <inspect lines> <network verdicts>
       esac
     done
   done <<<"$lines"
+}
+
+# The name of a network for a message: as written when it is plain, quoted
+# otherwise (a name can hold a line break), its id when it cannot be read.
+network_label() { # <network id>
+  local label
+  label="$(dk network inspect -f '{{printf "%q" .Name}}' "$1" 2>/dev/null)" || { echo "$1"; return 0; }
+  case "$label" in
+    \"*\") [[ "${label:1:${#label}-2}" =~ ^[A-Za-z0-9_.-]+$ ]] && label="${label:1:${#label}-2}" ;;
+  esac
+  echo "${label:-$1}"
 }
 
 # 0 when <lines> (docker inspect output) holds one line per id in <ids>, each starting
@@ -450,21 +503,22 @@ live_snapshot() {
     [ "$tries" -eq 0 ] || sleep 1
     tries=$((tries + 1))
     if [ -n "${PROJECT:-}" ]; then
-      ids="$(docker ps -a -q --filter "label=com.docker.compose.project=$PROJECT")" || { status=1; continue; }
+      ids="$(dk ps -a -q --filter "label=com.docker.compose.project=$PROJECT")" || { status=1; continue; }
     else
-      ids="$(docker compose ps -a -q)" || { status=1; continue; }
+      ids="$(dk compose ps -a -q)" || { status=1; continue; }
     fi
     LIVE_LINES=""
+    LIVE_IDS=""
     [ -n "$ids" ] || return 0
-    # shellcheck disable=SC2086
     LIVE_IDS="$ids"
-    if LIVE_LINES="$(docker inspect -f "$INSPECT_FORMAT" $ids 2>/dev/null)"; then
+    # shellcheck disable=SC2086
+    if LIVE_LINES="$(dk inspect -f "$INSPECT_FORMAT" $ids 2>/dev/null)"; then
       live_lines_ok "$ids" "$LIVE_LINES" || return 3
       return 0
     fi
     LIVE_LINES=""; failed=0
     for id in $ids; do
-      if line="$(docker inspect -f "$INSPECT_FORMAT" "$id" 2>/dev/null)"; then
+      if line="$(dk inspect -f "$INSPECT_FORMAT" "$id" 2>/dev/null)"; then
         LIVE_LINES+="$line"$'\n'
       else
         failed=1
@@ -485,7 +539,7 @@ live_network_verdicts() { # <inspect lines>
   local name out driver opts why
   while read -r name; do
     [ -n "$name" ] || continue
-    if ! out="$(docker network inspect -f '{{.Driver}} {{json .Options}}' "$name" 2>/dev/null)"; then
+    if ! out="$(dk network inspect -f '{{.Driver}} {{json .Options}}' "$name" 2>/dev/null)"; then
       echo "$name ?"
       continue
     fi
@@ -510,43 +564,59 @@ live_exposure_find() {
   live_exposure_offenders "$LIVE_LINES" "$verdicts" | awk '!seen[$0]++'
 }
 
+# What a failed call says: the exit status always, Docker's own message when it
+# printed one.
+failure_note() { # <exit status> <message>
+  echo "exit status $1${2:+: $2}"
+}
+
 # One round of neutralising: restart policy `no` first (so a daemon restart or a
 # reboot cannot bring them back, and a container in restart back-off does not
 # start again between two commands), unpause (a paused container ignores a stop),
-# then stop. Prints an ERROR with Docker's own message for each command that
-# failed.
+# then stop. Prints an ERROR with the exit status and Docker's own message for
+# each command that failed. A stop gets longer than a read: it waits for the
+# container's own grace period.
 live_stop_pass() { # <container ids>
-  local id out
-  out="$(docker update --restart=no "$@" 2>&1 >/dev/null)" ||
-    echo "[run] ERROR: \`docker update --restart=no\` failed for $*: ${out:-no message}. A container can start again after a daemon restart" >&2
+  local id out rc
+  rc=0
+  out="$(dk update --restart=no "$@" 2>&1 >/dev/null)" || rc=$?
+  [ "$rc" -eq 0 ] ||
+    echo "[run] ERROR: \`docker update --restart=no\` failed for $* ($(failure_note "$rc" "$out")). A container can start again after a daemon restart" >&2
   for id in "$@"; do
-    [ "$(docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null)" != paused ] ||
-      out="$(docker unpause "$id" 2>&1 >/dev/null)" ||
-      echo "[run] ERROR: could not unpause $id: ${out:-no message}" >&2
+    [ "$(dk inspect -f '{{.State.Status}}' "$id" 2>/dev/null)" = paused ] || continue
+    rc=0
+    out="$(dk unpause "$id" 2>&1 >/dev/null)" || rc=$?
+    [ "$rc" -eq 0 ] || echo "[run] ERROR: could not unpause $id ($(failure_note "$rc" "$out"))" >&2
   done
-  out="$(docker stop "$@" 2>&1 >/dev/null)" ||
-    echo "[run] ERROR: \`docker stop\` failed for $*: ${out:-no message}" >&2
+  rc=0
+  out="$(DOCKER_CALL_TIMEOUT="${DOCKER_STOP_TIMEOUT:-120}" dk stop "$@" 2>&1 >/dev/null)" || rc=$?
+  [ "$rc" -eq 0 ] || echo "[run] ERROR: \`docker stop\` failed for $* ($(failure_note "$rc" "$out"))" >&2
 }
 
-# Stops the offending containers for good (live_stop_pass), then looks again:
-# one that is still an offender, or that appeared after the snapshot, gets a
-# second pass, and one still there after that is named in an ERROR. The rest of
-# the project is stopped by the caller.
+# Stops the offending containers for good (live_stop_pass), then looks again.
+# A container still listening or back, or one that appeared after the snapshot,
+# gets a second pass. When a look cannot read the containers (a "-" line), the
+# offenders are not known to be stopped: the second pass covers the original ids
+# too. What is still wrong after the second pass is named in an ERROR. The rest
+# of the project is stopped by the caller.
 live_stop_offenders() { # <container ids>
-  local name left ids
+  local ids="$*" found left unread name pass
   [ "$#" -gt 0 ] || return 0
-  live_stop_pass "$@"
-  LIVE_ORPHAN_GRACE_UNTIL=0
-  left="$(live_exposure_find | awk '$1 != "-" && !seen[$2]++')"
-  [ -z "$left" ] && return 0
-  ids="$(awk '{print $1}' <<<"$left" | sort -u)"
-  # shellcheck disable=SC2086
-  live_stop_pass $ids
-  left="$(live_exposure_find | awk '$1 != "-" && !seen[$2]++')"
-  [ -z "$left" ] && return 0
+  for pass in 1 2; do
+    # shellcheck disable=SC2086
+    live_stop_pass $ids
+    LIVE_ORPHAN_GRACE_UNTIL=0
+    found="$(live_exposure_find)"
+    left="$(awk '$1 != "-" && !seen[$2]++' <<<"$found")"
+    unread="$(awk '$1 == "-"' <<<"$found")"
+    [ -z "$left" ] && [ -z "$unread" ] && return 0
+    ids="$(awk '{print $1}' <<<"$left" | sort -u | tr '\n' ' ')${unread:+$*}"
+  done
   while read -r _ name _; do
-    echo "[run] ERROR: $name is still listening or can start again: stop it by hand (docker update --restart=no $name; docker stop $name)" >&2
+    [ -z "$name" ] || echo "[run] ERROR: $name is still listening or can start again: stop it by hand (docker update --restart=no $name; docker stop $name)" >&2
   done <<<"$left"
+  [ -z "$unread" ] ||
+    echo "[run] ERROR: the containers could not be read again after the stop, so $* may still be listening or can start again: stop them by hand (docker update --restart=no <id>; docker stop <id>)" >&2
 }
 # After `up`: judges what is LISTENING or can come back, whatever started it (an
 # old container `--no-recreate` kept, one in restart back-off or paused, an
@@ -558,7 +628,7 @@ live_stop_offenders() { # <container ids>
 # ALLOW_LAN_PROXY=1 prints the same findings as one warning and lets the stack
 # run; a warning is printed again only when the findings change.
 live_exposure_gate() {
-  local bad ids stop=(docker compose --profile "*")
+  local bad ids rc stop=(compose --profile "*")
   bad="$(live_exposure_find)"
   if [ -z "$bad" ]; then
     LIVE_WARNED=""
@@ -576,14 +646,16 @@ live_exposure_gate() {
   echo "[run] ERROR: after start, the project listens beyond loopback, can start listening again, or could not be judged:" >&2
   sed 's/^[^ ]* /[run]   /' <<<"$bad" >&2
   echo "[run] $LAN_RISK Stopping the project (containers kept, volumes kept; the offenders get restart policy no)." >&2
-  [ -z "${PROJECT:-}" ] || stop=(docker compose -p "$PROJECT" --profile "*")
+  [ -z "${PROJECT:-}" ] || stop=(compose -p "$PROJECT" --profile "*")
   # `up` may still be starting containers: end it first, or it starts one again after the stop.
   [ -z "${LIVE_BEFORE_STOP:-}" ] || "$LIVE_BEFORE_STOP"
   ids="$(awk '$1 != "-" {print $1}' <<<"$bad" | sort -u)"
   # shellcheck disable=SC2086
   live_stop_offenders $ids
   # Compose stop skips an orphan and a service under an inactive profile it was not asked for: the offenders were stopped above.
-  "${stop[@]}" stop >&2 || echo "[run] ERROR: \`${stop[*]} stop\` failed: stop the project by hand" >&2
+  rc=0
+  DOCKER_CALL_TIMEOUT="${DOCKER_STOP_TIMEOUT:-120}" dk "${stop[@]}" stop >&2 || rc=$?
+  [ "$rc" -eq 0 ] || echo "[run] ERROR: \`docker ${stop[*]} stop\` failed ($(failure_note "$rc" "")): stop the project by hand" >&2
   echo "[run] Fix docker-compose.yml so nothing listens beyond 127.0.0.1 and run deploy/run.sh again, or set ALLOW_LAN_PROXY=1 for a throwaway stack." >&2
   return 1
 }
