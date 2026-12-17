@@ -105,8 +105,8 @@ fi
 # reaches it, so the edge in between is part of the test) whether it keys the
 # request by an address inside the stack network. Runs beside
 # `docker compose up` and stops by itself after four minutes, or when run.sh
-# ends (it is killed on every exit, so nothing is printed after the verdict of
-# the live check). The answer is Caddy's own: no request reaches the app. One
+# ends (it is killed on every exit; after a refusal nothing is printed, and after
+# a clean -d run.sh waits up to RUN_PROBE_WAIT seconds for it). The answer is Caddy's own: no request reaches the app. One
 # fetch per try: its answer is the verdict. A fetch that failed for a reason
 # asking again cannot fix (an edge certificate this host does not trust) is
 # reported once and the probe stops.
@@ -224,10 +224,6 @@ while kill -0 "$UP_PID" 2>/dev/null; do
 done
 UP_RC=0
 wait "$UP_PID" || UP_RC=$?
-if kill -0 "$UP_PID" 2>/dev/null; then # a trapped signal ended the wait: `up` is still stopping the stack
-  await_up_end
-  wait "$UP_PID" || UP_RC=$?
-fi
 UP_PID=""
 trap '' INT TERM HUP
 LIVE_ORPHAN_GRACE_UNTIL=0

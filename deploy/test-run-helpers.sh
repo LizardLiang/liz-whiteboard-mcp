@@ -578,7 +578,11 @@ case "$*" in
     rc=0
     for id in "$@"; do
       line="$(awk -v id="$id" '$1 == id' "$D/live.txt")"
-      if [ -n "$line" ]; then printf '%s\n' "$line"; else echo "Error: No such object: $id" >&2; rc=1; fi
+      if [ -n "$line" ]; then
+        printf '%s\n' "$line"
+        # A label with a line break: the record comes out as two lines.
+        if [ -n "$STUB_SPLIT" ] && [ "$id" = aaa111 ]; then printf '0.0.0.0|4944/8080/tcp net:p_default\n'; fi
+      else echo "Error: No such object: $id" >&2; rc=1; fi
     done
     exit "$rc"
     ;;
@@ -1001,12 +1005,18 @@ reset_live; rm -f "$STUB_DIR/listfailed"; STUB_FAIL=list_once run_with_mode loop
 eq "one failed docker ps does not stop the project (run.sh exits 0)" "$rc" 0
 eq "and nothing is stopped" "$(log_count '^STOPPED$')" 0
 unset STUB_FAIL
-# R19-12: a line break inside a label or a network name cannot hide a listener.
+# R19-12: a line break inside a label cannot hide a listener.
+ids2="aaa111 bbb222"
 split_lines="$(printf 'aaa111 /p-web-1 running unless-stopped p_default web\n0.0.0.0|4944/8080/tcp net:p_default\nbbb222 /p-db-1 running unless-stopped p_default db net:p_default\n')"
-eq "a label with a line break: the container before the break is named" "$(live_exposure_offenders "$split_lines" "" | awk '{print $1}' | sort -u | tr '\n' ' ')" "aaa111 "
-case "$(live_exposure_offenders "$split_lines" "")" in *"line break"*) r=says-why ;; *) r=silent ;; esac
+live_lines_ok "$ids2" "$split_lines"; eq "a record split by a line break is not readable" "$?" 1
+clean_lines="$(printf 'aaa111 /p-web-1 running unless-stopped p_default web net:p_default\nbbb222 /p-db-1 running unless-stopped p_default db net:p_default\n')"
+live_lines_ok "$ids2" "$clean_lines"; eq "a clean list is readable" "$?" 0
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"; : >"$STUB_UP_LOG"
+STUB_SPLIT=1 run_with_mode loopback
+eq "a split record in the live list: run.sh exits 1" "$rc" 1
+eq "and the containers are stopped by id (twice: the split persists)" "$(log_count '^STOP aaa111$')" 2
+case "$out" in *"a label holds a line break"*) r=says-why ;; *) r="[$out]" ;; esac
 eq "and the reason is a line break" "$r" says-why
-eq "a clean list has no such offender" "$(live_exposure_offenders "bbb222 /p-db-1 running unless-stopped p_default db net:p_default" "")" ""
 unset STUB_FAIL
 rm -f "$STUB_DIR/live.txt" "$STUB_DIR/nets.txt"
 

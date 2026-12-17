@@ -369,19 +369,11 @@ INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{or .HostConfig.RestartPoli
 # LIVE_ORPHAN_GRACE_UNTIL ($SECONDS) has passed, so the poll does not refuse a
 # stack for a container compose is about to remove. A one-off container
 # (`compose run`) is never removed that way and is judged from the first poll.
-# A line whose first field is not a container id (a line break inside a name,
-# a label or a network name split it) is reported with the id before it, as
-# unreadable.
 live_exposure_offenders() { # <inspect lines> <network verdicts>
   local lines="$1" verdicts="$2" id name state restart mode service rest tok hostip port target oid oname ok vname vreason
-  local alive prev=""
+  local alive
   while read -r id name state restart mode service rest; do
     [ -n "$id" ] || continue
-    if ! [[ "$id" =~ ^[0-9a-f]{6,64}$ ]]; then
-      echo "${prev:--} container data holds a line break (in a name, label or network name) and cannot be judged"
-      continue
-    fi
-    prev="$id"
     name="${name#/}"
     case "$state" in
       running|restarting|paused) alive=1 ;;
@@ -429,12 +421,29 @@ live_exposure_offenders() { # <inspect lines> <network verdicts>
   done <<<"$lines"
 }
 
+# 0 when <lines> (docker inspect output) holds one line per id in <ids>, each starting
+# with its id. A line break in a label splits a record in two and loses the fields
+# after it, so the lines cannot be judged.
+live_lines_ok() { # <ids> <lines>
+  local id n=0 line found
+  for id in $1; do
+    n=$((n + 1))
+    found=0
+    while read -r line _; do
+      case "$line" in "$id"*) found=1 ;; esac
+    done <<<"$2"
+    [ "$found" -eq 1 ] || return 1
+  done
+  [ "$(grep -c . <<<"$2")" -eq "$n" ]
+}
+
 # Reads the project's containers, every state, into LIVE_LINES. A container that
 # vanishes between the list and the inspect (a one-off container, an orphan being
 # removed) is not an error, and neither is one failed call of the daemon: the
 # list is read again, up to three lists a second apart. Returns 1 when the
 # containers could not be listed, 2 when they could not be inspected, both
-# after the last list.
+# after the last list, 3 when the lines cannot be matched to the containers (a
+# line break in a label), with the ids in LIVE_IDS.
 live_snapshot() {
   local tries=0 ids id line failed status=1
   while [ "$tries" -lt 3 ]; do
@@ -448,7 +457,9 @@ live_snapshot() {
     LIVE_LINES=""
     [ -n "$ids" ] || return 0
     # shellcheck disable=SC2086
+    LIVE_IDS="$ids"
     if LIVE_LINES="$(docker inspect -f "$INSPECT_FORMAT" $ids 2>/dev/null)"; then
+      live_lines_ok "$ids" "$LIVE_LINES" || return 3
       return 0
     fi
     LIVE_LINES=""; failed=0
@@ -459,7 +470,10 @@ live_snapshot() {
         failed=1
       fi
     done
-    [ "$failed" -eq 0 ] && return 0
+    if [ "$failed" -eq 0 ]; then
+      live_lines_ok "$ids" "$LIVE_LINES" || return 3
+      return 0
+    fi
     status=2
   done
   LIVE_LINES=""
@@ -484,11 +498,12 @@ live_network_verdicts() { # <inspect lines>
 # The offenders of the project now, as "<id> <description>" lines (id `-` for a
 # problem that is not one container). Returns 0 and prints nothing when clean.
 live_exposure_find() {
-  local status=0 verdicts
+  local status=0 verdicts id
   live_snapshot || status=$?
   case "$status" in
     1) echo "- the containers of the project could not be listed"; return 0 ;;
     2) echo "- the containers of the project could not be inspected"; return 0 ;;
+    3) for id in $LIVE_IDS; do echo "$id $id a label holds a line break, so the container cannot be judged: remove or relabel it"; done; return 0 ;;
   esac
   [ -n "$LIVE_LINES" ] || return 0
   verdicts="$(live_network_verdicts "$LIVE_LINES")"
