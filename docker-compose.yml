@@ -31,17 +31,22 @@ services:
       RESEND_FROM: ${RESEND_FROM:-}
       TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
       TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
-      # The app believes X-Forwarded-For (and X-Forwarded-Proto)
-      # only from this TCP peer: Caddy, pinned to this address on the stack
-      # network (see the proxy service). Keep it one exact address: the app
-      # refuses to start with a range here unless TRUSTED_PROXY_ALLOW_RANGES=1
-      # is set in .env (then set TRUSTED_PROXY_IPS to the range), because a range
-      # holding the gateway would believe every client that reaches a published
-      # port; STACK_GATEWAY below is always set, so the app checks it. deploy/Caddyfile overwrites the header with the client address, so
-      # it holds exactly one entry. A request from any other peer, such as a LAN
+      # The app believes X-Forwarded-For (and X-Forwarded-Proto) only from this
+      # TCP peer, which is Caddy, pinned to STACK_PROXY_IP on the stack network
+      # (see the proxy service). Leave TRUSTED_PROXY_IPS unset: compose reads it
+      # from the shell before .env, so a stray value, such as one exported for
+      # another project, replaces Caddy's address and every client then shares
+      # one rate-limit key. deploy/run.sh refuses to start unless the value is
+      # Caddy's address or a range that holds it.
+      # A range is for setups that need one: set TRUSTED_PROXY_IPS (the range)
+      # and TRUSTED_PROXY_ALLOW_RANGES=1 in .env. The app refuses a range
+      # without the second variable, and one that holds STACK_GATEWAY (below):
+      # a request to a published port arrives from the gateway, so such a range
+      # would believe every client that reaches it.
+      # deploy/Caddyfile overwrites the header with the client address, so it
+      # holds exactly one entry. A request from any other peer, such as a LAN
       # client that reaches a published app port, is keyed by its own address
-      # whatever header it sends. The app refuses a TRUST_PROXY hop count.
-      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-${STACK_PROXY_IP:-10.89.0.254}}
+      # whatever header it sends. The app refuses a TRUST_PROXY hop count.      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-${STACK_PROXY_IP:-10.89.0.254}}
       TRUSTED_PROXY_ALLOW_RANGES: ${TRUSTED_PROXY_ALLOW_RANGES:-}
       # The gateway of the stack network, the address a request to a published
       # port arrives from. The app refuses to start when TRUSTED_PROXY_IPS

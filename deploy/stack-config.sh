@@ -109,6 +109,18 @@ service_names() { # <compose config text>
   ' <<<"$1"
 }
 
+# The first ipv4_address a service pins on a network, quotes dropped (nothing when
+# it pins none).
+service_ipv4_address() { # <service> <compose config text>
+  awk -v svc="$1" '
+    /^services:/ { in_services = 1; next }
+    /^[^ ]/ { in_services = 0 }
+    !in_services { next }
+    /^  [^ ]/ { cur = $0; sub(/^ +/, "", cur); sub(/:.*/, "", cur); gsub(/["\047]/, "", cur); next }
+    cur == svc && /^        ipv4_address:/ { v = $2; gsub(/["\047]/, "", v); print v; exit }
+  ' <<<"$2"
+}
+
 # "network driver options" for every network under the top-level `networks:` of
 # a compose config: the driver is `-` when none is set, the options are the
 # `key: value` pairs of driver_opts on one line.
@@ -235,7 +247,8 @@ caddy_pairs_or_default() { # <pairs>
 # ALL_NETWORK_MODES ("service mode" per service that sets network_mode),
 # ALL_SERVICES (the service names), ALL_NETWORK_OFFENDERS ("network NAME: reason"
 # per network that gives a LAN address, see network_lan_reason), WANT_APP_TRUSTED
-# (the TRUSTED_PROXY_IPS the app gets) and
+# (the TRUSTED_PROXY_IPS the app gets), WANT_PROXY_IP (the address the proxy
+# service is pinned to, empty when it pins none) and
 # CADDY_PUBLISHED_PAIRS (the proxy's, the default pair when the config shows none).
 # CADDY_PUBLISHED_HOST_IP and CADDY_PUBLISHED_PORT are the first pair.
 parse_stack_config() { # <compose config text>
@@ -271,6 +284,9 @@ parse_stack_config() { # <compose config text>
   ALL_SERVICES="$(service_names "$1")"
   ALL_NETWORK_OFFENDERS="$(config_network_offenders "$1")"
   WANT_APP_TRUSTED="$(sed -n '/^      TRUSTED_PROXY_IPS: */{s///p;q}' <<<"$1" | tr -d "\"'")"
+  # Caddy's own pinned address: what the app must trust (see proxy_address_problem).
+  # Empty when the proxy service pins none: then there is no address to compare with.
+  WANT_PROXY_IP="$(service_ipv4_address proxy "$1")"
   CADDY_PUBLISHED_PAIRS="$(caddy_pairs_or_default "$PROXY_PUBLISHED_PAIRS")"
   # These defaults must agree with docker-compose.yml and deploy/Caddyfile.
   read -r CADDY_PUBLISHED_HOST_IP CADDY_PUBLISHED_PORT <<<"$CADDY_PUBLISHED_PAIRS"
@@ -286,28 +302,79 @@ ip_in_cidr() { # <dotted IPv4> <a.b.c.d/n>
   (( ($(ip_to_int "$1") & mask) == ($(ip_to_int "${2%/*}") & mask) ))
 }
 
-# Judges the address the app trusts for X-Forwarded-For (the proxy service's own
-# address, pinned in the stack network). Prints "ERROR <why>" when an address is
-# outside the stack subnet or is the gateway (Docker could not give it to Caddy),
+# Judges the address the app trusts for X-Forwarded-For. It must be Caddy: the
+# proxy service's own address, pinned in the stack network (<proxy address>), or
+# a range that contains it. Prints "ERROR <why>" when
+#   - the pinned address is the gateway or outside the stack subnet (Docker could
+#     not give it to Caddy);
+#   - an entry is not a plain IPv4 address or CIDR (an IPv6 address, a name, a
+#     zone, an octet with a leading zero);
+#   - an entry is an address of the stack network other than Caddy's (another
+#     container's X-Forwarded-For would be believed), or an address or range that
+#     is not Caddy's and does not contain it (the pinned proxy would stop being
+#     trusted);
+#   - a range contains the gateway (the app refuses it too: a request to a
+#     published port arrives from the gateway);
+#   - no entry is Caddy's address or contains it (a stray TRUSTED_PROXY_IPS from
+#     the shell or .env, which compose reads before the default: every client
+#     would share one rate-limit key).
 # "WARNING <why>" when the app trusts nobody, and nothing when it is fine.
-proxy_address_problem() { # <stack subnet> <gateway> <app TRUSTED_PROXY_IPS>
-  local entry
+proxy_address_problem() { # <stack subnet> <gateway> <app TRUSTED_PROXY_IPS> <proxy address>
+  local entry pin="${4:-}" covered=0
   if [ -z "$3" ]; then
     echo "WARNING the app service has no TRUSTED_PROXY_IPS, so it believes no X-Forwarded-For and every client shares Caddy's rate-limit key. Set it to the address of the proxy service (STACK_PROXY_IP)."
     return 0
   fi
   is_cidr "$1" || return 0
-  for entry in ${3//,/ }; do
-    is_ipv4 "$entry" || continue
-    if [ "$entry" = "$2" ]; then
-      echo "ERROR TRUSTED_PROXY_IPS ($entry) is the network gateway, not the proxy container: set STACK_PROXY_IP to an unused address in $1."
+  if [ -n "$pin" ] && is_ipv4 "$pin" && [[ "$pin" != *.0[0-9]* && "$pin" != 0[0-9]* ]]; then
+    if [ "$pin" = "$2" ]; then
+      echo "ERROR STACK_PROXY_IP ($pin) is the network gateway, not an address for the proxy container: set STACK_PROXY_IP to an unused address in $1."
       return 0
     fi
-    if ! ip_in_cidr "$entry" "$1"; then
-      echo "ERROR TRUSTED_PROXY_IPS ($entry) is outside the stack subnet $1, so Docker cannot give it to the proxy container: set STACK_PROXY_IP to an unused address in STACK_SUBNET (it must also be below the addresses Docker hands out first; the default is the last usable one)."
+    if ! ip_in_cidr "$pin" "$1"; then
+      echo "ERROR STACK_PROXY_IP ($pin) is outside the stack subnet $1, so Docker cannot give it to the proxy container: set STACK_PROXY_IP to an unused address in STACK_SUBNET (it must also be below the addresses Docker hands out first; the default is the last usable one)."
+      return 0
+    fi
+  else
+    pin=""
+  fi
+  for entry in ${3//,/ }; do
+    if [[ "$entry" == *.0[0-9]* || "$entry" == 0[0-9]* ]]; then
+      echo "ERROR TRUSTED_PROXY_IPS entry $entry has a leading zero in an octet: write it as a plain dotted address (10.89.0.254)."
+      return 0
+    fi
+    if is_ipv4 "$entry"; then
+      if [ "$entry" = "$2" ]; then
+        echo "ERROR TRUSTED_PROXY_IPS ($entry) is the network gateway, not the proxy container: set STACK_PROXY_IP to an unused address in $1."
+        return 0
+      fi
+      if ! ip_in_cidr "$entry" "$1"; then
+        echo "ERROR TRUSTED_PROXY_IPS ($entry) is outside the stack subnet $1, so Docker cannot give it to the proxy container: set STACK_PROXY_IP to an unused address in STACK_SUBNET (it must also be below the addresses Docker hands out first; the default is the last usable one)."
+        return 0
+      fi
+      if [ -n "$pin" ] && (( $(ip_to_int "$entry") != $(ip_to_int "$pin") )); then
+        echo "ERROR TRUSTED_PROXY_IPS entry $entry is another address of the stack network, not Caddy ($pin): the app would believe that container's X-Forwarded-For. Unset TRUSTED_PROXY_IPS (shell and .env) to use Caddy's address."
+        return 0
+      fi
+      covered=1
+    elif is_cidr "$entry"; then
+      if ip_in_cidr "$2" "$entry"; then
+        echo "ERROR TRUSTED_PROXY_IPS range $entry contains the network gateway $2: every client that reaches a published port arrives from it, so the app would believe any X-Forwarded-For. Use a range that holds Caddy ($pin) and not the gateway, or unset TRUSTED_PROXY_IPS."
+        return 0
+      fi
+      if [ -n "$pin" ] && ! ip_in_cidr "$pin" "$entry"; then
+        echo "ERROR TRUSTED_PROXY_IPS range $entry does not contain Caddy ($pin): the app would stop trusting Caddy and every client would share one rate-limit key. Unset TRUSTED_PROXY_IPS (shell and .env) to use Caddy's address."
+        return 0
+      fi
+      covered=1
+    else
+      echo "ERROR TRUSTED_PROXY_IPS entry $entry is not Caddy's IPv4 address ($pin) or an IPv4 range that contains it: the app would stop trusting Caddy and every client would share one rate-limit key. Unset TRUSTED_PROXY_IPS (shell and .env) to use Caddy's address."
       return 0
     fi
   done
+  if [ -n "$pin" ] && [ "$covered" -eq 0 ]; then
+    echo "ERROR TRUSTED_PROXY_IPS ($3) holds no address that is Caddy ($pin): the app would stop trusting Caddy and every client would share one rate-limit key."
+  fi
 }
 # 0 when one of the network's IPAM entries ("subnet gateway" per line) is the wanted one.
 network_matches() { # <IPAM lines> <subnet> <gateway>
