@@ -353,7 +353,7 @@ foreign_network_services() {
 #   HostConfig.PortBindings (what was configured: it holds in every state) and in
 #   NetworkSettings.Ports (what is bound now: empty while the container waits to
 #   restart or is paused), and net:<name> for each attached network.
-INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{.HostConfig.RestartPolicy.Name}} {{.HostConfig.NetworkMode}} {{with index .Config.Labels "com.docker.compose.service"}}{{.}}{{else}}-{{end}}{{if .HostConfig.PublishAllPorts}} publishall{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $p, $b := .NetworkSettings.Ports}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $n, $v := .NetworkSettings.Networks}} net:{{$n}}{{end}}'
+INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{or .HostConfig.RestartPolicy.Name "-"}} {{.HostConfig.NetworkMode}} {{with index .Config.Labels "com.docker.compose.service"}}{{.}}{{else}}-{{end}}{{if .HostConfig.PublishAllPorts}} publishall{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $p, $b := .NetworkSettings.Ports}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $n, $v := .NetworkSettings.Networks}} net:{{$n}}{{end}}'
 
 # One "<id> <description>" line per container that is, or can come back as, a
 # listener beyond loopback, from the lines of INSPECT_FORMAT and the verdicts of
