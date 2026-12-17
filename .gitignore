@@ -29,3 +29,5 @@ e2e/.auth/
 
 # Uploaded attachment blobs (host dir behind the appattachments volume)
 deploy/attachments/
+# deploy/run.sh: log, status and pid of the supervisor
+deploy/.run/

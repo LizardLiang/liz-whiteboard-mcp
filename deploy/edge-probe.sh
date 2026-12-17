@@ -351,33 +351,38 @@ foreign_network_services() {
 # ran out. Pure bash (macOS has no `timeout`). Its output goes where the caller's
 # goes; a trapped signal in the caller does not end the wait.
 bounded() { # <seconds> <command...>
-  local secs="$1" pid watcher rc=0 me="${BASHPID:-}"
+  local secs="$1" pid watcher rc=0 me="${BASHPID:-}" had_m=0
   shift
   "$@" </dev/null &
   pid=$!
-  # The watcher kills only a process that is still this shell's child: after the
-  # command has ended and its pid was reused, the KILL would hit a stranger. It
-  # holds no descriptor of the caller's (</dev/null, output to /dev/null), so a
-  # `$(...)` around bounded ends with the command, not with the watcher.
-  ( trap 'kill "$nap" 2>/dev/null; exit 0' TERM
-    sleep "$secs" & nap=$!
-    wait "$nap" || exit 0
-    kill -0 "$pid" 2>/dev/null || exit 0
-    parent="$(ps -o ppid= -p "$pid" 2>/dev/null)" || parent=""
-    parent="${parent//[[:space:]]/}"
-    [ -z "$parent" ] || [ -z "$me" ] || [ "$parent" = "$me" ] || exit 0
-    kill -KILL "$pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+  # The watcher is a program of its own (sh, exec'd), not a subshell: a subshell
+  # keeps a saved copy of every descriptor the caller redirected (the pipe of a
+  # `$(... 2>&1 >/dev/null)`) and would hold it for the whole timeout, while an
+  # exec'd one has none (stdin, stdout and stderr are /dev/null). It is a process
+  # group of its own, so ending it is one signal to the group: its `sleep` ends
+  # with it, whatever instant the signal lands (a trap in the watcher cannot
+  # promise that). It kills only a process that is still this shell's child:
+  # after the command has ended and its pid was reused, the KILL would hit a
+  # stranger.
+  case "$-" in *m*) had_m=1 ;; esac
+  set -m
+  sh -c 'sleep "$1"
+    kill -0 "$2" 2>/dev/null || exit 0
+    parent="$(ps -o ppid= -p "$2" 2>/dev/null)" || parent=""
+    parent="$(echo $parent)"
+    [ -z "$parent" ] || [ -z "$3" ] || [ "$parent" = "$3" ] || exit 0
+    kill -KILL "$2" 2>/dev/null' _ "$secs" "$pid" "$me" </dev/null >/dev/null 2>&1 &
   watcher=$!
+  [ "$had_m" -eq 1 ] || set +m
   while :; do
     { wait "$pid" && rc=0 || rc=$?; } 2>/dev/null
     kill -0 "$pid" 2>/dev/null || break
   done
-  kill -TERM "$watcher" 2>/dev/null || true
+  kill -TERM -- "-$watcher" 2>/dev/null || kill -TERM "$watcher" 2>/dev/null || true
   wait "$watcher" 2>/dev/null || true
   [ "$rc" -ne 137 ] || rc=124
   return "$rc"
 }
-
 # Every docker call of the live check goes through here. It is bounded
 # (DOCKER_CALL_TIMEOUT seconds, default 60). The Docker CLI turns INT and TERM
 # back on even when the shell ignores them, so a call that a signal ended (exit
@@ -654,9 +659,21 @@ live_stop_offenders() { # <container ids>
 # ALLOW_LAN_PROXY=1 prints the same findings as one warning and lets the stack
 # run; a warning is printed again only when the findings change.
 live_exposure_gate() {
-  local bad ids rc stop=(compose --profile "*")
-  bad="$(live_exposure_find)"
-  if [ -z "$bad" ]; then
+  local bad ids rc stop=(compose --profile "*") out looks=0 find_rc
+  # A look a signal cut (a status, no usable output) is made again, three times.
+  while :; do
+    find_rc=0
+    bad="$(live_exposure_find)" || find_rc=$?
+    looks=$((looks + 1))
+    [ "$find_rc" -ne 0 ] || break
+    [ "$looks" -lt 3 ] || break
+  done
+  if [ "$find_rc" -ne 0 ]; then
+    # With ALLOW_LAN_PROXY=1 nothing is stopped, so a look that could not be read
+    # says nothing: what was warned stays, and nothing is warned again for it.
+    [ "${ALLOW_LAN_PROXY:-0}" != "1" ] || return 0
+    bad="- the look was cut short (exit status $find_rc)"
+  elif [ -z "$bad" ]; then
     LIVE_WARNED=""
     return 0
   fi
@@ -679,27 +696,14 @@ live_exposure_gate() {
   # shellcheck disable=SC2086
   live_stop_offenders $ids
   # Compose stop skips an orphan and a service under an inactive profile it was not asked for: the offenders were stopped above.
+  # Its output is captured like every other call's: the Docker CLI exits on a write error.
   rc=0
-  DOCKER_CALL_TIMEOUT="${DOCKER_STOP_TIMEOUT:-120}" dk "${stop[@]}" stop >&2 || rc=$?
+  out="$(DOCKER_CALL_TIMEOUT="${DOCKER_STOP_TIMEOUT:-120}" dk "${stop[@]}" stop 2>&1)" || rc=$?
+  [ -z "$out" ] || printf '%s\n' "$out" >&2
   [ "$rc" -eq 0 ] || echo "[run] ERROR: \`docker ${stop[*]} stop\` failed ($(failure_note "$rc" "")): stop the project by hand" >&2
   echo "[run] Fix docker-compose.yml so nothing listens beyond 127.0.0.1 and run deploy/run.sh again, or set ALLOW_LAN_PROXY=1 for a throwaway stack." >&2
   return 1
 }
-
-# One look for the poll of run.sh. Returns 0 when the project is clean (and, with
-# ALLOW_LAN_PROXY=1, after printing the warning live_exposure_gate prints: that
-# never stops anything). Returns 1 when something is wrong or the look could not
-# be completed (a signal cut it): the caller then hands the project to the
-# detached gate (run.sh run_gate_detached), which looks again and neutralises. The
-# poll itself never stops a container: a signal at the terminal reaches it.
-live_exposure_poll() {
-  local bad
-  [ "${ALLOW_LAN_PROXY:-0}" != "1" ] || { live_exposure_gate; return 0; }
-  bad="$(live_exposure_find)" || return 1
-  [ -z "$bad" ] || return 1
-  LIVE_WARNED=""
-}
-
 # 0 when <address> (normalised) and <port> are where compose publishes Caddy on
 # one specific interface address: a request there reaches Caddy without the edge.
 # A `*` pair (every interface, reachable only with ALLOW_LAN_PROXY=1) matches no

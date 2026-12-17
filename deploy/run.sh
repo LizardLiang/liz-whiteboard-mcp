@@ -2,9 +2,53 @@
 # Bring up the full liz-whiteboard stack behind one origin (http://localhost:8080).
 # Provisions a persistent RS256 signing key (mounted into the app) and an MCP
 # client secret (written to .env, auto-loaded by compose) if absent.
-# Pass extra args through (e.g. -d).
+# Pass extra args through (e.g. -d). `run.sh --stop` stops a run whose terminal is
+# gone. The work after the checks below is done by deploy/run-supervisor.sh,
+# which this script starts in a session of its own and whose log it shows (see
+# the end of this file).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# Where the supervisor keeps its log (supervisor.log), its status (`running`, then
+# `done <exit status>`) and its pid (supervisor.pid).
+STATE_DIR="${RUN_STATE_DIR:-$PWD/deploy/.run}"
+nap() { sleep "$1" 2>/dev/null || sleep 1; } # <seconds>, fractions where sleep takes them
+# 0 (and SUPERVISOR_PID set) when supervisor.pid names a supervisor that is running.
+supervisor_running() {
+  local pid="" cmd
+  { read -r pid <"$STATE_DIR/supervisor.pid"; } 2>/dev/null
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+  cmd="$(ps -o args= -p "$pid" 2>/dev/null)" || cmd=""
+  [[ "$cmd" == *run-supervisor.sh* ]] || return 1
+  SUPERVISOR_PID="$pid"
+}
+if [[ "${1:-}" == "--stop" && "$#" -eq 1 ]]; then
+  if ! supervisor_running; then
+    echo "[run] no supervisor is running (state in $STATE_DIR)"
+    exit 0
+  fi
+  echo "[run] asking supervisor $SUPERVISOR_PID to stop the stack (log $STATE_DIR/supervisor.log)"
+  kill -TERM "$SUPERVISOR_PID" 2>/dev/null || true
+  for _ in $(seq 1 "${RUN_STOP_WAIT:-300}"); do
+    if ! supervisor_running; then
+      word=""; code=""
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        { read -r word code <"$STATE_DIR/status"; } 2>/dev/null
+        [[ "$word" != "done" ]] || break
+        sleep 0.1
+      done
+      echo "[run] stopped (${word:-no status} ${code:-})"
+      exit 0
+    fi
+    sleep 1
+  done
+  echo "[run] ERROR: supervisor $SUPERVISOR_PID is still running after ${RUN_STOP_WAIT:-300} s: see $STATE_DIR/supervisor.log" >&2
+  exit 1
+fi
+if supervisor_running; then
+  echo "[run] ERROR: a supervisor is already running (pid $SUPERVISOR_PID, log $STATE_DIR/supervisor.log): stop it first with: bash deploy/run.sh --stop" >&2
+  exit 1
+fi
 
 KEYFILE="deploy/oauth-private.pem"
 if [[ ! -f "$KEYFILE" ]]; then
@@ -76,7 +120,7 @@ fi
 . "$(dirname "$0")/edge-probe.sh"
 STACK_CONFIG="$(stack_compose_config)" || exit 1
 parse_stack_config "$STACK_CONFIG"
-PROXY_PROBLEM="$(proxy_address_problem "$WANT_SUBNET" "$WANT_GATEWAY" "$WANT_APP_TRUSTED")"
+PROXY_PROBLEM="$(proxy_address_problem "$WANT_SUBNET" "$WANT_GATEWAY" "$WANT_APP_TRUSTED" "$WANT_PROXY_IP")"
 case "$PROXY_PROBLEM" in
   "ERROR "*) echo "[run] ERROR: ${PROXY_PROBLEM#ERROR }" >&2; exit 1 ;;
   "WARNING "*) echo "[run] WARNING: ${PROXY_PROBLEM#WARNING }" >&2 ;;
@@ -101,157 +145,157 @@ if [[ -n "$NET_ID" ]]; then
   fi
 fi
 
-# Once the stack answers, ask Caddy through the PUBLIC URL (the way a client
-# reaches it, so the edge in between is part of the test) whether it keys the
-# request by an address inside the stack network. Runs beside
-# `docker compose up` and stops by itself after four minutes, or when run.sh
-# ends (it is killed on every exit; after a refusal nothing is printed, and after
-# a clean -d run.sh waits up to RUN_PROBE_WAIT seconds for it). The answer is Caddy's own: no request reaches the app. One
-# fetch per try: its answer is the verdict. A fetch that failed for a reason
-# asking again cannot fix (an edge certificate this host does not trust) is
-# reported once and the probe stops.
-probe_when_up() { # <probe url>
-  local deadline=$((SECONDS + 240)) status nap=""
-  trap 'kill "$nap" 2>/dev/null; exit 0' TERM
-  edge_check_subnet "$WANT_SUBNET" || return 0
-  while (( SECONDS < deadline )); do
-    status=0
-    edge_try "$1" "$WANT_SUBNET" "$WANT_EDGE" || status=$?
-    [ "$status" -eq 2 ] || return 0
-    sleep 2 &
-    nap=$!
-    wait "$nap" || true
-  done
-  echo "[run] edge probe skipped: $1 did not answer within 4 minutes"
-}
-
+# From here on, a supervisor does the work (deploy/run-supervisor.sh): it runs
+# `docker compose up`, polls what is listening while `up` runs, runs the final
+# check, and stops the stack on an offence. run.sh only starts it, shows its log
+# and passes a stop request on. The supervisor runs in a session of its own with
+# its output in a file, so nothing at the terminal can reach it: a Ctrl-C held
+# down, a closing terminal (HUP), a dead `| tee` (PIPE), `stty tostop`, a flood of
+# SIGTERM at run.sh. (A dead reader only ends run.sh's printing.) What it found and did is its log; whether it finished, and
+# with what exit status, is its status file (not a `wait`, which a signal can
+# cut). The files are in $RUN_STATE_DIR (default deploy/.run): supervisor.log,
+# status (`running`, then `done <exit status>`) and supervisor.pid.
+#
+# Ctrl-C, SIGTERM and SIGHUP at run.sh each send the supervisor one stop request
+# (SIGTERM): it ends `up` (compose stops the stack),
+# runs the final check, and run.sh exits with its status. `kill -9` of run.sh
+# leaves the supervisor running: `bash deploy/run.sh --stop` asks it to stop.
 PROBE_SKIP="$(probe_skip_reason "$PUBLIC_URL")"
+UP_ARGS=("$@")
+# The supervisor reads what compose resolved, so it judges the very config this
+# script judged above.
+mkdir -p -m 700 "$STATE_DIR"
+printf '%s\n' "$STACK_CONFIG" >"$STATE_DIR/config.yml"
 PROBE_URL=""
-PROBE_PID=""
-WATCH_SLEEP=""
-[[ -n "$PROBE_SKIP" ]] || PROBE_URL="$(probe_url "$PUBLIC_URL")"
-UP_PID=""
-# Waits until <pid> has ended, at most <seconds>.
-await_pid() { # <pid> <seconds>
-  local waited=0
-  while kill -0 "$1" 2>/dev/null && (( waited < $2 )); do
-    sleep 1
-    waited=$((waited + 1))
-  done
-}
-# Every way out of this script ends the probe, the watch sleep and an `up` still
-# running. A probe still waiting when run.sh ends cleanly (up -d returns before
-# the stack answers) gets RUN_PROBE_WAIT seconds (default 10), then the verdict
-# is left to the operator.
-finish() {
-  local rc=$?
-  if [[ -n "$PROBE_PID" ]] && kill -0 "$PROBE_PID" 2>/dev/null; then
-    if [[ "$rc" -eq 0 ]]; then
-      await_pid "$PROBE_PID" "${RUN_PROBE_WAIT:-10}"
-    fi
-    if kill -0 "$PROBE_PID" 2>/dev/null; then
-      [[ "$rc" -ne 0 ]] || echo "[run] edge probe not finished: ask Caddy through the public URL later with: curl -s $PROBE_URL (it answers ok or shared)"
-      kill -TERM "$PROBE_PID" 2>/dev/null || true
-    fi
-  fi
-  PROBE_PID=""
-  [[ -z "$WATCH_SLEEP" ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null || true
-  WATCH_SLEEP=""
-  [[ -z "$UP_PID" ]] || kill -TERM "$UP_PID" 2>/dev/null || true
-  UP_PID=""
-}
-trap finish EXIT
+if [[ -n "$PROBE_SKIP" ]]; then
+  :
+elif ! command -v curl >/dev/null 2>&1; then
+  PROBE_SKIP="curl is not installed"
+else
+  PROBE_URL="$(probe_url "$PUBLIC_URL")"
+fi
+declare -p RECREATE UP_ARGS PROBE_URL >"$STATE_DIR/state.sh"
+
 echo "[run] stack → ${PUBLIC_URL:-http://localhost:$CADDY_DEFAULT_PORT}   (app at /, MCP at /mcp)"
-echo "[run] Caddy trusts $WANT_EDGE as the edge; the app trusts $WANT_APP_TRUSTED (Caddy) for X-Forwarded-For; it warns when a client is keyed by any address inside $WANT_SUBNET"
+if [[ -z "$WANT_PROXY_IP" ]]; then
+  APP_TRUSTS="${WANT_APP_TRUSTED:-nobody}"
+elif [[ "$WANT_APP_TRUSTED" == "$WANT_PROXY_IP" ]]; then
+  APP_TRUSTS="$WANT_APP_TRUSTED (Caddy)"
+else
+  APP_TRUSTS="${WANT_APP_TRUSTED:-nobody} (a range that holds Caddy, $WANT_PROXY_IP)"
+fi
+echo "[run] Caddy trusts $WANT_EDGE as the edge; the app trusts $APP_TRUSTS for X-Forwarded-For; it warns when a client is keyed by any address inside $WANT_SUBNET"
 echo "[run] people sign in only on APP_BASE_URL (defaults to PUBLIC_ORIGIN) and the addresses in CLIENT_URL (.env): list every LAN IP or extra name users open, or sign-in says the address is not allowed"
 if [[ -n "$PROBE_SKIP" ]]; then
   echo "[run] edge probe skipped: $PROBE_SKIP. Set PUBLIC_ORIGIN in .env to the edge's public origin (https://host[:port], no path) to have this script check the trust after start."
-elif ! command -v curl >/dev/null 2>&1; then
-  echo "[run] edge probe skipped: curl is not installed"
-else
-  echo "[run] probing $PROBE_URL once after start"
-  probe_when_up "$PROBE_URL" &
-  PROBE_PID=$!
 fi
-# The config gate above judges what the config says. The live gate judges what
-# is listening, or can come back, after `up` starts: a container `--no-recreate`
-# kept (running, in restart back-off, paused or stopped with a restart policy),
-# an orphan the config no longer names, network_mode, a network with a LAN
-# address. `up` runs in the background, attached or detached (-d, --detach,
-# --wait), and the live gate polls until it ends (every RUN_WATCH_INTERVAL
-# seconds, default 3; every 30 after ten minutes), then once more. An orphan
-# `--remove-orphans` is about to remove is not judged for RUN_ORPHAN_GRACE
-# seconds (default 30) of the poll, and is judged in the final check; a one-off
-# container (`compose run`) is never removed that way and is judged from the first
-# poll. A violation neutralises the offenders (restart policy no, stop), stops the
-# project and ends `up`. A signal (Ctrl-C, SIGTERM, SIGHUP) is passed to `up`
-# as SIGTERM, which stops the stack the way compose does. The poll only looks;
-# whatever it finds (or cannot finish looking at) is handed to the same detached
-# gate the final check uses (see run_gate_detached), which runs as its own
-# process group that ignores HUP, PIPE and TTOU: a Ctrl-C held at the terminal, a
-# closing terminal, a dead `| tee` or `stty tostop` never reaches its docker calls
-# or its writes (the Docker CLI turns INT and TERM back on even when the shell
-# ignores them). Every docker call of the check is bounded by a timeout, and a
-# call a signal ended is made again. A `kill` of run.sh alone does not end the
-# check either: the timeouts do.
-UP=(docker compose up --build --remove-orphans ${RECREATE[@]+"${RECREATE[@]}"} "$@")
-INTERRUPTED=0
-stop_up() {
-  INTERRUPTED=1
-  [[ -z "$UP_PID" ]] || kill -TERM "$UP_PID" 2>/dev/null || true
-  [[ -z "$WATCH_SLEEP" ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null || true
+
+LOG="$STATE_DIR/supervisor.log"
+STATUS="$STATE_DIR/status"
+rm -f "$STATUS"
+: >"$LOG"
+# A signal may land at any point below: it only records the stop request, which is
+# sent once the supervisor has its own handler (it writes `running` then).
+SUP_PID=""
+SUP_READY=0
+STOP_WANTED=0
+STOP_SENT=0
+send_stop() {
+  [[ "$SUP_READY" -eq 1 && "$STOP_WANTED" -eq 1 && "$STOP_SENT" -eq 0 ]] || return 0
+  STOP_SENT=1
+  kill -TERM "$SUP_PID" 2>/dev/null
+  return 0
 }
-# Installed before `up` starts: a signal between the two ends `up` right after it starts.
-trap stop_up INT TERM HUP
-"${UP[@]}" &
-UP_PID=$!
-[[ "$INTERRUPTED" -eq 0 ]] || kill -TERM "$UP_PID" 2>/dev/null || true
-# An offence ends `up` before the offenders are stopped: a running `up` starts a container again.
-# `up` gets RUN_UP_STOP_WAIT seconds (default 15) to end after SIGTERM, then SIGKILL.
-halt_up() {
-  [[ -n "$UP_PID" ]] || return 0
-  kill -TERM "$UP_PID" 2>/dev/null || true
-  await_pid "$UP_PID" "${RUN_UP_STOP_WAIT:-15}"
-  kill -KILL "$UP_PID" 2>/dev/null || true
-  wait "$UP_PID" 2>/dev/null || true
-  UP_PID=""
+on_signal() {
+  STOP_WANTED=1
+  send_stop
 }
-LIVE_BEFORE_STOP=halt_up
-# The one way anything is neutralised, the poll's and the final check's alike:
-# live_exposure_gate runs as its own process group (job control is on for the
-# one launch only), so a signal the terminal sends to run.sh's group does not
-# reach it. It ignores HUP (a closing terminal), PIPE (the reader of
-# `run.sh | tee` is gone) and TTOU (a write from a background group to a
-# terminal with `stty tostop`), keeps going when a command fails (errexit off),
-# and reads nothing from the terminal. The wait goes on after a trapped signal
-# until the gate itself has ended. Returns the gate's status: 1 after it stopped
-# the project. The poll below never stops anything itself.
-run_gate_detached() {
-  local pid rc=0
-  set -m
-  ( trap '' HUP PIPE TTOU; set +e; live_exposure_gate ) </dev/null &
-  pid=$!
-  set +m
-  while :; do
-    wait "$pid" && rc=0 || rc=$?
-    kill -0 "$pid" 2>/dev/null || break
+# The reader of run.sh's output is gone: nothing more is printed, and nothing else
+# changes (the supervisor and the stack are not told).
+OUT_DEAD=0
+on_pipe() { OUT_DEAD=1; }
+trap on_signal INT TERM HUP
+trap on_pipe PIPE
+# Errexit off from here: a failed write or read is a status this loop handles.
+set +e
+
+# The supervisor leaves the terminal's session when it can (setsid; perl's
+# POSIX::setsid on a host without it, such as macOS), so no signal or hangup the
+# terminal sends reaches it. Without either, it only gets a process group of its
+# own and ignores HUP, INT, PIPE, TTOU and TTIN itself: the signals the terminal
+# sends to its foreground group, a hangup and a tty write still cannot reach it,
+# but it stays in the terminal's session.
+start_supervisor() { # <mechanism: setsid | perl | group>
+  local sup
+  sup="$(dirname "$0")/run-supervisor.sh"
+  export RUN_STATE_DIR="$STATE_DIR"
+  case "$1" in
+    setsid)
+      SUP_MODE="its own session"
+      setsid bash "$sup" </dev/null >>"$LOG" 2>&1 & ;;
+    perl)
+      SUP_MODE="its own session (perl)"
+      perl -e 'use POSIX qw(setsid); setsid() or die "setsid: $!"; exec @ARGV' bash "$sup" </dev/null >>"$LOG" 2>&1 & ;;
+    *)
+      SUP_MODE="its own process group only: no working setsid or perl on this host"
+      set -m
+      nohup bash "$sup" </dev/null >>"$LOG" 2>&1 &
+      set +m ;;
+  esac
+  SUP_PID=$!
+}
+# The first mechanism that gets a supervisor to its `running` status is used: a
+# host where `setsid` or perl exists but cannot detach (some Windows shells)
+# falls through to the next. A supervisor that never got there is not left
+# behind; an attempt only fails before the supervisor has started anything.
+mechanisms=()
+if command -v setsid >/dev/null 2>&1; then mechanisms+=(setsid); fi
+if command -v perl >/dev/null 2>&1; then mechanisms+=(perl); fi
+mechanisms+=(group)
+word=""
+for mechanism in "${mechanisms[@]}"; do
+  rm -f "$STATUS"
+  start_supervisor "$mechanism"
+  # `running` is written once the supervisor has its handlers.
+  word=""
+  for _ in $(seq 1 100); do
+    { read -r word _ <"$STATUS"; } 2>/dev/null
+    [[ "$word" != "running" && "$word" != "done" ]] || break
+    kill -0 "$SUP_PID" 2>/dev/null || break
+    nap 0.1
   done
-  return "$rc"
-}
-WATCH_STARTED=$SECONDS
-LIVE_ORPHAN_GRACE_UNTIL=$((SECONDS + ${RUN_ORPHAN_GRACE:-30}))
-while kill -0 "$UP_PID" 2>/dev/null; do
-  live_exposure_poll || run_gate_detached || exit 1
-  if (( SECONDS - WATCH_STARTED < 600 )); then sleep "${RUN_WATCH_INTERVAL:-3}" & else sleep 30 & fi
-  WATCH_SLEEP=$!
-  [[ "$INTERRUPTED" -eq 0 ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null || true # a signal between `sleep &` and here
-  wait "$WATCH_SLEEP" 2>/dev/null || true # a trapped signal ends the wait at once
-  WATCH_SLEEP=""
+  [[ "$word" == "running" || "$word" == "done" ]] && break
+  kill -TERM "$SUP_PID" 2>/dev/null
 done
-UP_RC=0
-wait "$UP_PID" || UP_RC=$?
-UP_PID=""
-LIVE_ORPHAN_GRACE_UNTIL=0
-run_gate_detached || exit 1
-[[ "$INTERRUPTED" -eq 0 || "$UP_RC" -ne 0 ]] || UP_RC=130
-exit "$UP_RC"
+SUP_READY=1
+echo "[run] supervisor pid $SUP_PID in $SUP_MODE, log $LOG (stop it with: bash deploy/run.sh --stop)"
+send_stop
+# Shows the log as it grows. A write that fails (the reader of `| tee` is gone, the
+# terminal closed) ends the printing, nothing else: the supervisor is not affected.
+exec 9<"$LOG"
+drain_log() {
+  local line=""
+  while IFS= read -r line <&9; do
+    [[ "$OUT_DEAD" -eq 1 ]] || printf '%s\n' "$line" 2>/dev/null || OUT_DEAD=1
+  done
+  [[ -z "$line" || "$OUT_DEAD" -eq 1 ]] || printf '%s' "$line" 2>/dev/null || OUT_DEAD=1
+  return 0
+}
+while :; do
+  drain_log
+  word=""; code=""
+  { read -r word code <"$STATUS"; } 2>/dev/null
+  if [[ "$word" == "done" ]]; then
+    drain_log
+    exit "${code:-1}"
+  fi
+  if ! kill -0 "$SUP_PID" 2>/dev/null; then
+    # It is gone: a status it wrote just before is read once more.
+    drain_log
+    { read -r word code <"$STATUS"; } 2>/dev/null
+    [[ "$word" != "done" ]] || exit "${code:-1}"
+    echo "[run] ERROR: the supervisor ended without a result (see $LOG): check what is running with docker compose ps and stop it by hand if needed" >&2
+    exit 1
+  fi
+  nap 0.2
+done
