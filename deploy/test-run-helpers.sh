@@ -1100,8 +1100,14 @@ eq "and says aaa111 may still be listening" "$r" names-it
 eq "and the offender gets a second stop pass" "$(log_count '^STOP aaa111$')" 2
 unset STUB_FAIL
 # R20-17: networks are read by id, and the service label is quoted: a line break in either cannot split a line.
-case "$INSPECT_FORMAT" in *'net:{{$v.NetworkID}}'*'{{printf "%q" .}}'* | *'{{printf "%q" .}}'*'net:{{$v.NetworkID}}'*) r=by-id-and-quoted ;; *) r=missing ;; esac
-eq "docker inspect is asked for the network id and the quoted service label" "$r" by-id-and-quoted
+case "$INSPECT_FORMAT" in *'{{$v.NetworkID}}'*'{{urlquery $n}}'*) r=id-or-escaped-name ;; *) r=missing ;; esac
+eq "docker inspect is asked for the network id, or the escaped name when the id is empty (a stopped container)" "$r" id-or-escaped-name
+case "$INSPECT_FORMAT" in *'{{printf "%q" .}}'*) r=quoted ;; *) r=missing ;; esac
+eq "and for the quoted service label" "$r" quoted
+dk() { [ "$5" = "$(printf 'a b\nc')" ] && printf '"x"\n'; }
+eq "an escaped network name is decoded before docker is asked (space and line break)" "$(network_label 'a+b%0Ac')" x
+dk() { [ "$5" = abc123 ] && printf '"lanmac"\n'; }
+eq "a network id is passed as it is" "$(network_label abc123)" lanmac
 dk() { printf '"lanmac"\n'; }
 eq "a plain network name is shown as written" "$(network_label abc123)" lanmac
 dk() { printf '"a\\nb"\n'; }

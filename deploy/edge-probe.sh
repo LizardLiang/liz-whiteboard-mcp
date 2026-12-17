@@ -392,9 +392,10 @@ dk() { # <docker arguments>
 #   HostConfig.PortBindings (what was configured: it holds in every state) and in
 #   NetworkSettings.Ports (what is bound now: empty while the container waits to
 #   restart or is paused), `oneoff` for a `compose run` container, and net:<id>
-#   for each attached network (its id, never its name, and the service label
-#   quoted: a line break in either would split the line).
-INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{or .HostConfig.RestartPolicy.Name "-"}} {{.HostConfig.NetworkMode}} {{with index .Config.Labels "com.docker.compose.service"}}{{printf "%q" .}}{{else}}-{{end}}{{if .HostConfig.PublishAllPorts}} publishall{{end}}{{if eq (index .Config.Labels "com.docker.compose.oneoff") "True"}} oneoff{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $p, $b := .NetworkSettings.Ports}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $n, $v := .NetworkSettings.Networks}} net:{{$v.NetworkID}}{{end}}'
+#   for each attached network (its id; Docker leaves the id empty on a container that
+#   is not running, then the name, URL-escaped; the service label is quoted: a line
+#   break in any of them would split the line).
+INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{or .HostConfig.RestartPolicy.Name "-"}} {{.HostConfig.NetworkMode}} {{with index .Config.Labels "com.docker.compose.service"}}{{printf "%q" .}}{{else}}-{{end}}{{if .HostConfig.PublishAllPorts}} publishall{{end}}{{if eq (index .Config.Labels "com.docker.compose.oneoff") "True"}} oneoff{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $p, $b := .NetworkSettings.Ports}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $n, $v := .NetworkSettings.Networks}} net:{{if $v.NetworkID}}{{$v.NetworkID}}{{else}}{{urlquery $n}}{{end}}{{end}}'
 
 # One "<id> <description>" line per container that is, or can come back as, a
 # listener beyond loopback, from the lines of INSPECT_FORMAT and the verdicts of
@@ -463,11 +464,22 @@ live_exposure_offenders() { # <inspect lines> <network verdicts>
   done <<<"$lines"
 }
 
+# Sets ref to what docker is asked for: a network id as it is, a URL-escaped name
+# (see INSPECT_FORMAT) decoded.
+net_ref() { # <network token>
+  local raw="${1//+/ }"
+  case "$1" in
+    *%*|*+*) printf -v ref '%b' "${raw//%/\\x}" ;;
+    *) ref="$1" ;;
+  esac
+}
+
 # The name of a network for a message: as written when it is plain, quoted
 # otherwise (a name can hold a line break), its id when it cannot be read.
-network_label() { # <network id>
-  local label
-  label="$(dk network inspect -f '{{printf "%q" .Name}}' "$1" 2>/dev/null)" || { echo "$1"; return 0; }
+network_label() { # <network token>
+  local label ref
+  net_ref "$1"
+  label="$(dk network inspect -f '{{printf "%q" .Name}}' "$ref" 2>/dev/null)" || { echo "$1"; return 0; }
   case "$label" in
     \"*\") [[ "${label:1:${#label}-2}" =~ ^[A-Za-z0-9_.-]+$ ]] && label="${label:1:${#label}-2}" ;;
   esac
@@ -536,10 +548,11 @@ live_snapshot() {
 # "<network> <reason>" for every network the lines are attached to that
 # network_lan_reason refuses, and "<network> ?" for one that cannot be read.
 live_network_verdicts() { # <inspect lines>
-  local name out driver opts why
+  local name out driver opts why ref
   while read -r name; do
     [ -n "$name" ] || continue
-    if ! out="$(dk network inspect -f '{{.Driver}} {{json .Options}}' "$name" 2>/dev/null)"; then
+    net_ref "$name"
+    if ! out="$(dk network inspect -f '{{.Driver}} {{json .Options}}' "$ref" 2>/dev/null)"; then
       echo "$name ?"
       continue
     fi
