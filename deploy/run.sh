@@ -185,12 +185,15 @@ fi
 # container (`compose run`) is never removed that way and is judged from the first
 # poll. A violation neutralises the offenders (restart policy no, stop), stops the
 # project and ends `up`. A signal (Ctrl-C, SIGTERM, SIGHUP) is passed to `up`
-# as SIGTERM, which stops the stack the way compose does. The final check runs
-# as its own process group (see run_final_check), so a Ctrl-C held at the terminal
-# or a closing terminal never reaches its docker calls (the Docker CLI turns INT
-# and TERM back on even when the shell ignores them). Every docker call of the
-# check is bounded by a timeout, and a call a signal ended is made again. A
-# `kill` of run.sh alone does not end the check either: the timeouts do.
+# as SIGTERM, which stops the stack the way compose does. The poll only looks;
+# whatever it finds (or cannot finish looking at) is handed to the same detached
+# gate the final check uses (see run_gate_detached), which runs as its own
+# process group that ignores HUP, PIPE and TTOU: a Ctrl-C held at the terminal, a
+# closing terminal, a dead `| tee` or `stty tostop` never reaches its docker calls
+# or its writes (the Docker CLI turns INT and TERM back on even when the shell
+# ignores them). Every docker call of the check is bounded by a timeout, and a
+# call a signal ended is made again. A `kill` of run.sh alone does not end the
+# check either: the timeouts do.
 UP=(docker compose up --build --remove-orphans ${RECREATE[@]+"${RECREATE[@]}"} "$@")
 INTERRUPTED=0
 stop_up() {
@@ -214,23 +217,19 @@ halt_up() {
   UP_PID=""
 }
 LIVE_BEFORE_STOP=halt_up
-WATCH_STARTED=$SECONDS
-LIVE_ORPHAN_GRACE_UNTIL=$((SECONDS + ${RUN_ORPHAN_GRACE:-30}))
-while kill -0 "$UP_PID" 2>/dev/null; do
-  live_exposure_gate || exit 1
-  if (( SECONDS - WATCH_STARTED < 600 )); then sleep "${RUN_WATCH_INTERVAL:-3}" & else sleep 30 & fi
-  WATCH_SLEEP=$!
-  [[ "$INTERRUPTED" -eq 0 ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null || true # a signal between `sleep &` and here
-  wait "$WATCH_SLEEP" 2>/dev/null || true # a trapped signal ends the wait at once
-  WATCH_SLEEP=""
-done
-# The final check, as its own process group: job control is on for the one launch
-# only, so a signal the terminal sends to run.sh's group does not reach it. The
-# wait goes on after a trapped signal until the check itself has ended.
-run_final_check() {
+# The one way anything is neutralised, the poll's and the final check's alike:
+# live_exposure_gate runs as its own process group (job control is on for the
+# one launch only), so a signal the terminal sends to run.sh's group does not
+# reach it. It ignores HUP (a closing terminal), PIPE (the reader of
+# `run.sh | tee` is gone) and TTOU (a write from a background group to a
+# terminal with `stty tostop`), keeps going when a command fails (errexit off),
+# and reads nothing from the terminal. The wait goes on after a trapped signal
+# until the gate itself has ended. Returns the gate's status: 1 after it stopped
+# the project. The poll below never stops anything itself.
+run_gate_detached() {
   local pid rc=0
   set -m
-  ( trap '' HUP; live_exposure_gate ) </dev/null &
+  ( trap '' HUP PIPE TTOU; set +e; live_exposure_gate ) </dev/null &
   pid=$!
   set +m
   while :; do
@@ -239,10 +238,20 @@ run_final_check() {
   done
   return "$rc"
 }
+WATCH_STARTED=$SECONDS
+LIVE_ORPHAN_GRACE_UNTIL=$((SECONDS + ${RUN_ORPHAN_GRACE:-30}))
+while kill -0 "$UP_PID" 2>/dev/null; do
+  live_exposure_poll || run_gate_detached || exit 1
+  if (( SECONDS - WATCH_STARTED < 600 )); then sleep "${RUN_WATCH_INTERVAL:-3}" & else sleep 30 & fi
+  WATCH_SLEEP=$!
+  [[ "$INTERRUPTED" -eq 0 ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null || true # a signal between `sleep &` and here
+  wait "$WATCH_SLEEP" 2>/dev/null || true # a trapped signal ends the wait at once
+  WATCH_SLEEP=""
+done
 UP_RC=0
 wait "$UP_PID" || UP_RC=$?
 UP_PID=""
 LIVE_ORPHAN_GRACE_UNTIL=0
-run_final_check || exit 1
+run_gate_detached || exit 1
 [[ "$INTERRUPTED" -eq 0 || "$UP_RC" -ne 0 ]] || UP_RC=130
 exit "$UP_RC"

@@ -351,13 +351,22 @@ foreign_network_services() {
 # ran out. Pure bash (macOS has no `timeout`). Its output goes where the caller's
 # goes; a trapped signal in the caller does not end the wait.
 bounded() { # <seconds> <command...>
-  local secs="$1" pid watcher rc=0
+  local secs="$1" pid watcher rc=0 me="${BASHPID:-}"
   shift
   "$@" </dev/null &
   pid=$!
-  ( sleep "$secs" & nap=$!
-    trap 'kill "$nap" 2>/dev/null; exit 0' TERM
-    wait "$nap" && kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+  # The watcher kills only a process that is still this shell's child: after the
+  # command has ended and its pid was reused, the KILL would hit a stranger. It
+  # holds no descriptor of the caller's (</dev/null, output to /dev/null), so a
+  # `$(...)` around bounded ends with the command, not with the watcher.
+  ( trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+    sleep "$secs" & nap=$!
+    wait "$nap" || exit 0
+    kill -0 "$pid" 2>/dev/null || exit 0
+    parent="$(ps -o ppid= -p "$pid" 2>/dev/null)" || parent=""
+    parent="${parent//[[:space:]]/}"
+    [ -z "$parent" ] || [ -z "$me" ] || [ "$parent" = "$me" ] || exit 0
+    kill -KILL "$pid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
   watcher=$!
   while :; do
     { wait "$pid" && rc=0 || rc=$?; } 2>/dev/null
@@ -393,9 +402,10 @@ dk() { # <docker arguments>
 #   NetworkSettings.Ports (what is bound now: empty while the container waits to
 #   restart or is paused), `oneoff` for a `compose run` container, and net:<id>
 #   for each attached network (its id; Docker leaves the id empty on a container that
-#   is not running, then the name, URL-escaped; the service label is quoted: a line
-#   break in any of them would split the line).
-INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{or .HostConfig.RestartPolicy.Name "-"}} {{.HostConfig.NetworkMode}} {{with index .Config.Labels "com.docker.compose.service"}}{{printf "%q" .}}{{else}}-{{end}}{{if .HostConfig.PublishAllPorts}} publishall{{end}}{{if eq (index .Config.Labels "com.docker.compose.oneoff") "True"}} oneoff{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $p, $b := .NetworkSettings.Ports}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $n, $v := .NetworkSettings.Networks}} net:{{if $v.NetworkID}}{{$v.NetworkID}}{{else}}{{urlquery $n}}{{end}}{{end}}'
+#   was created and never started, then the name, URL-escaped). The network mode is
+#   URL-escaped too (it can name a network), and the service label is quoted: a space
+#   or line break in any of them would shift or split the fields.
+INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{or .HostConfig.RestartPolicy.Name "-"}} {{urlquery .HostConfig.NetworkMode}} {{with index .Config.Labels "com.docker.compose.service"}}{{printf "%q" .}}{{else}}-{{end}}{{if .HostConfig.PublishAllPorts}} publishall{{end}}{{if eq (index .Config.Labels "com.docker.compose.oneoff") "True"}} oneoff{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $p, $b := .NetworkSettings.Ports}}{{range $b}} {{.HostIp}}|{{.HostPort}}/{{$p}}{{end}}{{end}}{{range $n, $v := .NetworkSettings.Networks}} net:{{if $v.NetworkID}}{{$v.NetworkID}}{{else}}{{urlquery $n}}{{end}}{{end}}'
 
 # One "<id> <description>" line per container that is, or can come back as, a
 # listener beyond loopback, from the lines of INSPECT_FORMAT and the verdicts of
@@ -412,10 +422,12 @@ INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{or .HostConfig.RestartPoli
 # (`compose run`) is never removed that way and is judged from the first poll.
 live_exposure_offenders() { # <inspect lines> <network verdicts>
   local lines="$1" verdicts="$2" id name state restart mode service rest tok hostip port target oid oname ok vname vreason
-  local alive
+  local alive ref
   while read -r id name state restart mode service rest; do
     [ -n "$id" ] || continue
     name="${name#/}"
+    net_ref "$mode"
+    mode="$ref"
     service="${service#\"}"
     service="${service%\"}"
     case "$state" in
@@ -475,7 +487,7 @@ net_ref() { # <network token>
 }
 
 # The name of a network for a message: as written when it is plain, quoted
-# otherwise (a name can hold a line break), its id when it cannot be read.
+# otherwise (a name can hold a line break), the token as given when it cannot be read.
 network_label() { # <network token>
   local label ref
   net_ref "$1"
@@ -613,13 +625,14 @@ live_stop_pass() { # <container ids>
 # too. What is still wrong after the second pass is named in an ERROR. The rest
 # of the project is stopped by the caller.
 live_stop_offenders() { # <container ids>
-  local ids="$*" found left unread name pass
+  local ids="$*" found left unread name
   [ "$#" -gt 0 ] || return 0
-  for pass in 1 2; do
+  for _ in 1 2; do
     # shellcheck disable=SC2086
     live_stop_pass $ids
     LIVE_ORPHAN_GRACE_UNTIL=0
-    found="$(live_exposure_find)"
+    # A look a signal cut (no output, a status) is not a clean look: it is unread.
+    found="$(live_exposure_find)" || found="- the look was cut short (exit status $?)"
     left="$(awk '$1 != "-" && !seen[$2]++' <<<"$found")"
     unread="$(awk '$1 == "-"' <<<"$found")"
     [ -z "$left" ] && [ -z "$unread" ] && return 0
@@ -641,8 +654,7 @@ live_stop_offenders() { # <container ids>
 # ALLOW_LAN_PROXY=1 prints the same findings as one warning and lets the stack
 # run; a warning is printed again only when the findings change.
 live_exposure_gate() {
-  local bad ids rc stop=(compose --profile "*")
-  bad="$(live_exposure_find)"
+  local bad ids rc stop=(compose --profile "*")  bad="$(live_exposure_find)"
   if [ -z "$bad" ]; then
     LIVE_WARNED=""
     return 0
@@ -671,6 +683,20 @@ live_exposure_gate() {
   [ "$rc" -eq 0 ] || echo "[run] ERROR: \`docker ${stop[*]} stop\` failed ($(failure_note "$rc" "")): stop the project by hand" >&2
   echo "[run] Fix docker-compose.yml so nothing listens beyond 127.0.0.1 and run deploy/run.sh again, or set ALLOW_LAN_PROXY=1 for a throwaway stack." >&2
   return 1
+}
+
+# One look for the poll of run.sh. Returns 0 when the project is clean (and, with
+# ALLOW_LAN_PROXY=1, after printing the warning live_exposure_gate prints: that
+# never stops anything). Returns 1 when something is wrong or the look could not
+# be completed (a signal cut it): the caller then hands the project to the
+# detached gate (run.sh run_gate_detached), which looks again and neutralises. The
+# poll itself never stops a container: a signal at the terminal reaches it.
+live_exposure_poll() {
+  local bad
+  [ "${ALLOW_LAN_PROXY:-0}" != "1" ] || { live_exposure_gate; return 0; }
+  bad="$(live_exposure_find)" || return 1
+  [ -z "$bad" ] || return 1
+  LIVE_WARNED=""
 }
 
 # 0 when <address> (normalised) and <port> are where compose publishes Caddy on

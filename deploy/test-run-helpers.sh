@@ -600,8 +600,8 @@ case "$*" in
     exit "$rc"
     ;;
   'network inspect -f {{printf "%q" .Name}} '*)
-    awk -v n="$6" '$1 == n { found = 1 } END { exit !found }' "$D/nets.txt" || exit 1
-    printf '"%s"\n' "$6"
+    awk -v n="$5" '$1 == n { found = 1 } END { exit !found }' "$D/nets.txt" || exit 1
+    printf '"%s"\n' "$5"
     ;;
   "network inspect -f "*)
     awk -v n="$5" '$1 == n { sub(/^[^ ]+ /, ""); print; found = 1 } END { exit !found }' "$D/nets.txt" || exit 1
@@ -1014,7 +1014,6 @@ set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; rm -f "$STUB_
 STUB_STOP_ADDS=1 run_with_mode loopback
 eq "a container up created after the snapshot: run.sh exits 1" "$rc" 1
 eq "and it is stopped too" "$(log_count '^STOP eee555$')" 1
-[ "$(log_count '^STOP eee555$')" = 1 ] || { echo "---- output of that run"; echo "$out"; echo "---- stub log"; cat "$STUB_UP_LOG"; echo "---- containers"; cat "$STUB_DIR/live.txt"; }
 case "$out" in *"p-late-1 is still listening"*) r="[left running]" ;; *) r=stopped ;; esac
 eq "so nothing is left to stop by hand" "$r" stopped
 # R19-9: Docker's own message is printed, naming the ids.
@@ -1062,6 +1061,45 @@ eq "and the project is stopped" "$(log_count '^STOPPED$')" 1
 case "$out" in *"p-web-1 0.0.0.0:4944"*) r=names-listener ;; *) r="[$out]" ;; esac
 eq "and the listener is named" "$r" names-listener
 rm -f "$STUB_DIR/slowps"
+
+echo "== R21: every neutralise goes through the one detached gate (poll and final check)"
+# R21-S7: the poll finds an offender on 0.0.0.0 while Ctrl-C is held at the terminal.
+# The poll only looks; the offender is stopped by the gate in its own process group.
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; : >"$STUB_UP_LOG"; : >"$STUB_DIR/slowps"
+set -m
+( cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_DOCKER_TAKES_SIGNALS=1 STUB_MODE=loopback STUB_UP_SECS=30 RUN_ORPHAN_GRACE=0 RUN_WATCH_INTERVAL=1 DOCKER_CALL_TIMEOUT=5 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" exec bash deploy/run.sh >"$STUB_DIR/sig.out" 2>&1 ) &
+sig_pid=$!
+set +m
+for _ in $(seq 1 50); do grep -q UP-RAN "$STUB_UP_LOG" && break; sleep 0.1; done
+for _ in $(seq 1 100); do
+  kill -INT -- "-$sig_pid" 2>/dev/null || break
+  sleep 0.1
+done
+wait "$sig_pid" 2>/dev/null; rc=$?
+rm -f "$STUB_DIR/slowps"
+out="$(cat "$STUB_DIR/sig.out")"
+eq "Ctrl-C held while the poll finds a 0.0.0.0 listener: run.sh exits 1" "$rc" 1
+eq "the listener is stopped" "$(log_count '^STOP aaa111$')" 1
+eq "the restart policy is no" "$(restart_of aaa111)" no
+# R21-S6: the reader of `run.sh | tee` ends while the check runs: writes fail, the check still stops the listener.
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; : >"$STUB_UP_LOG"
+( cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE=loopback STUB_UP_SECS=30 RUN_ORPHAN_GRACE=0 RUN_WATCH_INTERVAL=1 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" bash deploy/run.sh 2>&1 ) |
+  { while IFS= read -r line; do case "$line" in *"edge probe"*) break ;; esac; done; }
+rc=${PIPESTATUS[0]}
+eq "the reader of a pipe ends: run.sh exits 1 (not by SIGPIPE, 141)" "$rc" 1
+eq "and the listener is stopped" "$(log_count '^STOP aaa111$')" 1
+# R21-S5: `stty tostop` on the terminal; a write from the background gate would stop it with SIGTTOU.
+if command -v script >/dev/null 2>&1 && script -qec true /dev/null >/dev/null 2>&1; then
+  # The listener appears when `up -d` ends, so only the final check sees it.
+  set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/slowps"
+  SECONDS=0
+  (cd "$RUN_DIR" && PATH="$STUB_DIR:$PATH" STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=1 RUN_WATCH_INTERVAL=2 ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" timeout 40 script -qec 'stty tostop; exec bash deploy/run.sh -d' /dev/null >"$STUB_DIR/tostop.out" 2>&1 </dev/null); rc=$?
+  eq "stty tostop: run.sh exits 1, not by the timeout (124)" "$rc" 1
+  eq "and the listener is stopped" "$(log_count '^STOP aaa111$')" 1
+  rm -f "$STUB_DIR/slowps"
+else
+  echo "SKIP  stty tostop: script(1) with a pty is not available here"
+fi
 # R20-S4: a call that a signal ended (exit 130) is made again and is not one of the three tries.
 reset_live; rm -f "$STUB_DIR/signals3"
 STUB_FAIL=signals3 run_with_mode loopback
