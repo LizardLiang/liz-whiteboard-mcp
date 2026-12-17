@@ -46,7 +46,8 @@ services:
       # deploy/Caddyfile overwrites the header with the client address, so it
       # holds exactly one entry. A request from any other peer, such as a LAN
       # client that reaches a published app port, is keyed by its own address
-      # whatever header it sends. The app refuses a TRUST_PROXY hop count.      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-${STACK_PROXY_IP:-10.89.0.254}}
+      # whatever header it sends. The app refuses a TRUST_PROXY hop count.
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-${STACK_PROXY_IP:-10.89.0.254}}
       TRUSTED_PROXY_ALLOW_RANGES: ${TRUSTED_PROXY_ALLOW_RANGES:-}
       # The gateway of the stack network, the address a request to a published
       # port arrives from. The app refuses to start when TRUSTED_PROXY_IPS

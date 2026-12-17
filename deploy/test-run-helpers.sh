@@ -1233,6 +1233,12 @@ unset -f dk
 . ./edge-probe.sh
 rm -f "$STUB_DIR/live.txt" "$STUB_DIR/nets.txt"
 
+echo "== the real docker-compose.yml hands TRUSTED_PROXY_IPS to the app"
+if [ -f ../docker-compose.yml ]; then
+  eq "a TRUSTED_PROXY_IPS key at the app's indent exists (not swallowed by a comment)" "$(grep -c '^      TRUSTED_PROXY_IPS: ' ../docker-compose.yml)" 1
+else
+  echo "SKIP  docker-compose.yml is not beside deploy/"
+fi
 echo "== R22: the supervisor (its own session, a log, a status file)"
 STATE="$RUN_DIR/deploy/.run"
 wait_for_file() { for _ in $(seq 1 100); do [ -s "$1" ] && return 0; sleep 0.1; done; return 1; } # <file>

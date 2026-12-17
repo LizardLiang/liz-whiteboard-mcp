@@ -19,7 +19,8 @@ supervisor_running() {
   { read -r pid <"$STATE_DIR/supervisor.pid"; } 2>/dev/null
   [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
   cmd="$(ps -o args= -p "$pid" 2>/dev/null)" || cmd=""
-  [[ "$cmd" == *run-supervisor.sh* ]] || return 1
+  # A ps that cannot say (no -o args) leaves the pid file to decide.
+  [[ -z "$cmd" || "$cmd" == *run-supervisor.sh* ]] || return 1
   SUPERVISOR_PID="$pid"
 }
 if [[ "${1:-}" == "--stop" && "$#" -eq 1 ]]; then
@@ -33,7 +34,7 @@ if [[ "${1:-}" == "--stop" && "$#" -eq 1 ]]; then
     if ! supervisor_running; then
       word=""; code=""
       for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        { read -r word code <"$STATE_DIR/status"; } 2>/dev/null
+        { read -r word code <"$STATE_DIR/status"; } 2>/dev/null || true
         [[ "$word" != "done" ]] || break
         sleep 0.1
       done
@@ -164,7 +165,9 @@ PROBE_SKIP="$(probe_skip_reason "$PUBLIC_URL")"
 UP_ARGS=("$@")
 # The supervisor reads what compose resolved, so it judges the very config this
 # script judged above.
-mkdir -p -m 700 "$STATE_DIR"
+umask 077
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR" 2>/dev/null || true
 printf '%s\n' "$STACK_CONFIG" >"$STATE_DIR/config.yml"
 PROBE_URL=""
 if [[ -n "$PROBE_SKIP" ]]; then
@@ -258,7 +261,7 @@ for mechanism in "${mechanisms[@]}"; do
   start_supervisor "$mechanism"
   # `running` is written once the supervisor has its handlers.
   word=""
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 300); do
     { read -r word _ <"$STATUS"; } 2>/dev/null
     [[ "$word" != "running" && "$word" != "done" ]] || break
     kill -0 "$SUP_PID" 2>/dev/null || break
