@@ -28,7 +28,7 @@ run_stub() { # [VAR=value ...] -- <command...>
   [ "${BASHPID:-$$}" != "$$" ] || { echo "run_stub must run in a subshell" >&2; return 2; }
   while [ "$#" -gt 0 ] && [ "$1" != -- ]; do assignments+=("$1"); shift; done
   shift
-  cd "$RUN_DIR" && exec env PATH="$STUB_DIR:$PATH" ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" ${assignments[@]+"${assignments[@]}"} "$@"
+  cd "$RUN_DIR" && exec env PATH="$STUB_DIR:$PATH" ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" STUB_APP_CTX="${RUN_ROOT:-/nonexistent}/liz-whiteboard" ${assignments[@]+"${assignments[@]}"} "$@"
 }
 
 # run.sh through run_stub, polling every second (the words before `--` are
@@ -481,7 +481,7 @@ make_run_dir() {
   printf 'stage_key_file() { :; }\n' >"$RUN_ROOT/liz-whiteboard/entrypoint.sh"
   cp "$PWD/../docker-compose.yml" "$RUN_DIR/docker-compose.yml"
   cp "$PWD/run.sh" "$PWD/run-supervisor.sh" "$PWD/run-state.sh" "$PWD/stack-config.sh" "$PWD/edge-probe.sh" "$RUN_DIR/deploy/"
-  : >"$RUN_DIR/deploy/oauth-private.pem"
+  printf '%s\n' '-----BEGIN PRIVATE KEY-----' 'dGVzdA==' '-----END PRIVATE KEY-----' >"$RUN_DIR/deploy/oauth-private.pem"
   (umask 077 && printf '%064d\n' 0 >"$RUN_DIR/deploy/oauth-refresh.key")
   printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"
 }
@@ -521,6 +521,8 @@ services:
   app:
     environment:
       TRUSTED_PROXY_IPS: 10.89.0.254
+    build:
+      context: @APPCTX@
   web:
     image: x
   db:
@@ -559,6 +561,8 @@ D="$STUB_DIR"
 if [ -n "$STUB_DOCKER_TAKES_SIGNALS" ] && [ -z "$STUB_REEXEC" ]; then
   STUB_REEXEC=1 exec perl -e '$SIG{INT} = "DEFAULT"; $SIG{TERM} = "DEFAULT"; exec "/bin/sh", @ARGV' "$0" "$@"
 fi
+# The app service builds from STUB_APP_CTX (the resolved config names it, as compose does).
+ymlcat() { sed "s|@APPCTX@|${STUB_APP_CTX:-/nonexistent}|"; }
 setfield() { # <id> <field number> <value>
   awk -v id="$1" -v n="$2" -v v="$3" '$1 == id { $n = v } { print }' "$D/live.txt" >"$D/live.tmp" && mv "$D/live.tmp" "$D/live.txt"
 }
@@ -566,10 +570,10 @@ case "$*" in
   "compose --profile * config --no-env-resolution")
     case "$STUB_MODE" in
       lanproxy) printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n  lanproxy:\n    profiles:\n      - lan\n    ports:\n      - mode: ingress\n        target: 8080\n        published: "4945"\n  prof:\n    profiles:\n      - other\n    image: x\n' ;;
-      loopback|probe|pinned|macvlan|routed|natok|folded|foldedok) cat "$D/$STUB_MODE.yml" ;;
-      badproxy) sed 's|TRUSTED_PROXY_IPS: 10.89.0.254|TRUSTED_PROXY_IPS: 10.99.0.5|' "$D/loopback.yml" ;;
-      stray-*) sed "s|TRUSTED_PROXY_IPS: 10.89.0.254|TRUSTED_PROXY_IPS: ${STUB_MODE#stray-}|" "$D/loopback.yml" ;;
-      noproxy) grep -v TRUSTED_PROXY_IPS "$D/loopback.yml" ;;
+      loopback|probe|pinned|macvlan|routed|natok|folded|foldedok) ymlcat <"$D/$STUB_MODE.yml" ;;
+      badproxy) sed 's|TRUSTED_PROXY_IPS: 10.89.0.254|TRUSTED_PROXY_IPS: 10.99.0.5|' "$D/loopback.yml" | ymlcat ;;
+      stray-*) sed "s|TRUSTED_PROXY_IPS: 10.89.0.254|TRUSTED_PROXY_IPS: ${STUB_MODE#stray-}|" "$D/loopback.yml" | ymlcat ;;
+      noproxy) grep -v TRUSTED_PROXY_IPS "$D/loopback.yml" | ymlcat ;;
       hostnet) printf 'name: p\nservices:\n  web:\n    network_mode: host\n    image: x\n' ;;
       containernet) printf 'name: p\nservices:\n  web:\n    network_mode: "container:other"\n    image: x\n' ;;
       servicenet) printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n  side:\n    network_mode: service:web\n    image: x\n' ;;
@@ -590,9 +594,16 @@ case "$*" in
     printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n'
     ;;
   "compose up"*)
+    # An `up` that ignores SIGTERM ignores it from its first statement; the tests that use it
+    # make the offender appear (STUB_UP_LATE) only after this line, so no TERM can come sooner.
+    [ -z "$STUB_UP_IGNORES_TERM" ] || trap '' TERM
     echo "UP-RAN $*" >>"$STUB_UP_LOG"
     echo $$ >"$D/up.pid"
     echo "stub: compose up is running"
+    # The web container moves to 0.0.0.0 STUB_UP_LATE seconds after up starts (only the poll can see it in time).
+    if [ -n "$STUB_UP_LATE" ]; then
+      ( sleep "$STUB_UP_LATE"; awk '{ sub(/127\.0\.0\.1\|4944/, "0.0.0.0|4944"); print }' "$D/live.txt" >"$D/live.late" && mv "$D/live.late" "$D/live.txt" ) &
+    fi
     # An `up` whose CLI ignores SIGTERM (it does not pass it on, as with stdout on a terminal) and whose compose plugin is a child: only a signal to the child ends it.
     if [ -n "$STUB_UP_PLUGIN" ]; then
       sleep 30 &
@@ -603,7 +614,6 @@ case "$*" in
     fi
     # An `up` that ignores SIGTERM: only SIGKILL ends it.
     if [ -n "$STUB_UP_IGNORES_TERM" ]; then
-      trap '' TERM
       exec >/dev/null 2>&1 # a killed run.sh must not leave its caller waiting on this pipe
       while :; do sleep 1; done
     fi
@@ -615,10 +625,6 @@ case "$*" in
         sleep 0.1
         n=$((n + 1))
       done
-    fi
-    # The web container moves to 0.0.0.0 STUB_UP_LATE seconds after up starts (only the poll can see it in time).
-    if [ -n "$STUB_UP_LATE" ]; then
-      ( sleep "$STUB_UP_LATE"; awk '{ sub(/127\.0\.0\.1\|4944/, "0.0.0.0|4944"); print }' "$D/live.txt" >"$D/live.late" && mv "$D/live.late" "$D/live.txt" ) &
     fi
     # An `up` that ends after STUB_DETACHED_SECS leaving the web container on 0.0.0.0, and makes `ps` slow from then on.
     if [ -n "$STUB_UP_FINAL" ]; then
@@ -1100,9 +1106,12 @@ for sig in TERM HUP; do
 done
 rm -f "$STUB_DIR/slowps"
 # R19-7: an `up` that ignores SIGTERM is killed after RUN_UP_STOP_WAIT seconds, and the offender is stopped.
-set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; : >"$STUB_UP_LOG"
+# The offender appears one second after up started (STUB_UP_LATE), when the stub already ignores
+# TERM: the TERM that ends the poll cannot reach it before its trap is set (R26-P3: it did,
+# 3 runs in 60, and the stub died at once instead of ignoring the signal).
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"; : >"$STUB_UP_LOG"
 SECONDS=0
-out="$(run_sup_timeout 30 STUB_MODE=loopback STUB_UP_IGNORES_TERM=1 RUN_UP_STOP_WAIT=2 -- -d 2>&1)"; rc=$?
+out="$(run_sup_timeout 30 STUB_MODE=loopback STUB_UP_IGNORES_TERM=1 STUB_UP_LATE=1 RUN_UP_STOP_WAIT=2 -- -d 2>&1)"; rc=$?
 eq "an up that ignores SIGTERM: run.sh exits 1 (not a timeout)" "$rc" 1
 eq "after about RUN_UP_STOP_WAIT seconds (SECONDS counts whole clock seconds), not never" "$([ "$SECONDS" -ge 1 ] && [ "$SECONDS" -lt 15 ] && echo yes || echo "no ($SECONDS s)")" yes
 eq "and the offender is stopped" "$(log_count '^STOP aaa111$')" 1
@@ -1649,8 +1658,8 @@ if [ "$(id -u)" = 0 ]; then
   reset_live
   run_attached loopback
   eq "as root: a key owned by another uid is handed to root, never to uid 1000 (R25-S1)" "$(path_owner_mode "$RUN_DIR/deploy/oauth-private.pem" | awk '{print $1}')$(path_owner_mode "$RUN_DIR/deploy/oauth-refresh.key" | awk '{print $1}')" 00
-  case "$out" in *"oauth-private.pem was owned by uid 65534: made root-owned"*) r=says ;; *) r="[$out]" ;; esac
-  eq "and says so" "$r" says
+  case "$out" in *"oauth-private.pem was owned by uid 65534: now owned by root"*) r=says ;; *) r="[$out]" ;; esac
+  eq "and says so, after reading the owner back" "$r" says
   printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"; chown 65534 "$RUN_DIR/.env"
   reset_live
   run_attached loopback
@@ -1662,26 +1671,27 @@ if [ "$(id -u)" = 0 ]; then
 else
   echo "SKIP  key owners under root: needs root to make a foreign-owned file"
 fi
-# Judged by a caller who is not root: the owner test uses a stat stand-in for the uid.
+# Judged by a caller who is not root: the owner test uses a stat stand-in for the uid
+# (a directory owned by uid 1000, the caller; the file by another user).
 r="$(
   d="$(mktemp -d)"; printf 'k\n' >"$d/k"; chmod 600 "$d/k"
-  path_owner_mode() { echo "65534 600"; }
+  path_owner_mode() { if [ "$1" = "$d" ]; then echo "1000 755"; else echo "65534 600"; fi; }
   id() { if [ "${1:-}" = -u ]; then echo 1000; else command id "$@"; fi; }
   secret_file_check "$d/k" 2>&1
   echo "rc=$?"
   rm -rf "$d"
 )"
-case "$r" in *"is owned by uid 65534, not by you (1000) or root"*"chown root:root"*"rc=1") r=refused-with-hint ;; *) r="[$r]" ;; esac
-eq "as another user: a key owned by neither the caller nor root is refused with the chown to run" "$r" refused-with-hint
+case "$r" in *"is owned by uid 65534, not by you (1000), root or the owner of its directory"*"sudo chown 1000 "*"rc=1") r=refused-with-hint ;; *) r="[$r]" ;; esac
+eq "as another user: a key owned by neither the caller, root nor the owner of its directory is refused with the chown to run" "$r" refused-with-hint
 r="$(
   d="$(mktemp -d)"; printf 'k\n' >"$d/k"; chmod 644 "$d/k"
-  path_owner_mode() { echo "0 644"; }
+  path_owner_mode() { if [ "$1" = "$d" ]; then echo "1000 755"; else echo "0 644"; fi; }
   id() { if [ "${1:-}" = -u ]; then echo 1000; else command id "$@"; fi; }
   secret_file_check "$d/k" 2>&1
   echo "rc=$?"
   rm -rf "$d"
 )"
-case "$r" in *"is owned by root and has mode 644"*"sudo chmod 600"*"rc=1") r=refused-with-hint ;; *) r="[$r]" ;; esac
+case "$r" in *"is owned by uid 0 and has mode 644"*"sudo chown 1000 "*"chmod 600"*"rc=1") r=refused-with-hint ;; *) r="[$r]" ;; esac
 eq "as another user: a root-owned loose key is refused with the chmod to run (it cannot be changed)" "$r" refused-with-hint
 chmod 644 "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/deploy/oauth-refresh.key"
 reset_live
@@ -1712,6 +1722,165 @@ case "$out" in *"oauth-private.pem is a directory"*"plain docker compose up"*"rm
 eq "a directory where the signing key belongs (plain docker compose up) is named with its fix (exit $rc)" "$r$rc" says-why1
 rmdir "$RUN_DIR/deploy/oauth-private.pem"; mv "$RUN_DIR/key.pem.bak" "$RUN_DIR/deploy/oauth-private.pem"
 
+echo "== R26: an owner or mode is read back after it is set, a secret is written whole, the app checkout is read from the resolved config [R26-S1 R26-1 R26-2 R26-4 R26-P1 R26-P2 R26-P4 R26-P5]"
+owner_of() { path_owner_mode "$1" | awk '{print $1}'; } # <path>
+if [ "$(id -u)" = 0 ]; then
+  # R26-S1: chown that changes nothing (drvfs mounted with uid=1000): never reported as done.
+  chown 65534 "$RUN_DIR/deploy/oauth-refresh.key"
+  printf '#!/bin/sh\nexit 0\n' >"$STUB_DIR/chown"; chmod +x "$STUB_DIR/chown"
+  reset_live
+  out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+  case "$out" in *"oauth-refresh.key is owned by uid 65534 and chown to root did not take"*"does not keep a file's owner"*) r=refused ;; *) r="[$out]" ;; esac
+  eq "as root: a foreign-owned key whose chown changes nothing is refused with the reason (exit $rc)" "$r$rc" refused1
+  case "$out" in *"now owned by root"* | *"made root-owned"*) r=claims-it ;; *) r=silent ;; esac
+  eq "and the run never says the file is root-owned" "$r" silent
+  rm -f "$STUB_DIR/chown"
+  chown 0 "$RUN_DIR/deploy/oauth-refresh.key"
+  # R26-1: the owner of the directory is an acceptable owner of the file; R25-S1 (a key of uid 1000 in a
+  # root-owned deploy/) stays closed, see "as root: a key owned by another uid is handed to root".
+  chown 65534 "$RUN_DIR/deploy" "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/deploy/oauth-refresh.key" "$RUN_DIR" "$RUN_DIR/.env"
+  reset_live
+  run_attached loopback
+  eq "as root: keys and .env owned by the owner of their directory keep that owner (exit $rc)" "$rc$(owner_of "$RUN_DIR/deploy/oauth-private.pem")$(owner_of "$RUN_DIR/deploy/oauth-refresh.key")$(owner_of "$RUN_DIR/.env")" 0655346553465534
+  chown 0 "$RUN_DIR" "$RUN_DIR/deploy" "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/deploy/oauth-refresh.key" "$RUN_DIR/.env"
+  # An appended .env keeps its owner and group (the append needs openssl for the new secret).
+  if command -v openssl >/dev/null 2>&1; then
+    chown 65534:65533 "$RUN_DIR/.env" "$RUN_DIR"
+    printf 'OTHER=3\n' >"$RUN_DIR/.env"
+    reset_live
+    run_attached loopback
+    eq "as root: an .env appended to keeps its owner and group (exit $rc)" "$rc$(stat -c '%u:%g' "$RUN_DIR/.env")" 065534:65533
+    chown 0:0 "$RUN_DIR" "$RUN_DIR/.env"
+    printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"
+  else
+    chown 0:0 "$RUN_DIR" "$RUN_DIR/.env"
+    echo "SKIP  an .env appended to keeps its owner and group: openssl is not installed"
+  fi
+else
+  echo "SKIP  owners under root (R26-S1, R26-1): needs root to make a foreign-owned file"
+  chmod 000 "$RUN_DIR/deploy/oauth-refresh.key"
+  reset_live
+  out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+  case "$out" in *"oauth-refresh.key is not readable by you"*"sudo chown"*) r=says ;; *) r="[$out]" ;; esac
+  eq "a key you cannot read is named before its length is judged (exit $rc)" "$r$rc" says1
+  chmod 600 "$RUN_DIR/deploy/oauth-refresh.key"
+fi
+# The probe also reads the owner: a new file made by this user must be this user's.
+r="$(
+  d="$(mktemp -d)"
+  path_owner_mode() { echo "1000 600"; }
+  id() { if [ "${1:-}" = -u ]; then echo 0; else command id "$@"; fi; }
+  secret_fs_probe "$d" 2>&1
+  echo "rc=$? left=$(ls -A "$d" | wc -l | tr -d ' ')"
+  rm -rf "$d"
+)"
+case "$r" in *"does not keep a file's owner"*"owned by uid 1000"*"Nothing was written"*"rc=1 left=0") r=refused ;; *) r="[$r]" ;; esac
+eq "a file system that gives a new file another owner than this user (drvfs uid=1000, as root) fails the probe" "$r" refused
+r="$(
+  d="$(mktemp -d)"
+  secret_fs_probe "$d" 2>&1
+  echo "rc=$?"
+  rm -rf "$d"
+)"
+eq "and a normal directory passes it" "$r" "rc=0"
+# R26-P1: a write that fails or is cut short leaves nothing, and does not touch the old file.
+r="$(
+  d="$(mktemp -d)"
+  (ulimit -f 1; trap '' XFSZ; secret_file_write "$d/k" "$(head -c 3000 /dev/zero | tr '\0' a)" 2>&1; echo "rc=$?")
+  echo "left=$(ls -A "$d" | wc -l | tr -d ' ')"
+  rm -rf "$d"
+)"
+case "$r" in *"cannot write"*"nothing was changed"*"rc=1"*"left=0") r=refused ;; *) r="[$r]" ;; esac
+eq "a new secret that cannot be written whole (file size limit) leaves no file and no temporary file" "$r" refused
+r="$(
+  d="$(mktemp -d)"
+  printf 'A=1\n' >"$d/e"; chmod 600 "$d/e"
+  (ulimit -f 1; trap '' XFSZ; secret_file_write "$d/e" "$(head -c 3000 /dev/zero | tr '\0' a)" append 2>&1; echo "rc=$?")
+  echo "kept=$(cat "$d/e") left=$(ls -A "$d" | wc -l | tr -d ' ')"
+  rm -rf "$d"
+)"
+case "$r" in *"rc=1"*"kept=A=1 left=1") r=untouched ;; *) r="[$r]" ;; esac
+eq "an append that cannot be written whole leaves the old file as it was" "$r" untouched
+r="$(
+  d="$(mktemp -d)"
+  secret_file_write "$d/k" x apend 2>&1; echo "rc=$?"
+  ls -A "$d" | wc -l | tr -d ' '
+  rm -rf "$d"
+)"
+case "$r" in *"unknown mode 'apend'"*"rc=1"*0) r=refused ;; *) r="[$r]" ;; esac
+eq "an unknown write mode is refused, not taken for new [R26-4]" "$r" refused
+r="$(
+  d="$(mktemp -d)"
+  secret_file_write "$d/k" "" 2>&1; echo "rc=$?"
+  ls -A "$d" | wc -l | tr -d ' '
+  rm -rf "$d"
+)"
+case "$r" in *"nothing to write"*"rc=1"*0) r=refused ;; *) r="[$r]" ;; esac
+eq "an empty secret is never written" "$r" refused
+# An empty existing key is refused, not accepted.
+for kf in oauth-private.pem oauth-refresh.key; do
+  cp "$RUN_DIR/deploy/$kf" "$RUN_DIR/keep.bak"
+  : >"$RUN_DIR/deploy/$kf"; chmod 600 "$RUN_DIR/deploy/$kf"
+  reset_live
+  out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+  case "$out" in *"$kf is empty"*"remove it to make a new one"*) r=refused ;; *) r="[$out]" ;; esac
+  eq "an empty $kf is refused, not accepted (exit $rc)" "$r$rc" refused1
+  cp "$RUN_DIR/keep.bak" "$RUN_DIR/deploy/$kf"; chmod 600 "$RUN_DIR/deploy/$kf"; rm -f "$RUN_DIR/keep.bak"
+done
+# R26-P4: no secret goes through an existing entry (a FIFO, or a link to one).
+r="$(
+  d="$(mktemp -d)"
+  mkfifo "$d/f"; ln -s "$d/f" "$d/l"
+  timeout 5 cat "$d/f" >"$d/got" 2>/dev/null &
+  rd=$!
+  sleep 0.3
+  secret_file_write "$d/f" topsecret new >/dev/null 2>&1; a=$?
+  secret_file_write "$d/l" topsecret replace >/dev/null 2>&1; b=$?
+  kill "$rd" 2>/dev/null; wait "$rd" 2>/dev/null
+  echo "new=$a replace=$b got=$(wc -c <"$d/got" | tr -d ' ') link=$([ -L "$d/l" ] && echo link || echo file) fifo=$([ -p "$d/f" ] && echo fifo || echo other)"
+  rm -rf "$d"
+)"
+eq "a FIFO is refused for new, and a link to one is replaced by a file: nothing reaches the FIFO" "$r" "new=1 replace=0 got=0 link=file fifo=fifo"
+# R26-P5: an exported or indented MCP_CLIENT_SECRET is the operator's, not a missing one.
+for line in 'export MCP_CLIENT_SECRET=mine' '  MCP_CLIENT_SECRET=mine' 'export   MCP_CLIENT_SECRET=mine'; do
+  printf '%s\n' "$line" >"$RUN_DIR/.env"; chmod 600 "$RUN_DIR/.env"
+  reset_live
+  out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=4 2>&1)"; rc=$?
+  eq "'$line' is found: no second MCP_CLIENT_SECRET is added (exit $rc)" "$(grep -c 'MCP_CLIENT_SECRET=' "$RUN_DIR/.env")" 1
+done
+printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"; chmod 600 "$RUN_DIR/.env"
+# R26-2: the app checkout comes from the resolved config (override files, COMPOSE_FILE, quoting, CRLF).
+mkdir -p "$RUN_ROOT/old"
+printf '#!/bin/sh\nexec bun run serve\n' >"$RUN_ROOT/old/entrypoint.sh"
+for variant in plain quoted single crlf; do
+  case "$variant" in
+    plain) ctx="$RUN_ROOT/old" ;;
+    quoted) ctx="\"$RUN_ROOT/old\"" ;;
+    single) ctx="'$RUN_ROOT/old'" ;;
+    crlf) ctx="$RUN_ROOT/old"$'\r' ;;
+  esac
+  : >"$STUB_UP_LOG"
+  out="$(run_sup STUB_MODE=loopback STUB_APP_CTX="$ctx" 2>&1)"; rc=$?
+  case "$out" in *"would build from $RUN_ROOT/old"*"cannot stage the key files"*) r=refused ;; *) r="[$out]" ;; esac
+  eq "the app context named by the resolved config ($variant) is the one judged: an old checkout there is refused (exit $rc)" "$r$rc" refused1
+  eq "before up runs ($variant)" "$(cat "$STUB_UP_LOG")" ""
+done
+printf '# stage_key_file() was here\nexec bun run serve\n' >"$RUN_ROOT/old/entrypoint.sh"
+out="$(run_sup STUB_MODE=loopback STUB_APP_CTX="$RUN_ROOT/old" 2>&1)"; rc=$?
+eq "stage_key_file in a comment is not the function (exit $rc)" "$rc" 1
+printf 'stage_key_file() {\n  :\n}\n' >"$RUN_ROOT/old/entrypoint.sh"
+out="$(run_sup STUB_MODE=loopback STUB_APP_CTX="$RUN_ROOT/old" STUB_UP_SECS=2 2>&1)"; rc=$?
+eq "and the function at the start of a line is (exit $rc)" "$rc" 0
+rm -rf "$RUN_ROOT/old"
+# R26-P2: a config.yml that cannot be written is not left, and no temporary file is.
+real_ln="$(command -v ln)"
+printf '#!/bin/sh\ncase "$*" in *config.yml*) exit 1 ;; esac\nexec %s "$@"\n' "$real_ln" >"$STUB_DIR/ln"; chmod +x "$STUB_DIR/ln"
+reset_live
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+rm -f "$STUB_DIR/ln"
+case "$out" in *"cannot write"*"config.yml"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a config.yml that cannot be put in place stops the run (exit $rc)" "$r$rc" refused1
+eq "and neither it nor a temporary file is left" "$(ls -A "$STATE" | grep -cE '^config\.yml$|secret-new')" 0
 echo "== R24: config.yml does not outlive a run.sh that never started a supervisor [R24-10]"
 rm -f "$STATE/supervisor.log"; mkdir "$STATE/supervisor.log"
 reset_live

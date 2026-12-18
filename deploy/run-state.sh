@@ -125,28 +125,62 @@ fresh_file() { # <file>
 }
 
 # Files that hold a secret (the two key files, .env, the run's config.yml): every
-# one is written and judged by the four functions below, nowhere else.
-#   secret_fs_probe      the file system keeps a mode of 600 (drvfs does not);
-#   secret_file_check    an existing file is owned by this user or root, mode 600;
-#   secret_file_write    a new file, created private (umask 077, noclobber);
+# one is written and judged by the functions below, and whatever they change (an
+# owner, a mode) is read back afterwards: a file that is not private then is
+# refused. A repair is never reported from the exit code of chown or chmod.
+#   secret_fs_probe        the file system keeps a new file's mode and owner
+#                          (drvfs does not, with or without a uid= mount option);
+#   secret_file_check      an existing file is private, and readable by this user;
+#   secret_file_write      a new file: written whole in a temporary file in the
+#                          same directory, checked, then linked into place;
 #   secret_file_provision  a file that exists, or is generated and written.
 
-# 0 when <dir> keeps a mode of 600 on a file: an empty file is made there with a
-# mode of 666, set to 600 and read back, and removed. A file system that ignores
-# chmod (a Windows drive mounted in WSL, drvfs) shows every file as 0777; run
-# before anything secret is generated, so nothing is left behind. A host that
-# cannot say a file's mode is not judged.
+# The directory <path> is in.
+secret_file_dir() { # <path>
+  local d="${1%/*}"
+  [ "$d" != "$1" ] || d=.
+  [ -n "$d" ] || d=/
+  echo "$d"
+}
+
+# The group of <path>, or nothing.
+path_group() { # <path>
+  local out
+  if out="$(stat -c '%g' -- "$1" 2>/dev/null)" && [[ "$out" =~ ^[0-9]+$ ]]; then
+    echo "$out"
+  elif out="$(stat -f '%g' -- "$1" 2>/dev/null)" && [[ "$out" =~ ^[0-9]+$ ]]; then
+    echo "$out"
+  fi
+}
+
+# 0 when a secret file owned by <uid> is acceptable: this user (<me>), root, or the
+# owner of the file's directory (<dir owner>, may be empty), who can replace the
+# file or run.sh whatever its owner is.
+secret_owner_ok() { # <uid> <me> <dir owner>
+  [ "$1" = "$2" ] || [ "$1" = 0 ] || { [ -n "$3" ] && [ "$1" = "$3" ]; }
+}
+
+# 0 when <dir> keeps a mode of 600 and the owner on a file: an empty file is made
+# there with a mode of 666, set to 600 and read back, and removed. A file system
+# that ignores chmod (a Windows drive mounted in WSL, drvfs) shows every file as
+# 0777, or as 0700 owned by the mount's uid= whoever made it (umask=077): neither
+# can hold a secret. Run before anything secret is generated, so nothing is left
+# behind. A host that cannot say a file's mode is not judged.
 secret_fs_probe() { # <dir>
-  local probe="$1/.secret-probe.$$.$RANDOM" om mode rc=0
+  local probe="$1/.secret-probe.$$.$RANDOM" om mode uid me rc=0
   if ! (umask 000 && set -C && : >"$probe") 2>/dev/null; then
     echo "[run] ERROR: cannot create a file in $1 (is it writable by you?)" >&2
     return 1
   fi
   chmod 600 "$probe" 2>/dev/null || true
   if om="$(path_owner_mode "$probe")"; then
-    mode="${om#* }"
+    read -r uid mode <<<"$om"
+    me="$(id -u)"
     if (( (8#$mode & 8#077) != 0 )); then
       echo "[run] ERROR: $1 does not keep a file's mode (a new file shows mode $mode after chmod 600): on a Windows drive mounted in WSL (drvfs) every file looks world-readable; keep this repository on the Linux file system. Nothing was written" >&2
+      rc=1
+    elif [ "$uid" != "$me" ]; then
+      echo "[run] ERROR: $1 does not keep a file's owner (a new file made by you, uid $me, is owned by uid $uid): on a Windows drive mounted in WSL (drvfs, uid= option) the owner of every file is the mount's, and that user can read what you write; keep this repository on the Linux file system. Nothing was written" >&2
       rc=1
     fi
   fi
@@ -154,85 +188,141 @@ secret_fs_probe() { # <dir>
   return "$rc"
 }
 
-# 0 when the existing secret file <path> is private: owned by this user or root,
-# not a link, mode 600 (no group or other bit). A foreign owner is handed to root
-# when this user is root (never to a fixed uid: rootless Docker and Podman map
-# uids), else refused; a mode looser than 600 is set to 600 with a notice when this
-# user can. A host that cannot say owner and mode is not judged.
+# 0 when the existing secret file <path> is private and this user can read it:
+# not a link, owned by this user, root or the owner of its directory, no group or
+# other mode bit. A foreign owner is handed to root when this user is root (never
+# to a fixed uid: rootless Docker and Podman map uids), else refused; a mode looser
+# than 600 is set to 600 when this user can. Owner and mode are then read again:
+# a chown or chmod that did nothing (drvfs) is refused, never reported as done. A
+# host that cannot say owner and mode is not judged.
 secret_file_check() { # <path>
-  local f="$1" me om uid mode
+  local f="$1" me dir dom downer="" om uid mode uid0 mode0
   me="$(id -u)"
   if [ -L "$f" ] || [ ! -f "$f" ]; then
     echo "[run] ERROR: $f is a link or not a file: replace it with the real file" >&2
     return 1
   fi
   om="$(path_owner_mode "$f")" || return 0
-  read -r uid mode <<<"$om"
-  if [ "$uid" != "$me" ] && [ "$uid" != 0 ]; then
-    if [ "$me" = 0 ] && chown -h 0 -- "$f" 2>/dev/null; then
-      echo "[run] NOTICE: $f was owned by uid $uid: made root-owned" >&2
-      uid=0
-    else
-      echo "[run] ERROR: $f is owned by uid $uid, not by you ($me) or root, so that user can read the secret in it: run as root to hand it back, or: sudo chown root:root $f (or chown $me $f)" >&2
+  read -r uid0 mode0 <<<"$om"
+  dir="$(secret_file_dir "$f")"
+  if dom="$(path_owner_mode "$dir")"; then downer="${dom%% *}"; fi
+  if ! secret_owner_ok "$uid0" "$me" "$downer"; then
+    if [ "$me" != 0 ]; then
+      echo "[run] ERROR: $f is owned by uid $uid0, not by you ($me), root or the owner of its directory, so that user can read the secret in it: run as root, or: sudo chown $me $f" >&2
       return 1
     fi
+    chown -h 0 -- "$f" 2>/dev/null || true
+  fi
+  if (( (8#$mode0 & 8#077) != 0 )); then
+    chmod 600 -- "$f" 2>/dev/null || true
+  fi
+  om="$(path_owner_mode "$f")" || return 0
+  read -r uid mode <<<"$om"
+  if ! secret_owner_ok "$uid" "$me" "$downer"; then
+    echo "[run] ERROR: $f is owned by uid $uid and chown to root did not take: this file system does not keep a file's owner (a Windows drive mounted in WSL, drvfs): keep this repository on the Linux file system" >&2
+    return 1
   fi
   if (( (8#$mode & 8#077) != 0 )); then
     if [ "$uid" = "$me" ] || [ "$me" = 0 ]; then
-      chmod 600 -- "$f" 2>/dev/null || true
-      om="$(path_owner_mode "$f")" || return 0
-      if (( (8#${om#* } & 8#077) != 0 )); then
-        echo "[run] ERROR: $f has mode ${om#* } and chmod 600 did not take: on a Windows drive mounted in WSL (drvfs) every file looks world-readable; keep this repository on the Linux file system. Elsewhere, run: chmod 600 $f" >&2
-        return 1
-      fi
-      echo "[run] NOTICE: $f had mode $mode, readable by other users: made it 600" >&2
+      echo "[run] ERROR: $f has mode $mode and chmod 600 did not take: on a Windows drive mounted in WSL (drvfs) every file looks world-readable; keep this repository on the Linux file system. Elsewhere, run: chmod 600 $f" >&2
     else
-      echo "[run] ERROR: $f is owned by root and has mode $mode, so other users can read it: run: sudo chmod 600 $f" >&2
-      return 1
+      echo "[run] ERROR: $f is owned by uid $uid and has mode $mode, so other users can read it: run as root, or: sudo chown $me $f && chmod 600 $f" >&2
     fi
+    return 1
   fi
+  if [ "$me" != 0 ] && [ ! -r "$f" ]; then
+    echo "[run] ERROR: $f is not readable by you ($me): run as root, or: sudo chown $me $f" >&2
+    return 1
+  fi
+  if [ "$uid0" != "$uid" ]; then echo "[run] NOTICE: $f was owned by uid $uid0: now owned by root" >&2; fi
+  if (( (8#$mode0 & 8#077) != 0 )); then echo "[run] NOTICE: $f had mode $mode0, readable by other users: made it 600" >&2; fi
   return 0
 }
 
 # Writes <text> and a line break to the secret file <path>, after the file system
-# is probed (secret_fs_probe, in <path>'s directory). Created under umask 077 with
-# noclobber, so never through an entry already there. <how>: new (default; an
-# existing entry is an error), replace (the entry is removed first, never
-# followed) or append (an existing file is judged, secret_file_check, then added to).
+# is probed (secret_fs_probe, in <path>'s directory). The content is written whole
+# to a private temporary file in the same directory (never through an existing
+# entry), its size is checked, and it is put in place at once, so a failed write
+# leaves no partial file. <how>: new (default; an existing entry is an error: the
+# file is linked in, which never follows a link and never replaces), replace (the
+# entry is removed first, never followed) or append (an existing file is judged,
+# secret_file_check, and replaced by itself plus the text, with its owner).
 secret_file_write() { # <path> <text> [new | replace | append]
-  local f="$1" dir="${1%/*}"
-  [ "$dir" != "$f" ] || dir=.
-  [ -n "$dir" ] || dir=/
-  if [ "${3:-new}" = append ] && { [ -e "$f" ] || [ -L "$f" ]; }; then
-    secret_file_check "$f" || return 1
-    # A last line with no line break must not take the new line onto itself.
-    if [ -s "$f" ] && [ -n "$(tail -c 1 "$f" 2>/dev/null)" ]; then printf '\n' >>"$f" 2>/dev/null; fi
-    printf '%s\n' "$2" >>"$f" 2>/dev/null || { echo "[run] ERROR: cannot write $f" >&2; return 1; }
-    return 0
+  local f="$1" how="${3:-new}" dir me tmp want="" nl=0 uid="" gid="" om
+  case "$how" in
+    new | replace | append) ;;
+    *) echo "[run] ERROR: secret_file_write: unknown mode '$how' (new, replace or append)" >&2; return 1 ;;
+  esac
+  if [ -z "$2" ]; then echo "[run] ERROR: nothing to write to $f" >&2; return 1; fi
+  dir="$(secret_file_dir "$f")"
+  me="$(id -u)"
+  if [ "$how" = append ]; then
+    if [ -e "$f" ] || [ -L "$f" ]; then
+      secret_file_check "$f" || return 1
+      if om="$(path_owner_mode "$f")"; then uid="${om%% *}"; gid="$(path_group "$f")"; fi
+    else
+      how=new
+    fi
   fi
   secret_fs_probe "$dir" || return 1
-  if [ "${3:-new}" = replace ]; then rm -f -- "$f" 2>/dev/null; fi
-  if ! (umask 077 && set -C && printf '%s\n' "$2" >"$f") 2>/dev/null; then
-    echo "[run] ERROR: cannot create $f (an entry is already there, or the directory is not writable)" >&2
+  if ! tmp="$(umask 077 && mktemp "$dir/.secret-new.XXXXXX" 2>/dev/null)" || [ -z "$tmp" ]; then
+    echo "[run] ERROR: cannot create a file in $dir (is it writable by you?)" >&2
     return 1
   fi
-  secret_file_check "$f"
+  want="$(printf '%s\n' "$2" | wc -c | tr -d ' ')"
+  if [ "$how" = append ]; then
+    # A last line with no line break must not take the new line onto itself.
+    if [ -s "$f" ] && [ -n "$(tail -c 1 "$f" 2>/dev/null)" ]; then nl=1; fi
+    want=$(( $(wc -c <"$f" | tr -d ' ') + nl + want ))
+    { cat -- "$f"; if [ "$nl" = 1 ]; then printf '\n'; fi; printf '%s\n' "$2"; } >"$tmp" 2>/dev/null
+  else
+    printf '%s\n' "$2" >"$tmp" 2>/dev/null
+  fi
+  if [ "$(wc -c <"$tmp" 2>/dev/null | tr -d ' ')" != "$want" ]; then
+    rm -f -- "$tmp"
+    echo "[run] ERROR: cannot write $f (the disk is full, or the file was cut short): nothing was changed" >&2
+    return 1
+  fi
+  if [ "$how" = append ]; then
+    if ! mv -f -- "$tmp" "$f" 2>/dev/null; then
+      rm -f -- "$tmp"
+      echo "[run] ERROR: cannot write $f: nothing was changed" >&2
+      return 1
+    fi
+    # The new file is ours; the old one's owner and group stay (the owner of the directory).
+    if [ "$me" = 0 ] && [ -n "$uid" ] && [ "$uid" != 0 ]; then chown -h "$uid:${gid:-$uid}" -- "$f" 2>/dev/null || chown -h "$uid" -- "$f" 2>/dev/null || true; fi
+  else
+    if [ "$how" = replace ]; then rm -f -- "$f" 2>/dev/null; fi
+    if [ -e "$f" ] || [ -L "$f" ] || ! ln -- "$tmp" "$f" 2>/dev/null; then
+      rm -f -- "$tmp"
+      echo "[run] ERROR: cannot create $f (an entry is already there, or the directory is not writable)" >&2
+      return 1
+    fi
+    rm -f -- "$tmp"
+  fi
+  if ! secret_file_check "$f"; then
+    [ "$how" = append ] || rm -f -- "$f"
+    return 1
+  fi
 }
 
 # Makes sure the secret file <path> exists and is private. An existing file is
-# judged (secret_file_check). A missing one is generated by <generator...> (its
-# standard output is the content; it runs only after the file system passed
-# secret_fs_probe, and an empty or failed output writes nothing) and written
-# (secret_file_write). The caller judges the content of an existing file.
+# judged (secret_file_check) and must not be empty. A missing one is generated by
+# <generator...> (its standard output is the content; it runs only after the file
+# system passed secret_fs_probe, and an empty or failed output writes nothing) and
+# written (secret_file_write). The caller judges the content of an existing file.
 secret_file_provision() { # <path> <generator command...>
-  local f="$1" dir="${1%/*}" text
+  local f="$1" text
   shift
   if [ -e "$f" ] || [ -L "$f" ]; then
-    secret_file_check "$f"
-    return
+    secret_file_check "$f" || return 1
+    if [ ! -s "$f" ]; then
+      echo "[run] ERROR: $f is empty: restore it from your backup of it, or remove it to make a new one (every MCP client then signs in again)" >&2
+      return 1
+    fi
+    return 0
   fi
-  [ "$dir" != "$f" ] || dir=.
-  secret_fs_probe "$dir" || return 1
+  secret_fs_probe "$(secret_file_dir "$f")" || return 1
   echo "[run] generating $f"
   if ! text="$("$@")" || [ -z "$text" ]; then
     echo "[run] ERROR: could not generate $f (needs a working openssl; any message from it is above)" >&2

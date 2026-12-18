@@ -75,35 +75,47 @@ refuse_key_dir() { # <path>
   fi
 }
 
-# The app image builds from a sibling checkout of liz-whiteboard (build.context in
-# docker-compose.yml). An older checkout has no key staging in its entrypoint: the
-# app would read the root-owned key files directly as an unprivileged user, fail
-# on them and be reported unhealthy only after minutes. A missing checkout is
-# left to compose.
-require_key_staging() {
+# The app image builds from a sibling checkout of liz-whiteboard (services.app.build.context
+# of the resolved compose config: override files, COMPOSE_FILE, quoting and ${VAR} are
+# already applied). An older checkout has no key staging in its entrypoint: the app would
+# read the root-owned key files directly as an unprivileged user, fail on them and be
+# reported unhealthy only after minutes. A missing checkout is left to compose.
+require_key_staging() { # <resolved compose config>
   local ctx entry
-  ctx="$(awk '/^  app:/ { a = 1; next } a && /^  [a-z]/ { a = 0 } a && /^ +context:/ { print $2; exit }' docker-compose.yml 2>/dev/null)"
-  entry="${ctx:-../liz-whiteboard}/entrypoint.sh"
+  ctx="$(awk '
+    /^services:/ { s = 1; next }
+    /^[^ ]/ { s = 0 }
+    s && /^  [^ ]/ { a = ($0 ~ /^  app:/); b = 0; next }
+    s && a && /^    [^ ]/ { b = ($0 ~ /^    build:/); next }
+    s && a && b && /^      context:/ { v = $0; sub(/^      context:[ ]*/, "", v); print v; exit }
+  ' <<<"$1" | tr -d '\r')"
+  ctx="${ctx#[\"\']}"
+  ctx="${ctx%[\"\']}"
+  [[ -n "$ctx" ]] || return 0
+  entry="$ctx/entrypoint.sh"
   if [[ ! -f "$entry" ]]; then
     echo "[run] WARNING: $entry not found: cannot check that the app image stages the key files (liz-whiteboard 6bc857c or later)" >&2
     return 0
   fi
-  if ! grep -q 'stage_key_file' "$entry"; then
-    echo "[run] ERROR: the app image would build from ${ctx:-../liz-whiteboard}, whose entrypoint.sh cannot stage the key files (it is older than liz-whiteboard 6bc857c): the app would fail to read them and report unhealthy minutes later. Update that checkout (git pull in ${ctx:-../liz-whiteboard}), then run deploy/run.sh again" >&2
+  if ! grep -q '^stage_key_file()' "$entry"; then
+    echo "[run] ERROR: the app image would build from $ctx, whose entrypoint.sh cannot stage the key files (it is older than liz-whiteboard 6bc857c): the app would fail to read them and report unhealthy minutes later. Update that checkout (git pull in $ctx), then run deploy/run.sh again" >&2
     return 1
   fi
 }
-require_key_staging || exit 1
-
 # The signing key and the refresh-token key (OAUTH_REFRESH_KEY_FILE in
 # docker-compose.yml: 32 random bytes, hex), and .env, hold secrets: each is made
 # and judged by secret_file_provision / secret_file_write (deploy/run-state.sh),
-# which keeps them private, and no file here is handed to any uid. The app image
-# reads the keys as root first and gives its unprivileged user its own copy
-# (liz-whiteboard's entrypoint.sh), so it works whoever owns the files, with
-# rootless Docker and Podman too. Keep the refresh key out of the database backup;
-# losing or changing either key signs every MCP client out (they authorize again).
-gen_signing_key() { openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048; }
+# which keeps them private. A file is owned by you, root or the owner of its
+# directory; a root run takes over one owned by anyone else (to root, never to a
+# fixed uid). The app image reads the keys as root first and gives its
+# unprivileged user its own copy (liz-whiteboard's entrypoint.sh), so it works
+# whoever owns the files, with rootless Docker and Podman too. Keep the refresh key
+# out of the database backup; losing or changing either key signs every MCP client
+# out (they authorize again).
+gen_signing_key() {
+  local k
+  k="$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048)" && [[ "$k" == *"BEGIN "*"PRIVATE KEY"* ]] && printf '%s\n' "$k"
+}
 gen_refresh_key() {
   local k
   k="$(openssl rand -hex 32)" && [[ "$k" =~ ^[0-9a-f]{64}$ ]] && echo "$k"
@@ -111,26 +123,21 @@ gen_refresh_key() {
 
 KEYFILE="deploy/oauth-private.pem"
 refuse_key_dir "$KEYFILE"
-if [[ -L "$KEYFILE" || ( -e "$KEYFILE" && ! -f "$KEYFILE" ) ]]; then
-  echo "[run] ERROR: $KEYFILE is a link or not a file: restore the key from your backup of it, or remove it to make a new one (every MCP client then signs in again)" >&2
-  exit 1
-fi
 secret_file_provision "$KEYFILE" gen_signing_key || exit 1
 
 REFRESH_KEYFILE="deploy/oauth-refresh.key"
 refuse_key_dir "$REFRESH_KEYFILE"
-if [[ -L "$REFRESH_KEYFILE" || ( -e "$REFRESH_KEYFILE" && ! -f "$REFRESH_KEYFILE" ) ]] ||
-   { [[ -e "$REFRESH_KEYFILE" ]] && [[ "$(tr -d '[:space:]' <"$REFRESH_KEYFILE" 2>/dev/null | wc -c | tr -d ' ')" -lt 32 ]]; }; then
-  # The app refuses a key shorter than 32 characters.
-  echo "[run] ERROR: $REFRESH_KEYFILE is a link, not a file, or holds fewer than 32 characters: restore the key from your backup of it, or remove it to make a new one (every MCP client then signs in again)" >&2
+secret_file_provision "$REFRESH_KEYFILE" gen_refresh_key || exit 1
+# The app refuses a key shorter than 32 characters.
+if [[ "$(tr -d '[:space:]' <"$REFRESH_KEYFILE" | wc -c | tr -d ' ')" -lt 32 ]]; then
+  echo "[run] ERROR: $REFRESH_KEYFILE holds fewer than 32 characters: restore the key from your backup of it, or remove it to make a new one (every MCP client then signs in again)" >&2
   exit 1
 fi
-secret_file_provision "$REFRESH_KEYFILE" gen_refresh_key || exit 1
 
 # .env is auto-loaded by docker compose for ${VAR} interpolation. It holds
 # MCP_CLIENT_SECRET, so an existing one is judged on every run.
 if [[ -e .env || -L .env ]]; then secret_file_check .env || exit 1; fi
-if ! grep -q '^MCP_CLIENT_SECRET=' .env 2>/dev/null; then
+if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?MCP_CLIENT_SECRET=' .env 2>/dev/null; then
   if ! CLIENT_SECRET="$(openssl rand -hex 24)" || [[ -z "$CLIENT_SECRET" ]]; then
     echo "[run] ERROR: could not generate MCP_CLIENT_SECRET (needs openssl; its message is above)" >&2
     exit 1
@@ -190,6 +197,7 @@ fi
 # differs from the pinned one, recreate every container (one downtime, once).
 # Read the values the way compose resolves them (see parse_stack_config).
 STACK_CONFIG="$(stack_compose_config)" || exit 1
+require_key_staging "$STACK_CONFIG" || exit 1
 parse_stack_config "$STACK_CONFIG"
 PROXY_PROBLEM="$(proxy_address_problem "$WANT_SUBNET" "$WANT_GATEWAY" "$WANT_APP_TRUSTED" "$WANT_PROXY_IP")"
 case "$PROXY_PROBLEM" in
@@ -226,13 +234,14 @@ if [[ -z "$PROBE_SKIP" ]]; then
     PROBE_SKIP="curl is not installed"
   fi
 fi
-# The supervisor judges the very config judged above: it reads it as text.
+# The supervisor judges the very config judged above: it reads it as text. Until a
+# supervisor holds it, this run.sh owns the file and removes it on any exit, a
+# failed write included.
+CONFIG_MINE=1
 if ! secret_file_write "$STATE_DIR/config.yml" "$STACK_CONFIG" replace; then
   echo "[run] ERROR: cannot write $STATE_DIR/config.yml" >&2
   exit 1
 fi
-# Until a supervisor holds it, this run.sh owns the file and removes it on any exit.
-CONFIG_MINE=1
 
 echo "[run] stack → ${PUBLIC_URL:-http://localhost:$CADDY_DEFAULT_PORT}   (app at /, MCP at /mcp)"
 if [[ -z "$WANT_PROXY_IP" ]]; then

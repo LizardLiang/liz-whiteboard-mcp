@@ -12,6 +12,11 @@ coverage/
 /mcp
 deploy/oauth-private.pem
 deploy/oauth-refresh.key
+# a run.sh killed while it writes a secret leaves its temporary file
+.secret-new.*
+.secret-probe.*
+deploy/.secret-new.*
+deploy/.secret-probe.*
 
 # Migrated/local SQLite data — never commit DB contents
 *.db
