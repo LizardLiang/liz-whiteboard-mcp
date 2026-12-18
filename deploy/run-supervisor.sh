@@ -14,15 +14,24 @@ cd "$(dirname "$0")/.." || exit 2
 REPO_DIR="$(pwd -P)"
 
 UP_PID=""
+UP_START=""
 PROBE_PID=""
 WATCH_SLEEP=""
 INTERRUPTED=0
+
+# 0 while `up` runs: its pid alive, not a zombie, and started when `up` did (once
+# bash has reaped `up`, its pid may belong to another process).
+up_running() {
+  [[ -n "$UP_PID" ]] && proc_alive "$UP_PID" || return 1
+  [[ -z "$UP_START" || "$UP_START" == - ]] && return 0
+  [[ "$(proc_start "$UP_PID" 2>/dev/null)" == "$UP_START" ]]
+}
 
 # Sends <signal> to `up`: the compose plugin under the docker CLI first (with
 # stdout on a terminal the CLI does not pass a TERM on, and once the CLI is gone
 # its children are no longer found by its pid), then the CLI.
 signal_up() { # <signal name without SIG>
-  [[ -n "$UP_PID" ]] || return 0
+  up_running || return 0
   if [[ "$1" != KILL ]] && command -v pkill >/dev/null 2>&1; then
     pkill -"$1" -P "$UP_PID" 2>/dev/null
   fi
@@ -72,6 +81,7 @@ WATCH_SLOW_INTERVAL=30
 PROBE_DEADLINE=240
 PROBE_RETRY_NAP=2
 UP_FAIL_TAIL_LINES=20
+UP_WRITER_WAIT=5 # seconds up.log's writer gets to finish after up ended
 # The settings, whole seconds only: anything else (inf, nan, a sign, a fraction,
 # hex, empty) is the default, and a value outside the range is clamped; either
 # is said once in the log (knob, edge-probe.sh).
@@ -92,18 +102,31 @@ await_pid() { # <pid> <seconds>
   done
 }
 
-# Keeps the logs near RUN_LOG_MAX_BYTES. up.log (opened for appending by `up`) is
-# cut to nothing after its tail is copied to up.log.1. The supervisor's own log is
-# renamed to supervisor.log.1 and a new one opened; the old one ends with the line
-# that tells run.sh to read the new one.
+# Writes up's output to up.log as it comes: past RUN_LOG_MAX_BYTES the file
+# becomes up.log.1 and a new up.log starts, so neither grows past the cap by
+# more than a line, however fast the containers print. (The state directory is
+# private: nobody else can plant an entry there; see prepare_state_dir.)
+up_log_writer() {
+  UP_LOG="$UP_LOG" awk -v cap="$RUN_LOG_MAX_BYTES" '
+    {
+      print > ENVIRON["UP_LOG"]
+      fflush(ENVIRON["UP_LOG"])
+      n += length($0) + 1
+      if (n > cap) {
+        close(ENVIRON["UP_LOG"])
+        system("mv -f -- \"$UP_LOG\" \"$UP_LOG.1\"")
+        n = 0
+      }
+    }'
+}
+
+# Keeps the supervisor's own log near RUN_LOG_MAX_BYTES: it is renamed to
+# supervisor.log.1 and a new one opened; the old one ends with the line that
+# tells run.sh to read the new one. Not while the edge probe runs: it writes to
+# the file it started with, which would then be the old one.
 cap_logs() {
   local size
-  size="$(wc -c <"$UP_LOG" 2>/dev/null)" || size=0
-  size="${size//[!0-9]/}"
-  if [ "${size:-0}" -gt "$RUN_LOG_MAX_BYTES" ] && fresh_file "$UP_LOG.1"; then
-    tail -c "$RUN_LOG_MAX_BYTES" "$UP_LOG" >>"$UP_LOG.1" 2>/dev/null
-    : >"$UP_LOG"
-  fi
+  [[ -z "$PROBE_PID" ]] || ! proc_alive "$PROBE_PID" || return 0
   size="$(wc -c <"$LOG" 2>/dev/null)" || size=0
   size="${size//[!0-9]/}"
   if [ "${size:-0}" -gt "$RUN_LOG_MAX_BYTES" ] && fresh_file "$LOG.new"; then
@@ -157,15 +180,31 @@ finish() {
   PROBE_PID=""
   [[ -z "$WATCH_SLEEP" ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null
   WATCH_SLEEP=""
-  signal_up TERM
+  # An `up` still running is ended before the run is reported done and the lock
+  # freed: the next run must not start a second `up` beside it.
+  if up_running; then
+    signal_up TERM
+    await_pid "$UP_PID" "$UP_STOP_WAIT"
+    signal_up KILL
+  fi
   UP_PID=""
   rm -f -- "$CONFIG" "$UP_PID_FILE"
-  write_status "done $rc $TOKEN"
+  # A status that cannot be written new (disk full) is overwritten in place; when
+  # even that fails the run looks killed, and the next run.sh recovers it.
+  write_status "done $rc $TOKEN" || { printf 'done %s %s\n' "$rc" "$TOKEN" >"$STATE_DIR/status"; } 2>/dev/null ||
+    echo "[run] ERROR: cannot write $STATE_DIR/status" >&2
   lock_release "$TOKEN"
   return 0
 }
 trap finish EXIT
-write_status "running $TOKEN"
+# Read before this run reports: a recovery needs the token of the run it recovers.
+status_read
+RECOVERED_TOKEN=""
+[[ "$STATUS_WORD" != running ]] || RECOVERED_TOKEN="$STATUS_TOKEN"
+if ! write_status "running $TOKEN"; then
+  echo "[run] ERROR: cannot write $STATE_DIR/status (disk full?)" >&2
+  exit 1
+fi
 
 # The compose config run.sh judged (recovery: the one of the run it recovers;
 # when that is gone, compose is asked again).
@@ -189,23 +228,49 @@ up_identity_holds() { # <pid> <start> <token>
 # Recovery: the supervisor of the last run ended mid-run (killed, the OOM killer, a
 # reboot). Its `up` is ended when its identity holds, the project is judged once
 # more like after a normal run, and then stopped.
+# The processes (the docker CLI of `up` and the compose plugin under it) whose
+# environment holds LIZ_RUN_TOKEN=<token>. Needs /proc; prints nothing without it.
+procs_with_token() { # <token>
+  local d
+  [ -r "/proc/$$/environ" ] || return 0
+  for d in /proc/[0-9]*; do
+    [ "${d#/proc/}" != "$$" ] || continue
+    tr '\0' '\n' <"$d/environ" 2>/dev/null | grep -qxF "LIZ_RUN_TOKEN=$1" && echo "${d#/proc/}"
+  done
+  return 0
+}
+
 if [ "$MODE" = recover ]; then
   echo "[run] recovery: the supervisor of the last run ended without a result"
   up_pid="" up_start="" up_token=""
   { read -r up_pid up_start up_token <"$UP_PID_FILE"; } 2>/dev/null
-  if ! [[ "$up_pid" =~ ^[0-9]+$ ]] || ! proc_alive "$up_pid"; then
-    echo "[run] recovery: no docker compose up of the last run is running"
-  elif ! up_identity_holds "$up_pid" "$up_start" "$up_token"; then
-    echo "[run] recovery: pid $up_pid is not the docker compose up of the last run, or this host cannot tell: it is not signalled"
-  else
-    echo "[run] recovery: ending the docker compose up of the last run (pid $up_pid)"
-    UP_PID="$up_pid"
-    signal_up TERM
-    await_pid "$up_pid" "$UP_STOP_WAIT"
-    if proc_alive "$up_pid" && up_identity_holds "$up_pid" "$up_start" "$up_token"; then
-      signal_up KILL
+  [[ "$RECOVERED_TOKEN" =~ $RUN_TOKEN_RE ]] || RECOVERED_TOKEN="$up_token"
+  # Where /proc shows environments, the run token finds that run's `up` even when
+  # up.pid was never written (killed in between), and nothing else carries it.
+  up_pids=()
+  if [[ "$RECOVERED_TOKEN" =~ $RUN_TOKEN_RE ]]; then
+    while read -r p; do up_pids+=("$p"); done < <(procs_with_token "$RECOVERED_TOKEN")
+  fi
+  if [ "${#up_pids[@]}" -eq 0 ] && [[ "$up_pid" =~ ^[0-9]+$ ]] && proc_alive "$up_pid"; then
+    if up_identity_holds "$up_pid" "$up_start" "$up_token"; then
+      up_pids=("$up_pid")
+    else
+      echo "[run] recovery: pid $up_pid is not the docker compose up of the last run, or this host cannot tell: it is not signalled"
     fi
-    UP_PID=""
+  fi
+  if [ "${#up_pids[@]}" -eq 0 ]; then
+    echo "[run] recovery: no docker compose up of the last run is running"
+  else
+    echo "[run] recovery: ending the docker compose up of the last run (pid ${up_pids[*]})"
+    kill -TERM "${up_pids[@]}" 2>/dev/null
+    for p in "${up_pids[@]}"; do await_pid "$p" "$UP_STOP_WAIT"; done
+    for p in "${up_pids[@]}"; do
+      # Killed only when it is still the same process.
+      if proc_alive "$p" && { proc_env_token "$p" "$RECOVERED_TOKEN" && [ -r "/proc/$p/environ" ] ||
+                              up_identity_holds "$p" "$up_start" "$up_token"; }; then
+        kill -KILL "$p" 2>/dev/null
+      fi
+    done
   fi
   LIVE_ORPHAN_GRACE_UNTIL=0
   LIVE_BEFORE_STOP=""
@@ -247,9 +312,15 @@ fi
 fresh_file "$UP_LOG" || { echo "[run] ERROR: cannot create $UP_LOG" >&2; exit 1; }
 echo "[run] docker compose up runs; its output (build, container logs) is in $UP_LOG, and docker compose logs shows the containers'"
 UP=(docker compose up --build --remove-orphans ${RECREATE[@]+"${RECREATE[@]}"} ${UP_ARGS[@]+"${UP_ARGS[@]}"})
-LIZ_RUN_TOKEN="$TOKEN" "${UP[@]}" </dev/null >>"$UP_LOG" 2>&1 &
+PREV_BG="${!:-}"
+exec 7> >(up_log_writer)
+UP_WRITER_PID="${!:-}" # the writer's pid where bash sets $! for it (4.4 and later)
+[[ "$UP_WRITER_PID" != "$PREV_BG" ]] || UP_WRITER_PID=""
+LIZ_RUN_TOKEN="$TOKEN" "${UP[@]}" </dev/null >&7 2>&1 7>&- &
 UP_PID=$!
-fresh_write "$UP_PID_FILE" "$UP_PID $(proc_start "$UP_PID" || echo -) $TOKEN"
+exec 7>&-
+UP_START="$(proc_start "$UP_PID")" || UP_START=-
+fresh_write "$UP_PID_FILE" "$UP_PID $UP_START $TOKEN"
 [[ "$INTERRUPTED" -eq 0 ]] || signal_up TERM # a stop request between `up &` and here
 
 # An offence ends `up` before the offenders are stopped: a running `up` starts a
@@ -270,7 +341,7 @@ LIVE_BEFORE_STOP=halt_up
 watch_nap() { # <seconds>
   local i
   for ((i = 0; i < $1; i++)); do
-    kill -0 "$UP_PID" 2>/dev/null || return 0
+    up_running || return 0
     sleep 1 &
     WATCH_SLEEP=$!
     [[ "$INTERRUPTED" -eq 0 ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null # a stop request between `sleep &` and here
@@ -283,7 +354,7 @@ watch_nap() { # <seconds>
 
 WATCH_STARTED=$SECONDS
 LIVE_ORPHAN_GRACE_UNTIL=$((SECONDS + ORPHAN_GRACE))
-while kill -0 "$UP_PID" 2>/dev/null; do
+while up_running; do
   live_exposure_gate || exit 1
   if ((SECONDS - WATCH_STARTED < WATCH_SLOW_AFTER)); then
     watch_nap "$WATCH_INTERVAL"
@@ -295,13 +366,17 @@ UP_RC=0
 while :; do
   wait "$UP_PID"
   UP_RC=$?
-  kill -0 "$UP_PID" 2>/dev/null || break # a trapped signal ended the wait, not `up`
+  up_running || break # still running: a trapped signal ended the wait, not `up`
 done
 UP_PID=""
+# The writer ends once everything that held up's output has ended.
+[[ -z "$UP_WRITER_PID" ]] || await_pid "$UP_WRITER_PID" "$UP_WRITER_WAIT"
 cap_logs
 if [[ "$UP_RC" -ne 0 && "$INTERRUPTED" -eq 0 ]]; then
   echo "[run] docker compose up ended with status $UP_RC; the last lines of $UP_LOG:"
-  tail -n "$UP_FAIL_TAIL_LINES" "$UP_LOG" 2>/dev/null | sed 's/^/[up] /'
+  # Control characters (terminal escapes from a build or a container) are dropped:
+  # run.sh shows these lines on the terminal.
+  tail -n "$UP_FAIL_TAIL_LINES" "$UP_LOG" 2>/dev/null | tr -d '\000-\010\013-\037\177' | sed 's/^/[up] /'
 fi
 LIVE_ORPHAN_GRACE_UNTIL=0
 live_exposure_gate || exit 1

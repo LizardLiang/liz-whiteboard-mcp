@@ -50,7 +50,7 @@ while :; do
   # The last run's supervisor died mid-run: its stack is judged and stopped first.
   rc=0
   recover_run "$TOKEN" || rc=$?
-  lock_release "$TOKEN"
+  lock_release "$LAUNCH_TOKEN"
   if [[ "$rc" -ne 0 ]]; then
     echo "[run] ERROR: the recovery ended with status $rc (log $STATE_DIR/supervisor.log): fix what it reports, then run deploy/run.sh again" >&2
     exit "$rc"
@@ -85,9 +85,28 @@ if [[ ! -e "$REFRESH_KEYFILE" && ! -L "$REFRESH_KEYFILE" ]]; then
   fi
   unset REFRESH_KEY
   chmod 600 "$REFRESH_KEYFILE"
-elif [[ -L "$REFRESH_KEYFILE" || ! -s "$REFRESH_KEYFILE" ]]; then
-  echo "[run] ERROR: $REFRESH_KEYFILE is a link or empty: restore the key from your backup of it, or remove it to make a new one (every MCP client then signs in again)" >&2
+elif [[ -L "$REFRESH_KEYFILE" || ! -f "$REFRESH_KEYFILE" ]] ||
+     [[ "$(tr -d '[:space:]' <"$REFRESH_KEYFILE" 2>/dev/null | wc -c | tr -d ' ')" -lt 32 ]]; then
+  # The app refuses a key shorter than 32 characters.
+  echo "[run] ERROR: $REFRESH_KEYFILE is a link, not a file, or holds fewer than 32 characters: restore the key from your backup of it, or remove it to make a new one (every MCP client then signs in again)" >&2
   exit 1
+fi
+
+# The app reads both keys as its unprivileged user (bun, uid 1000 in the image;
+# APP_KEY_UID changes it). Bind mounts keep the host owner, so a key that root
+# made (mode 0600) would be unreadable there: run as root, run.sh hands a
+# root-owned key to that uid, nothing else.
+if [[ "$(id -u)" == 0 ]]; then
+  APP_KEY_UID="${APP_KEY_UID:-1000}"
+  if ! [[ "$APP_KEY_UID" =~ ^[0-9]{1,9}$ ]]; then
+    echo "[run] ERROR: APP_KEY_UID=$APP_KEY_UID is not a uid" >&2
+    exit 1
+  fi
+  for key in "$KEYFILE" "$REFRESH_KEYFILE"; do
+    if [[ -f "$key" && ! -L "$key" && "$(path_owner_mode "$key" | cut -d' ' -f1)" == 0 ]]; then
+      chown -h "$APP_KEY_UID" "$key"
+    fi
+  done
 fi
 
 # .env is auto-loaded by docker compose for ${VAR} interpolation.
@@ -236,7 +255,11 @@ trap on_pipe PIPE
 # Errexit off from here: a failed write or read is a status this loop handles.
 set +e
 
-if ! launch_supervisor run "$TOKEN" "${PROBE_URL:--}" "$RECREATE" "$@"; then
+LAUNCH_OK=1
+launch_supervisor run "$TOKEN" "${PROBE_URL:--}" "$RECREATE" "$@" || LAUNCH_OK=0
+# The lock and the supervisor carry LAUNCH_TOKEN now (a new one per attempt).
+TOKEN="$LAUNCH_TOKEN"
+if [[ "$LAUNCH_OK" -eq 0 ]]; then
   echo "[run] ERROR: the supervisor did not start (log $LOG)" >&2
   exit 1
 fi
@@ -252,7 +275,7 @@ if [[ "$rc" -eq 255 ]]; then
   RECOVERY_TOKEN="$(run_token)"
   if lock_take "$RECOVERY_TOKEN" && [[ "$LOCK_RESULT" == recover ]]; then
     recover_run "$RECOVERY_TOKEN"
-    lock_release "$RECOVERY_TOKEN"
+    lock_release "$LAUNCH_TOKEN"
   else
     [[ "$LOCK_RESULT" != taken ]] || lock_release "$RECOVERY_TOKEN"
     echo "[run] ERROR: no recovery started (the lock: ${LOCK_RESULT:-?}): check what is running with docker compose ps, and run bash deploy/run.sh --stop" >&2

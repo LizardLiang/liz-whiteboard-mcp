@@ -1667,6 +1667,58 @@ r="$(
 )"
 eq "the marker line makes run.sh read the new log, and is not shown" "$(tr '\n' ',' <<<"$r")" "one,two,"
 
+echo "== R23: reach review of the lock and the logs"
+r="$(
+  STATE_DIR="$(mktemp -d)"; LOCK="$STATE_DIR/lock"
+  mkdir "$LOCK"; printf 'launcher %s %s -\n' "$$" "$TOK" >"$LOCK/owner"
+  launch_block "$TOK" && printf 'blocked '
+  [ "$LAUNCH_TOKEN" != "$TOK" ] && printf 'new-token '
+  ( lock_takeover supervisor "$TOK" "$$" ) || printf 'late-takeover-refused '
+  [ ! -e "$LOCK/taken" ] && printf 'mutex-free'
+  rm -rf "$STATE_DIR"
+)"
+eq "an attempt given up gets a new token: a late supervisor of it cannot take the lock over" "$r" "blocked new-token late-takeover-refused mutex-free"
+r="$(
+  STATE_DIR="$(mktemp -d)"; LOCK="$STATE_DIR/lock"
+  mkdir "$LOCK"; printf 'supervisor 999999 %s proc:1\n' "$TOK" >"$LOCK/owner"
+  lock_clear "launcher 1 $TOK proc:1" || printf 'kept-a-changed-lock '
+  [ -d "$LOCK" ] && printf 'still-there '
+  lock_clear "supervisor 999999 $TOK proc:1" && printf 'cleared-the-dead-one '
+  mkdir "$STATE_DIR/lock.clear"; mkdir "$LOCK"
+  lock_clear "x" || printf 'busy-mutex-waits'
+  rm -rf "$STATE_DIR"
+)"
+eq "lock_clear removes only the record judged dead, under its mutex" "$r" "kept-a-changed-lock still-there cleared-the-dead-one busy-mutex-waits"
+r="$(
+  mkdir -p "$STUB_DIR/fakeps"
+  printf '#!/bin/sh\necho "Mon Dec 18 10:00:00 2026 $TZ $LC_ALL"\n' >"$STUB_DIR/fakeps/ps"; chmod +x "$STUB_DIR/fakeps/ps"
+  PATH="$STUB_DIR/fakeps:$PATH" proc_start 999999999
+)"
+eq "without /proc the start time is one word, in UTC and the C locale (macOS ps)" "$r" "ps:Mon_Dec_18_10:00:00_2026_UTC0_C"
+r="$(
+  LOG="$(mktemp)"; OUT_DEAD=0; LOG_REOPEN=0; LOG_PARTIAL=""
+  printf 'one\n[run] log rot' >"$LOG"; exec 9<"$LOG"
+  drain_log "$TOK"
+  mv "$LOG" "$LOG.1"; printf 'two\n' >"$LOG"; printf 'ated %s\nlost\n' "$TOK" >>"$LOG.1"
+  drain_log "$TOK"; drain_log "$TOK"
+  rm -f "$LOG" "$LOG.1"
+)"
+eq "a marker line read in two parts is still seen" "$(tr '\n' ',' <<<"$r")" "one,two,"
+if [ "$(id -u)" != 0 ]; then
+  d="$(mktemp -d)"; chmod 500 "$d"
+  case "$(state_dir_problem "$d" "$RUN_DIR")" in *"not writable by you"*) r=refused ;; *) r="[$(state_dir_problem "$d" "$RUN_DIR")]" ;; esac
+  eq "a state directory you cannot write is refused up front" "$r" refused
+  chmod 700 "$d"; rm -rf "$d"
+else
+  echo "SKIP  a state directory you cannot write: root writes everywhere"
+fi
+printf 'short\n' >"$RUN_DIR/deploy/oauth-refresh.key.new"
+mv "$RUN_DIR/deploy/oauth-refresh.key" "$RUN_DIR/key.bak"; mv "$RUN_DIR/deploy/oauth-refresh.key.new" "$RUN_DIR/deploy/oauth-refresh.key"
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+case "$out" in *"fewer than 32 characters"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a refresh key shorter than the app accepts is refused (exit $rc)" "$r$rc" refused1
+mv -f "$RUN_DIR/key.bak" "$RUN_DIR/deploy/oauth-refresh.key"
+
 echo "== R23: the folded TRUSTED_PROXY_IPS is read whole [R23-S6]"
 folded="$(printf 'name: p\nservices:\n  app:\n    environment:\n      TRUSTED_PROXY_IPS: 10.89.0.254, 10.89.0.254, 10.89.0.254, 10.89.0.254, 10.89.0.254,\n        10.89.0.2\n      OTHER: x\n  proxy:\n    networks:\n      default:\n        ipv4_address: 10.89.0.254\n')"
 parse_stack_config "$folded"

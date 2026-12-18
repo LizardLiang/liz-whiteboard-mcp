@@ -17,9 +17,12 @@ SUP_START_TICKS=300 # tenths of a second a supervisor gets to report `running`
 SUP_GONE_TICKS=20   # tenths of a second a supervisor whose starter forked gets to report
 LOCK_OWNER_TICKS=20 # tenths of a second a lock just made gets to name its owner
 LOCK_TAKE_TRIES=5   # looks at a lock that keeps changing hands before giving up
+LOCK_CLEAR_STALE_MIN=1 # minutes after which a lock.clear mutex left by a killed clearer is removed
+LAUNCH_BLOCK_TRIES=50  # tenths of a second the launcher waits for a supervisor checking the lock
 # Set by the functions below (named here so `set -u` callers can read them).
 LOCK_STATE="" LOCK_RESULT="" LOCK_WHY="" LOCK_LINE="" LOCK_ROLE="" LOCK_PID="" LOCK_TOKEN="" LOCK_START=""
-STATUS_WORD="" STATUS_RC="" STATUS_TOKEN="" SUP_PID="" SUP_MODE="" LOG_REOPEN=0
+STATUS_WORD="" STATUS_RC="" STATUS_TOKEN="" SUP_PID="" SUP_MODE="" LOG_REOPEN=0 LOG_PARTIAL=""
+LAUNCH_TOKEN=""
 OUT_DEAD="${OUT_DEAD:-0}"
 
 # "<uid> <octal mode>" of <path> itself (a symbolic link is not followed): GNU and
@@ -54,6 +57,7 @@ state_dir_problem() { # <dir> <repo dir, physical>
   read -r uid mode <<<"$om"
   if [ "$uid" != "$me" ] && [ "$uid" != 0 ]; then echo "is owned by uid $uid, not by you ($me) or root"; return 1; fi
   if (( (8#$mode & 8#022) != 0 )); then echo "is writable by its group or others (mode $mode)"; return 1; fi
+  if [ ! -w "$dir" ] || [ ! -x "$dir" ]; then echo "is not writable by you (owner uid $uid, mode $mode)"; return 1; fi
   p="$dir"
   while [ "$p" != / ]; do
     p="${p%/*}"
@@ -119,9 +123,12 @@ proc_start() { # <pid>
     echo "proc:${f[19]}"
     return 0
   fi
-  stat="$(ps -o lstart= -p "$1" 2>/dev/null)" || return 1
+  # The same words whoever asks: C locale, UTC (no daylight saving). One word,
+  # so it fits a space-separated record (up.pid, the lock owner).
+  stat="$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null)" || return 1
   read -r -a f <<<"$stat"
   [ "${#f[@]}" -ge 4 ] || return 1
+  local IFS=_
   echo "ps:${f[*]}"
 }
 
@@ -133,8 +140,10 @@ proc_alive() { # <pid>
   if [ -d "/proc/$1" ] && stat="$(cat "/proc/$1/stat" 2>/dev/null)" && [ -n "$stat" ]; then
     st="${stat##*) }"
     st="${st%% *}"
-    [ "$st" != Z ] && [ "$st" != X ]
-    return
+    # An explicit status: a bare `return` in a function a trap runs gives the
+    # status from before the trap (signal_up runs from the TERM trap).
+    if [ "$st" != Z ] && [ "$st" != X ]; then return 0; fi
+    return 1
   fi
   kill -0 "$1" 2>/dev/null || return 1
   st="$(ps -o stat= -p "$1" 2>/dev/null)" || return 0
@@ -209,20 +218,26 @@ lock_inspect() {
   LOCK_STATE=live
 }
 
-# Removes a lock whose owner is gone. It is moved aside first (one rename) and
-# removed only when the record moved is the one judged dead (<owner line>): one
-# taken in between by another run is given back.
+# Removes a lock whose owner is gone, under a mutex of its own (mkdir of
+# lock.clear): the owner record is read again inside it and the lock removed only
+# when it is still the one judged dead (<owner line>). Nobody can take the lock
+# while it exists, and nobody else clears it meanwhile, so a lock taken by
+# another run in between is never removed. A mutex left by a clearer that was
+# killed is removed once it is LOCK_CLEAR_STALE_MIN minutes old.
 lock_clear() { # <owner line as inspected>
-  local aside="$STATE_DIR/lock.stale.$$.$RANDOM$RANDOM" line=""
-  [ ! -e "$aside" ] || return 1
-  mv -- "$LOCK" "$aside" 2>/dev/null || return 1
-  { IFS= read -r line <"$aside/owner"; } 2>/dev/null
-  if [ "$line" = "$1" ]; then
-    rm -rf -- "$aside"
-    return 0
+  local mutex="$STATE_DIR/lock.clear" line=""
+  if ! mkdir -- "$mutex" 2>/dev/null; then
+    if [ -n "$(find "$mutex" -maxdepth 0 -mmin +"$LOCK_CLEAR_STALE_MIN" 2>/dev/null)" ]; then
+      rmdir -- "$mutex" 2>/dev/null
+    fi
+    return 1
   fi
-  [ -e "$LOCK" ] || mv -- "$aside" "$LOCK" 2>/dev/null
-  return 1
+  { IFS= read -r line <"$LOCK/owner"; } 2>/dev/null
+  if [ -n "$line" ] && [ "$line" = "$1" ]; then
+    rm -rf -- "$LOCK"
+  fi
+  rmdir -- "$mutex" 2>/dev/null
+  [ ! -e "$LOCK" ]
 }
 
 # Takes the lock for this process (role launcher). LOCK_RESULT:
@@ -251,11 +266,12 @@ lock_take() { # <token>
     lock_inspect
     case "$LOCK_STATE" in
       none) ;;
-      dead) lock_clear "$LOCK_LINE" || true ;;
+      dead) lock_clear "$LOCK_LINE" || nap 0.2 ;;
       *) LOCK_RESULT="$LOCK_STATE"; return 1 ;;
     esac
   done
-  LOCK_RESULT=unknown; LOCK_WHY="it changed hands while this run.sh tried to take it"
+  LOCK_RESULT=unknown
+  LOCK_WHY="it changed hands while this run.sh tried to take it, or could not be cleared (a leftover $STATE_DIR/lock.clear is removed after $LOCK_CLEAR_STALE_MIN minute)"
   return 1
 }
 
@@ -268,16 +284,24 @@ lock_takeover() { # <role> <token> <launcher pid>
   { read -r role pid token _ <"$LOCK/owner"; } 2>/dev/null || return 1
   [ "$role" = launcher ] && [ "$pid" = "$3" ] && [ "$token" = "$2" ] || return 1
   mkdir -- "$LOCK/taken" 2>/dev/null || return 1
+  # Read again inside the mutex: the launcher gives up on an attempt that is too
+  # slow by taking the mutex itself and writing a new token (launch_block).
+  role="" pid="" token=""
+  { read -r role pid token _ <"$LOCK/owner"; } 2>/dev/null
+  if [ "$role" != launcher ] || [ "$pid" != "$3" ] || [ "$token" != "$2" ]; then
+    rmdir -- "$LOCK/taken" 2>/dev/null
+    return 1
+  fi
   lock_write_owner "$1" "$$" "$2"
 }
 
-# Removes the lock when this process holds it with <token>.
+# Removes the lock when this process holds it with <token>. While it exists
+# nobody else can take it, and nobody clears the lock of a live holder.
 lock_release() { # <token>
-  local role="" pid="" token="" aside="$STATE_DIR/lock.free.$$.$RANDOM$RANDOM"
+  local role="" pid="" token=""
   { read -r role pid token _ <"$LOCK/owner"; } 2>/dev/null || return 0
   [ "$pid" = "$$" ] && [ "$token" = "$1" ] || return 0
-  [ ! -e "$aside" ] || return 0
-  mv -- "$LOCK" "$aside" 2>/dev/null && rm -rf -- "$aside"
+  rm -rf -- "$LOCK"
   return 0
 }
 
@@ -341,45 +365,84 @@ start_detached() { # <mechanism> <mode> <token> [args...]
   esac
 }
 
+# 0 when <pid> is a background job of this shell that still runs (a pid it has
+# reaped may belong to another process by now).
+own_job_running() { # <pid>
+  [[ " $(jobs -pr 2>/dev/null | tr '\n' ' ') " == *" $1 "* ]]
+}
+
+# Waits until the supervisor started with <token> reports `running <token>` (or
+# is already done). <starter pid> (empty: none to watch) is the process
+# start_detached started: once it is gone (a setsid that forked), the supervisor
+# gets SUP_GONE_TICKS more. Returns 1 when it did not report in time.
+launch_wait() { # <token> <starter pid>
+  local i gone=0
+  for ((i = 0; i < SUP_START_TICKS; i++)); do
+    status_read
+    if [ "$STATUS_TOKEN" = "$1" ] && { [ "$STATUS_WORD" = running ] || [ "$STATUS_WORD" = done ]; }; then
+      return 0
+    fi
+    if [ -n "$2" ] && ! own_job_running "$2"; then
+      gone=$((gone + 1))
+      [ "$gone" -lt "$SUP_GONE_TICKS" ] || return 1
+    fi
+    nap 0.1
+  done
+  return 1
+}
+
+# Gives up on the attempt started with <token>: takes the takeover mutex itself,
+# so no supervisor of that attempt can take the lock over later, and writes a new
+# token for the next attempt (LAUNCH_TOKEN). Returns 1 when a supervisor of that
+# attempt took the lock over first (it gets the time to report).
+launch_block() { # <token>
+  local i role="" token=""
+  for ((i = 0; i < LAUNCH_BLOCK_TRIES; i++)); do
+    if mkdir -- "$LOCK/taken" 2>/dev/null; then
+      LAUNCH_TOKEN="$(run_token)" && lock_write_owner launcher "$$" "$LAUNCH_TOKEN"
+      rmdir -- "$LOCK/taken" 2>/dev/null
+      return 0
+    fi
+    role="" token=""
+    { read -r role _ token _ <"$LOCK/owner"; } 2>/dev/null
+    if [ "$role" != launcher ] && [ "$token" = "$1" ]; then return 1; fi
+    nap 0.1 # a supervisor is checking the owner record inside the mutex
+  done
+  return 1
+}
+
 # Starts a supervisor and waits until it reports `running <token>` (or is already
 # done). The first mechanism that gets one there is used: a setsid or perl that
-# exists but cannot detach (some Windows shells) falls through to the next. A
-# supervisor that has not taken the lock over when the next attempt starts never
-# runs (lock_takeover). Sets SUP_PID (the supervisor's own pid, from the lock)
-# and SUP_MODE. Returns 1 when none started.
+# exists but cannot detach (some Windows shells) falls through to the next, with
+# a new token (launch_block), so a late supervisor of an attempt given up never
+# runs. Sets LAUNCH_TOKEN (the token the lock and the supervisor now carry: the
+# caller follows and releases with it), SUP_PID (the supervisor's own pid, from
+# the lock) and SUP_MODE. Returns 1 when none started.
 launch_supervisor() { # <mode: run | recover> <token> [args...]
-  local mechanism i gone started=0 child
+  local mode="$1" mechanism started=0 child
   local -a mechanisms=()
+  LAUNCH_TOKEN="$2"
+  shift 2
   SUP_PID=""
   if command -v setsid >/dev/null 2>&1; then mechanisms+=(setsid); fi
   if command -v perl >/dev/null 2>&1; then mechanisms+=(perl); fi
   mechanisms+=(group)
   for mechanism in "${mechanisms[@]}"; do
-    start_detached "$mechanism" "$@"
+    start_detached "$mechanism" "$mode" "$LAUNCH_TOKEN" "$@"
     child=$!
-    gone=0
-    for ((i = 0; i < SUP_START_TICKS; i++)); do
-      status_read
-      if [ "$STATUS_TOKEN" = "$2" ] && { [ "$STATUS_WORD" = running ] || [ "$STATUS_WORD" = done ]; }; then
-        started=1
-        break
-      fi
-      # The starter is gone: a setsid that forked leaves the supervisor running
-      # without it, so it gets a moment to report before the next mechanism.
-      if ! kill -0 "$child" 2>/dev/null; then
-        gone=$((gone + 1))
-        [ "$gone" -lt "$SUP_GONE_TICKS" ] || break
-      fi
-      nap 0.1
-    done
-    [ "$started" -eq 0 ] || break
-    kill -TERM "$child" 2>/dev/null
+    if launch_wait "$LAUNCH_TOKEN" "$child"; then started=1; break; fi
+    if ! launch_block "$LAUNCH_TOKEN"; then
+      # It took the lock over just as this attempt was given up.
+      launch_wait "$LAUNCH_TOKEN" "" && started=1
+      break
+    fi
+    ! own_job_running "$child" || kill -TERM "$child" 2>/dev/null
   done
   [ "$started" -eq 1 ] || return 1
   # Its pid for the liveness look of follow_supervisor (a stop request still
   # verifies it first, see signal_supervisor).
   lock_inspect
-  if [ "$LOCK_TOKEN" = "$2" ] && [ "$LOCK_ROLE" != launcher ]; then
+  if [ "$LOCK_TOKEN" = "$LAUNCH_TOKEN" ] && [ "$LOCK_ROLE" != launcher ]; then
     SUP_PID="$LOCK_PID"
   fi
   return 0
@@ -388,14 +451,17 @@ launch_supervisor() { # <mode: run | recover> <token> [args...]
 # Prints the lines of the log read so far. A write that fails (the reader of
 # `| tee` is gone, the terminal closed) ends the printing, nothing else. The
 # supervisor's line `[run] log rotated <token>` says the log went on in a new
-# file: it is opened at the next look.
-drain_log() { # <token>
+# file: it is opened at the next look. A line not yet ended is kept until it is
+# (LOG_PARTIAL), so the marker is always seen whole; `flush` prints it anyway.
+drain_log() { # <token> [flush]
   local line=""
   if [ "$LOG_REOPEN" -eq 1 ]; then
     { exec 9<"$LOG"; } 2>/dev/null || return 0
     LOG_REOPEN=0
   fi
   while IFS= read -r line <&9; do
+    line="$LOG_PARTIAL$line"
+    LOG_PARTIAL=""
     if [ "$line" = "[run] log rotated $1" ]; then
       LOG_REOPEN=1
       line=""
@@ -403,7 +469,11 @@ drain_log() { # <token>
     fi
     [[ "${OUT_DEAD:-0}" -eq 1 ]] || printf '%s\n' "$line" 2>/dev/null || OUT_DEAD=1
   done
-  [[ -z "$line" || "${OUT_DEAD:-0}" -eq 1 ]] || printf '%s' "$line" 2>/dev/null || OUT_DEAD=1
+  LOG_PARTIAL="$LOG_PARTIAL$line"
+  if [ "${2:-}" = flush ] && [ -n "$LOG_PARTIAL" ]; then
+    [[ "${OUT_DEAD:-0}" -eq 1 ]] || printf '%s\n' "$LOG_PARTIAL" 2>/dev/null || OUT_DEAD=1
+    LOG_PARTIAL=""
+  fi
   if [ "$LOG_REOPEN" -eq 1 ] && { exec 9<"$LOG"; } 2>/dev/null; then
     LOG_REOPEN=0
   fi
@@ -415,18 +485,19 @@ drain_log() { # <token>
 # result (killed, the host's OOM killer): the caller starts a recovery.
 follow_supervisor() { # <token>
   LOG_REOPEN=0
+  LOG_PARTIAL=""
   { exec 9<"$LOG"; } 2>/dev/null || LOG_REOPEN=1
   while :; do
     "${FOLLOW_TICK:-:}"
     drain_log "$1"
     status_read
     if [ "$STATUS_WORD" = done ] && [ "$STATUS_TOKEN" = "$1" ]; then
-      drain_log "$1"
+      drain_log "$1" flush
       [[ "$STATUS_RC" =~ ^[0-9]+$ ]] || STATUS_RC=1
       return "$STATUS_RC"
     fi
     if [ -n "$SUP_PID" ] && ! proc_alive "$SUP_PID"; then
-      drain_log "$1"
+      drain_log "$1" flush
       status_read
       if [ "$STATUS_WORD" = done ] && [ "$STATUS_TOKEN" = "$1" ]; then
         [[ "$STATUS_RC" =~ ^[0-9]+$ ]] || STATUS_RC=1
@@ -458,8 +529,10 @@ new_log() {
 # Holding the lock (lock_take said recover), starts a recovery supervisor for the
 # run whose supervisor ended mid-run, shows its log and returns its exit status.
 # It ends that run's `up` (only a process whose identity holds), judges the
-# project once more (live_exposure_gate) and stops it.
+# project once more (live_exposure_gate) and stops it. The caller releases the
+# lock with LAUNCH_TOKEN afterwards (launch_supervisor may change the token).
 recover_run() { # <token the lock is held with>
+  LAUNCH_TOKEN="$1"
   echo "[run] the supervisor of the last run ended without a result (status: running): starting a recovery supervisor that ends its docker compose up, runs the final check and stops the project"
   new_log || { echo "[run] ERROR: cannot create $STATE_DIR/supervisor.log" >&2; return 1; }
   if ! launch_supervisor recover "$1"; then
@@ -468,7 +541,7 @@ recover_run() { # <token the lock is held with>
   fi
   echo "[run] recovery supervisor pid ${SUP_PID:-?} in $SUP_MODE, log $LOG"
   local rc=0
-  follow_supervisor "$1" || rc=$?
+  follow_supervisor "$LAUNCH_TOKEN" || rc=$?
   if [ "$rc" -eq 255 ]; then
     echo "[run] ERROR: the recovery supervisor ended without a result too (see $LOG): check what runs with docker compose ps and stop it by hand" >&2
     rc=1
@@ -539,7 +612,7 @@ stop_run() { # <seconds to wait>
   if [ "$LOCK_RESULT" = recover ]; then
     rc=0
     recover_run "$token" || rc=$?
-    lock_release "$token"
+    lock_release "$LAUNCH_TOKEN"
     return "$rc"
   fi
   lock_release "$token"
