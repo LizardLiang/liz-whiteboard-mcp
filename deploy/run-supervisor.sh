@@ -150,10 +150,12 @@ cap_logs() {
 # asking again cannot fix (an edge certificate this host does not trust) is
 # reported once and the probe stops.
 probe_when_up() { # <probe url>
-  local deadline=$((SECONDS + PROBE_DEADLINE)) status pause=""
+  local deadline status pause=""
+  mono_seconds
+  deadline=$((MONO_NOW + PROBE_DEADLINE))
   trap 'kill "$pause" 2>/dev/null; exit 0' TERM
   edge_check_subnet "$WANT_SUBNET" || return 0
-  while ((SECONDS < deadline)); do
+  while mono_seconds; ((MONO_NOW < deadline)); do
     status=0
     edge_try "$1" "$WANT_SUBNET" "$WANT_EDGE" || status=$?
     [ "$status" -eq 2 ] || return 0
@@ -273,7 +275,7 @@ if [ "$MODE" = recover ]; then
       fi
     done
   fi
-  LIVE_ORPHAN_GRACE_UNTIL=0
+  LIVE_ORPHAN_GRACE_UNTIL=""
   LIVE_BEFORE_STOP=""
   live_exposure_gate || exit 1
   stop=(compose --profile "*")
@@ -353,11 +355,13 @@ watch_nap() { # <seconds>
   done
 }
 
-WATCH_STARTED=$SECONDS
-LIVE_ORPHAN_GRACE_UNTIL=$((SECONDS + ORPHAN_GRACE))
+mono_seconds
+WATCH_STARTED=$MONO_NOW
+LIVE_ORPHAN_GRACE_UNTIL=$((MONO_NOW + ORPHAN_GRACE))
 while up_running; do
   live_exposure_gate || exit 1
-  if ((SECONDS - WATCH_STARTED < WATCH_SLOW_AFTER)); then
+  mono_seconds
+  if ((MONO_NOW - WATCH_STARTED < WATCH_SLOW_AFTER)); then
     watch_nap "$WATCH_INTERVAL"
   else
     watch_nap "$WATCH_SLOW_INTERVAL"
@@ -379,7 +383,7 @@ if [[ "$UP_RC" -ne 0 && "$INTERRUPTED" -eq 0 ]]; then
   # run.sh shows these lines on the terminal.
   tail -n "$UP_FAIL_TAIL_LINES" "$UP_LOG" 2>/dev/null | tr -d '\000-\010\013-\037\177' | sed 's/^/[up] /'
 fi
-LIVE_ORPHAN_GRACE_UNTIL=0
+LIVE_ORPHAN_GRACE_UNTIL=""
 live_exposure_gate || exit 1
 [[ "$INTERRUPTED" -eq 0 || "$UP_RC" -ne 0 ]] || UP_RC=130
 exit "$UP_RC"

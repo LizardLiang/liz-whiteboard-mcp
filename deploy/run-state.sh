@@ -45,6 +45,110 @@ physical_path() { # <dir>
   cd -P -- "$1" 2>/dev/null && pwd -P
 }
 
+# The group of <path>, or nothing.
+path_group() { # <path>
+  local out
+  if out="$(stat -c '%g' -- "$1" 2>/dev/null)" && [[ "$out" =~ ^[0-9]+$ ]]; then
+    echo "$out"
+  elif out="$(stat -f '%g' -- "$1" 2>/dev/null)" && [[ "$out" =~ ^[0-9]+$ ]]; then
+    echo "$out"
+  fi
+}
+
+# The lines of the user or group database (passwd or group): getent when there is
+# one (it asks the name services too), else /etc/<db>. Status 1 when neither reads.
+account_db() { # <passwd | group>
+  if command -v getent >/dev/null 2>&1; then
+    getent "$1" 2>/dev/null
+  elif [ -r "/etc/$1" ]; then
+    cat -- "/etc/$1" 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+# 0 when group <gid> is the private group of user <uid> and nobody else is in it:
+# <uid> has <gid> as its primary group (a user with no passwd entry that is the
+# caller is read from `id -g`), no other user has <gid> as its primary group, and
+# the group lists no member but <uid> itself. Anything this host cannot read is no.
+group_is_private_to() { # <gid> <uid>
+  local gid="$1" uid="$2" pw gr owner_gid="" name=""
+  pw="$(account_db passwd)" || return 1
+  read -r name owner_gid < <(awk -F: -v u="$uid" '$3 == u { print $1, $4; exit }' <<<"$pw") || true
+  if [ -z "$owner_gid" ] && [ "$uid" = "$(id -u)" ]; then owner_gid="$(id -g)"; fi
+  [ -n "$owner_gid" ] && [ "$owner_gid" = "$gid" ] || return 1
+  awk -F: -v g="$gid" -v u="$uid" '$4 == g && $3 != u { found = 1 } END { exit found }' <<<"$pw" || return 1
+  gr="$(account_db group)" || return 1
+  awk -F: -v g="$gid" -v n="$name" '
+    $3 == g { k = split($4, m, ","); for (i = 1; i <= k; i++) if (m[i] != "" && m[i] != n) bad = 1 }
+    END { exit bad }' <<<"$gr"
+}
+
+# Words for why users other than the owner of <path> can change it, or nothing
+# (returns 0): the other-write bit is set (sticky or not: a user who cannot replace a
+# tracked file can still create files beside it), or the group-write bit is set and
+# the group is not the owner's private group (group_is_private_to). A mode this host
+# cannot read counts as writable.
+shared_write_problem() { # <path>
+  local om uid mode gid
+  om="$(path_owner_mode "$1")" || { echo "has an owner and mode this host cannot read (no stat -c or stat -f)"; return 1; }
+  read -r uid mode <<<"$om"
+  if (( (8#$mode & 8#002) != 0 )); then echo "can be written by any user (mode $mode)"; return 1; fi
+  if (( (8#$mode & 8#020) != 0 )); then
+    gid="$(path_group "$1")"
+    if [ -z "$gid" ] || ! group_is_private_to "$gid" "$uid"; then
+      echo "can be written by its group (gid ${gid:-?}, mode $mode), which is not private to its owner (uid $uid): another account is in it, or this host cannot say"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# Why a user other than the owner could plant files this run reads as you (or as
+# root): the keys and .env, a compose override or COMPOSE_FILE in .env, the scripts.
+# Judges <repo dir> (physical) and <repo dir>/deploy, the scripts and compose files
+# in them, and every directory above <repo dir>. Trusted owners: you, root and the
+# owner of <repo dir>. A directory above is also refused when someone else could
+# swap it for another: writable by users other than its owner without the sticky
+# bit. Prints "<path> <why>" and returns 1, or prints nothing.
+checkout_trust_problem() { # <repo dir, physical>
+  local repo="$1" me om ruid uid mode p why f
+  me="$(id -u)"
+  om="$(path_owner_mode "$repo")" || { echo "$repo has an owner and mode this host cannot read (no stat -c or stat -f)"; return 1; }
+  ruid="${om%% *}"
+  for p in "$repo" "$repo/deploy"; do
+    if [ -L "$p" ] || [ ! -d "$p" ]; then echo "$p is a link or not a directory"; return 1; fi
+    om="$(path_owner_mode "$p")" || { echo "$p has an owner and mode this host cannot read (no stat -c or stat -f)"; return 1; }
+    read -r uid mode <<<"$om"
+    if [ "$uid" != "$me" ] && [ "$uid" != 0 ] && [ "$uid" != "$ruid" ]; then echo "$p is owned by uid $uid, not by you ($me), root or the owner of $repo (uid $ruid)"; return 1; fi
+    why="$(shared_write_problem "$p")" || { echo "$p $why"; return 1; }
+  done
+  for f in "$repo"/deploy/*.sh "$repo"/docker-compose*.yml "$repo"/docker-compose*.yaml; do
+    [ -f "$f" ] || continue
+    why="$(shared_write_problem "$f")" || { echo "$f $why"; return 1; }
+  done
+  p="$repo"
+  while [ "$p" != / ]; do
+    p="${p%/*}"
+    [ -n "$p" ] || p=/
+    om="$(path_owner_mode "$p")" || { echo "$p has an owner and mode this host cannot read (no stat -c or stat -f)"; return 1; }
+    read -r uid mode <<<"$om"
+    if [ "$uid" != "$me" ] && [ "$uid" != 0 ] && [ "$uid" != "$ruid" ]; then echo "$p is owned by uid $uid, not by you ($me), root or the owner of $repo (uid $ruid): it could swap $repo for another"; return 1; fi
+    if (( (8#$mode & 8#1000) == 0 )); then
+      why="$(shared_write_problem "$p")" || { echo "$p $why, and has no sticky bit: another user could swap $repo for another"; return 1; }
+    fi
+  done
+  return 0
+}
+
+# The refusal run.sh prints before it reads, writes or runs anything.
+checkout_trust_refusal() { # <repo dir, physical> ; returns 1 and prints when refused
+  local why
+  why="$(checkout_trust_problem "$1")" && return 0
+  echo "[run] ERROR: $why. This run reads the signing key, the refresh key, .env and the compose files from this checkout and starts docker compose with them: any other user who can create or change a file there could plant a key, an .env, or a docker-compose.override.yml (a privileged container is host root). Make it writable by its owner only: chmod go-w <that path> (a group of its own, with no other member, may keep g+w), then run deploy/run.sh again. Keep the checkout on the Linux file system: a Windows drive mounted in WSL shows every directory as writable by all." >&2
+  return 1
+}
+
 # Words for why <dir> cannot hold run state, or nothing (returns 0) when it can.
 # <dir> is a physical path (no link in it: prepare_state_dir resolves it once and
 # passes that string); it is judged as written, never resolved again, and the
@@ -53,9 +157,10 @@ physical_path() { # <dir>
 # group or other permission bit at all (the run's log, status and config hold
 # secrets); inside a directory another user could change (owned by someone else,
 # or writable by group or others without the sticky bit /tmp has). The directories
-# that hold <repo dir> are not judged, and nor is <repo dir>/deploy (the default
-# state directory lives in it): who can change them can change these scripts. A
-# mode or owner this host cannot read is refused.
+# that hold <repo dir> are not judged here, and nor is <repo dir>/deploy (the default
+# state directory lives in it): run.sh refuses to start unless only their owner
+# (and a private group) can change them (checkout_trust_problem). A mode or owner
+# this host cannot read is refused.
 state_dir_problem() { # <dir, physical> <repo dir, physical>
   local dir="$1" me om uid mode p
   me="$(id -u)"
@@ -128,11 +233,15 @@ fresh_file() { # <file>
 # one is written and judged by the functions below, and whatever they change (an
 # owner, a mode) is read back afterwards: a file that is not private then is
 # refused. A repair is never reported from the exit code of chown or chmod.
-#   secret_fs_probe        the file system keeps a new file's mode and owner
-#                          (drvfs does not, with or without a uid= mount option);
+#   secret_fs_probe        the file system keeps a new file's mode and owner (drvfs
+#                          shows mode 777, or the mount's owner, unless it is
+#                          mounted with metadata or a restrictive uid= and umask=;
+#                          an existing file is judged by owner and mode only);
 #   secret_file_check      an existing file is private, and readable by this user;
 #   secret_file_write      a new file: written whole in a temporary file in the
-#                          same directory, checked, then linked into place;
+#                          same directory, checked, then linked into place (or
+#                          renamed after the same look, on a file system with no
+#                          hard links);
 #   secret_file_provision  a file that exists, or is generated and written.
 
 # The directory <path> is in.
@@ -141,16 +250,6 @@ secret_file_dir() { # <path>
   [ "$d" != "$1" ] || d=.
   [ -n "$d" ] || d=/
   echo "$d"
-}
-
-# The group of <path>, or nothing.
-path_group() { # <path>
-  local out
-  if out="$(stat -c '%g' -- "$1" 2>/dev/null)" && [[ "$out" =~ ^[0-9]+$ ]]; then
-    echo "$out"
-  elif out="$(stat -f '%g' -- "$1" 2>/dev/null)" && [[ "$out" =~ ^[0-9]+$ ]]; then
-    echo "$out"
-  fi
 }
 
 # 0 when a secret file owned by <uid> is acceptable: this user (<me>), root, or the
@@ -163,9 +262,9 @@ secret_owner_ok() { # <uid> <me> <dir owner>
 # 0 when <dir> keeps a mode of 600 and the owner on a file: an empty file is made
 # there with a mode of 666, set to 600 and read back, and removed. A file system
 # that ignores chmod (a Windows drive mounted in WSL, drvfs) shows every file as
-# 0777, or as 0700 owned by the mount's uid= whoever made it (umask=077): neither
-# can hold a secret. Run before anything secret is generated, so nothing is left
-# behind. A host that cannot say a file's mode is not judged.
+# 0777, or as 0700 owned by the mount's uid= whoever made it (umask=077): the first
+# is refused for its mode, the second for its owner when that is not you. Run before
+# anything secret is generated, so nothing is left behind. A host that cannot say a file's mode is not judged.
 secret_fs_probe() { # <dir>
   local probe="$1/.secret-probe.$$.$RANDOM" om mode uid me rc=0
   if ! (umask 000 && set -C && : >"$probe") 2>/dev/null; then
@@ -219,7 +318,7 @@ secret_file_check() { # <path>
   om="$(path_owner_mode "$f")" || return 0
   read -r uid mode <<<"$om"
   if ! secret_owner_ok "$uid" "$me" "$downer"; then
-    echo "[run] ERROR: $f is owned by uid $uid and chown to root did not take: this file system does not keep a file's owner (a Windows drive mounted in WSL, drvfs): keep this repository on the Linux file system" >&2
+    echo "[run] ERROR: $f is owned by uid $uid and chown to root did not take: this file system does not keep a file's owner (a Windows drive mounted in WSL, drvfs), or chown is blocked here (NFS root squash, an immutable flag, a read-only mount): keep this repository on the Linux file system, or chown the file yourself" >&2
     return 1
   fi
   if (( (8#$mode & 8#077) != 0 )); then
@@ -239,16 +338,45 @@ secret_file_check() { # <path>
   return 0
 }
 
+# Renames <tmp> to <dest> where nothing is: never replaces an entry, never moves
+# into a directory (or a link to one) at <dest>. GNU and BusyBox `mv -T -n`; a mv
+# that has no -T (BSD, macOS) is used plainly, after a look at <dest>. 0 only when
+# <tmp> is gone from its place.
+secret_rename_new() { # <tmp> <dest>
+  local err
+  if err="$(mv -T -n -- "$1" "$2" 2>&1)"; then
+    [ ! -e "$1" ] && [ ! -L "$1" ]
+    return
+  fi
+  case "$err" in
+    *ption* | *sage* | *llegal* | *nrecognized*) ;;
+    *) return 1 ;;
+  esac
+  if [ -e "$2" ] || [ -L "$2" ]; then return 1; fi
+  mv -- "$1" "$2" 2>/dev/null
+}
+
+# Removes the temporary files secret_file_write leaves when a signal ends it
+# between creating one and placing it: each holds the whole secret.
+secret_tmp_sweep() { # <dir...>
+  local d
+  for d in "$@"; do
+    rm -f -- "$d"/.secret-new.* 2>/dev/null
+  done
+  return 0
+}
+
 # Writes <text> and a line break to the secret file <path>, after the file system
 # is probed (secret_fs_probe, in <path>'s directory). The content is written whole
 # to a private temporary file in the same directory (never through an existing
 # entry), its size is checked, and it is put in place at once, so a failed write
 # leaves no partial file. <how>: new (default; an existing entry is an error: the
-# file is linked in, which never follows a link and never replaces), replace (the
+# file is linked in, which never follows a link and never replaces, or renamed with
+# mv -T -n on a file system with no hard links), replace (the
 # entry is removed first, never followed) or append (an existing file is judged,
 # secret_file_check, and replaced by itself plus the text, with its owner).
 secret_file_write() { # <path> <text> [new | replace | append]
-  local f="$1" how="${3:-new}" dir me tmp want="" nl=0 uid="" gid="" om
+  local f="$1" how="${3:-new}" dir me tmp want="" nl=0 uid="" gid="" om placed
   case "$how" in
     new | replace | append) ;;
     *) echo "[run] ERROR: secret_file_write: unknown mode '$how' (new, replace or append)" >&2; return 1 ;;
@@ -284,7 +412,7 @@ secret_file_write() { # <path> <text> [new | replace | append]
     return 1
   fi
   if [ "$how" = append ]; then
-    if ! mv -f -- "$tmp" "$f" 2>/dev/null; then
+    if ! mv -f -T -- "$tmp" "$f" 2>/dev/null && { [ -d "$f" ] || [ -L "$f" ] || ! mv -f -- "$tmp" "$f" 2>/dev/null; }; then
       rm -f -- "$tmp"
       echo "[run] ERROR: cannot write $f: nothing was changed" >&2
       return 1
@@ -294,13 +422,20 @@ secret_file_write() { # <path> <text> [new | replace | append]
   else
     if [ "$how" = replace ]; then rm -f -- "$f" 2>/dev/null; fi
     # link(2) never follows and never replaces; a file system with no hard links
-    # (exFAT, some network shares) gets a rename, after the same look.
-    if [ -e "$f" ] || [ -L "$f" ] || { ! ln -- "$tmp" "$f" 2>/dev/null && { [ -e "$f" ] || [ -L "$f" ] || ! mv -- "$tmp" "$f" 2>/dev/null; }; }; then
-      rm -f -- "$tmp"
+    # (exFAT, some network shares) gets a rename (secret_rename_new), after the same look.
+    placed=0
+    if [ -e "$f" ] || [ -L "$f" ]; then
+      :
+    elif ln -- "$tmp" "$f" 2>/dev/null; then
+      placed=1
+    elif secret_rename_new "$tmp" "$f"; then
+      placed=1
+    fi
+    rm -f -- "$tmp"
+    if [ "$placed" != 1 ]; then
       echo "[run] ERROR: cannot create $f (an entry is already there, or the directory is not writable)" >&2
       return 1
     fi
-    rm -f -- "$tmp"
   fi
   if ! secret_file_check "$f"; then
     [ "$how" = append ] || rm -f -- "$f"

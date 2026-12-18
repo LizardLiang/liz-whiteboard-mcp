@@ -10,12 +10,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO_DIR="$(pwd -P)"
+# shellcheck source=deploy/run-state.sh
+. deploy/run-state.sh
+# Before anything is provisioned, read as a secret or run: --stop included, since
+# it runs docker compose from this directory too. Only the owner of the checkout
+# (and a group of its own) may be able to write it, and the directories above it.
+checkout_trust_refusal "$REPO_DIR" || exit 1
 # shellcheck source=deploy/stack-config.sh
 . deploy/stack-config.sh
 # shellcheck source=deploy/edge-probe.sh
 . deploy/edge-probe.sh
-# shellcheck source=deploy/run-state.sh
-. deploy/run-state.sh
 
 # The supervisor's log, status and lock (README, "The supervisor").
 STATE_ARG="${RUN_STATE_DIR:-$REPO_DIR/deploy/.run}"
@@ -59,6 +63,10 @@ while :; do
 done
 CONFIG_MINE=0
 cleanup_run() {
+  # A signal in the middle of a secret write leaves its temporary file, which holds
+  # the whole secret. The run lock is still held (by this run, or by the supervisor
+  # it started), so no other run is writing: a file left here is a dead run's.
+  secret_tmp_sweep "$REPO_DIR" "$REPO_DIR/deploy" "$STATE_DIR"
   lock_release "$TOKEN"
   [[ "$CONFIG_MINE" -eq 0 ]] || rm -f -- "$STATE_DIR/config.yml"
 }

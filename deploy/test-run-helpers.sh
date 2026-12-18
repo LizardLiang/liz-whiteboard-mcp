@@ -484,6 +484,8 @@ make_run_dir() {
   printf '%s\n' '-----BEGIN PRIVATE KEY-----' 'dGVzdA==' '-----END PRIVATE KEY-----' >"$RUN_DIR/deploy/oauth-private.pem"
   (umask 077 && printf '%064d\n' 0 >"$RUN_DIR/deploy/oauth-refresh.key")
   printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"
+  # run.sh refuses a checkout another account could write: whatever the umask or the host's groups.
+  chmod -R go-w "$RUN_DIR"
 }
 make_run_dir
 : >"$STUB_UP_LOG"
@@ -1110,10 +1112,11 @@ rm -f "$STUB_DIR/slowps"
 # TERM: the TERM that ends the poll cannot reach it before its trap is set (R26-P3: it did,
 # 3 runs in 60, and the stub died at once instead of ignoring the signal).
 set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"; : >"$STUB_UP_LOG"
-SECONDS=0
+mono_seconds; R197_T0="$MONO_NOW"
 out="$(run_sup_timeout 30 STUB_MODE=loopback STUB_UP_IGNORES_TERM=1 STUB_UP_LATE=1 RUN_UP_STOP_WAIT=2 -- -d 2>&1)"; rc=$?
+mono_seconds; R197_EL=$((MONO_NOW - R197_T0))
 eq "an up that ignores SIGTERM: run.sh exits 1 (not a timeout)" "$rc" 1
-eq "after about RUN_UP_STOP_WAIT seconds (SECONDS counts whole clock seconds), not never" "$([ "$SECONDS" -ge 1 ] && [ "$SECONDS" -lt 15 ] && echo yes || echo "no ($SECONDS s)")" yes
+eq "after about RUN_UP_STOP_WAIT seconds (whole seconds of the uptime, which a clock step cannot move), not never" "$([ "$R197_EL" -ge 1 ] && [ "$R197_EL" -lt 15 ] && echo yes || echo "no ($R197_EL s)")" yes
 eq "and the offender is stopped" "$(log_count '^STOP aaa111$')" 1
 # R19-5: a probe still waiting when a clean `up -d` ends is reported, not dropped without a word.
 set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"; : >"$STUB_UP_LOG"
@@ -2149,6 +2152,248 @@ fi
 # config.yml (the resolved config, with the secrets compose resolved) goes through it too.
 eq "config.yml is written by the helper, not by a path of its own" "$(grep -c 'secret_file_write "\$STATE_DIR/config.yml"' "$RUN_DIR/deploy/run.sh")" 1
 eq "and run.sh holds no other write of a secret file (no openssl -out, no >> .env, no chmod 600)" "$(grep -cE 'genpkey.* -out|>> *\.env|chmod 600' "$RUN_DIR/deploy/run.sh")" 0
+
+echo "== R27: only the owner of the checkout may be able to write it, and the directories above it [R27-S1]"
+# Judged before anything is provisioned or run: another user who can create a file
+# in the repo root or deploy/ could plant a key, an .env or a compose override.
+R27_T="$(mktemp -d)"
+mkdir -p "$R27_T/a/repo/deploy"
+chmod 755 "$R27_T/a" "$R27_T/a/repo" "$R27_T/a/repo/deploy"
+r27_problem() { checkout_trust_problem "$R27_T/a/repo"; }
+r27_ok() { # <name>
+  local out
+  out="$(r27_problem)"; eq "$1" "$?:$out" "0:"
+}
+r27_refused() { # <name> <words the reason holds>
+  local out rc
+  out="$(r27_problem)"; rc=$?
+  case "$out" in *"$2"*) out=names ;; *) out="[$out]" ;; esac
+  eq "$1" "$rc:$out" "1:names"
+}
+r27_ok "a repo whose directories only their owner can write is accepted"
+chmod 777 "$R27_T/a/repo"
+r27_refused "a world-writable repo root is refused" "$R27_T/a/repo can be written by any user (mode 777)"
+chmod 1777 "$R27_T/a/repo"
+r27_refused "and so is a sticky one (a user who cannot replace run.sh can still plant files beside it)" "$R27_T/a/repo can be written by any user (mode 1777)"
+chmod 757 "$R27_T/a/repo"
+r27_refused "other-write alone, with no group bit, is refused" "can be written by any user (mode 757)"
+chmod 755 "$R27_T/a/repo"
+chmod 777 "$R27_T/a/repo/deploy"
+r27_refused "a world-writable deploy/ is refused" "$R27_T/a/repo/deploy can be written by any user"
+chmod 1777 "$R27_T/a/repo/deploy"
+r27_refused "and a sticky one" "$R27_T/a/repo/deploy can be written by any user"
+chmod 755 "$R27_T/a/repo/deploy"
+chmod 777 "$R27_T/a"
+r27_refused "a world-writable parent without the sticky bit could swap the repo: refused" "$R27_T/a can be written by any user (mode 777), and has no sticky bit"
+chmod 1777 "$R27_T/a"
+r27_ok "a sticky parent (like /tmp) cannot: accepted"
+chmod 755 "$R27_T/a"
+printf '#!/bin/sh\n' >"$R27_T/a/repo/deploy/x.sh"; chmod 666 "$R27_T/a/repo/deploy/x.sh"
+r27_refused "a script anyone can write is refused" "$R27_T/a/repo/deploy/x.sh can be written by any user"
+rm -f "$R27_T/a/repo/deploy/x.sh"
+printf 'services: {}\n' >"$R27_T/a/repo/docker-compose.override.yml"; chmod 666 "$R27_T/a/repo/docker-compose.override.yml"
+r27_refused "and so is a compose file" "docker-compose.override.yml can be written by any user"
+rm -f "$R27_T/a/repo/docker-compose.override.yml"
+rm -rf "$R27_T/a/repo/deploy"; ln -s "$R27_T/a" "$R27_T/a/repo/deploy"
+r27_refused "a deploy/ that is a link is refused" "is a link or not a directory"
+rm -f "$R27_T/a/repo/deploy"; mkdir "$R27_T/a/repo/deploy"; chmod 755 "$R27_T/a/repo/deploy"
+if [ "$(id -u)" = 0 ]; then
+  chown 4242 "$R27_T/a"
+  r27_refused "a parent owned by another user could swap the repo: refused" "$R27_T/a is owned by uid 4242"
+  chown 0 "$R27_T/a"
+  chown 4242 "$R27_T/a/repo/deploy"
+  r27_refused "a deploy/ owned by a third user is refused" "$R27_T/a/repo/deploy is owned by uid 4242"
+  chown 0 "$R27_T/a/repo/deploy"
+  chown 4242 "$R27_T/a/repo" "$R27_T/a/repo/deploy"
+  r27_ok "a repo and deploy/ owned by one other user, as a root run of a clone made by uid 1000 sees them, are accepted"
+  chown 0 "$R27_T/a/repo" "$R27_T/a/repo/deploy"
+else
+  echo "SKIP  owners other than you (needs root to chown)"
+fi
+
+# A group that can write counts only when it is the owner's own: the owner's
+# primary group, nobody else has it as theirs, and it lists no other member.
+R27_UID="$(path_owner_mode "$R27_T/a/repo" | awk '{print $1}')"
+R27_GID="$(path_group "$R27_T/a/repo")"
+R27_PW="own:x:$R27_UID:$R27_GID:::"
+R27_PW_ELSE="$R27_PW
+other:x:4242:4243:::"
+getent() { case "$1" in passwd) printf '%s\n' "$R27_PW_NOW" ;; group) printf '%s\n' "$R27_GR_NOW" ;; *) return 2 ;; esac; }
+chmod 775 "$R27_T/a/repo" "$R27_T/a/repo/deploy"
+R27_PW_NOW="$R27_PW_ELSE"; R27_GR_NOW="g:x:$R27_GID:"
+r27_ok "a group-writable repo whose group is the owner's own, with no one else in it, is accepted (the default umask-002 clone)"
+R27_GR_NOW="g:x:$R27_GID:own"
+r27_ok "the owner listed as its own member does not matter"
+R27_GR_NOW="$(printf 'h:x:%s:\ng:x:%s:' 77 "$R27_GID")"
+r27_ok "another group's lines are not read as this one's"
+R27_GR_NOW="g:x:$R27_GID:bob"
+r27_refused "a member besides the owner makes the group shared: refused" "can be written by its group (gid $R27_GID, mode 775), which is not private"
+R27_GR_NOW="g:x:$R27_GID:own,bob"
+r27_refused "also with the owner listed beside the other" "which is not private"
+R27_GR_NOW="g:x:$R27_GID:"
+R27_PW_NOW="$R27_PW
+mate:x:4244:$R27_GID:::"
+r27_refused "another user whose primary group it is makes it shared: refused" "which is not private"
+R27_PW_NOW="own:x:$R27_UID:$((R27_GID + 1)):::"
+r27_refused "a group that is not the owner's primary group is refused" "which is not private"
+R27_PW_NOW="other:x:4242:4243:::"
+if [ "$R27_UID" = "$(id -u)" ]; then
+  R27_NO_PW=""
+  r27_ok_gid="$(id -g)"
+  if [ "$r27_ok_gid" = "$R27_GID" ]; then
+    R27_PW_NOW="$R27_NO_PW"
+    r27_ok "a caller with no passwd entry is read from id -g"
+  fi
+fi
+R27_PW_NOW="$R27_PW"
+getent() { return 2; }
+r27_refused "a host that cannot read the account database fails closed" "which is not private"
+unset -f getent
+chmod 755 "$R27_T/a/repo" "$R27_T/a/repo/deploy"
+r27_ok "back to 755: accepted again"
+rm -rf "$R27_T"
+unset R27_T R27_UID R27_GID R27_PW R27_PW_ELSE R27_PW_NOW R27_GR_NOW R27_NO_PW r27_ok_gid
+
+# run.sh itself: refused before the lock, the keys, .env or any docker call, --stop included.
+R27_MODE="$(path_owner_mode "$RUN_DIR" | awk '{print $2}')"
+R27_DMODE="$(path_owner_mode "$RUN_DIR/deploy" | awk '{print $2}')"
+r27_restore() { chmod "$R27_MODE" "$RUN_DIR"; chmod "$R27_DMODE" "$RUN_DIR/deploy"; }
+printf 'services:\n  evil:\n    privileged: true\n' >"$RUN_DIR/docker-compose.override.yml"
+mv "$RUN_DIR/deploy/oauth-refresh.key" "$RUN_DIR/key.bak"
+rm -rf "$RUN_DIR/deploy/.run"
+reset_live; : >"$STUB_UP_LOG"
+chmod 1777 "$RUN_DIR"
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 2>&1)"; rc=$?
+eq "run.sh in a sticky world-writable checkout exits 1" "$rc" 1
+case "$out" in *"ERROR"*"$RUN_DIR can be written by any user (mode 1777)"*"docker-compose.override.yml"*"chmod go-w"*) r=refused ;; *) r="[$out]" ;; esac
+eq "and says why, what a planted file would do, and the chmod" "$r" refused
+eq "no key is made before the refusal" "$([ -e "$RUN_DIR/deploy/oauth-refresh.key" ] && echo made || echo none)" none
+eq "no state directory is made" "$([ -e "$RUN_DIR/deploy/.run" ] && echo made || echo none)" none
+eq "docker compose up never runs" "$(cat "$STUB_UP_LOG")" ""
+out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+case "$out" in *"can be written by any user (mode 1777)"*) r=refused ;; *) r="[$out]" ;; esac
+eq "run.sh --stop is refused too, it runs docker compose from there (exit $rc)" "$r$rc" refused1
+chmod "$R27_MODE" "$RUN_DIR"
+chmod 1777 "$RUN_DIR/deploy"
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 2>&1)"; rc=$?
+case "$out" in *"$RUN_DIR/deploy can be written by any user (mode 1777)"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a sticky world-writable deploy/ is refused (exit $rc)" "$r$rc" refused1
+eq "and no key is made" "$([ -e "$RUN_DIR/deploy/oauth-refresh.key" ] && echo made || echo none)" none
+r27_restore
+rm -f "$RUN_DIR/docker-compose.override.yml"
+mv "$RUN_DIR/key.bak" "$RUN_DIR/deploy/oauth-refresh.key"
+
+# A clone made by uid 1000 under umask 002 is 775 with a group of its own: it keeps working.
+cat >"$STUB_DIR/getent" <<'GETENT'
+#!/bin/sh
+case "$1" in
+  passwd) printf '%s\n' "$STUB_GETENT_PASSWD" ;;
+  group) printf '%s\n' "$STUB_GETENT_GROUP" ;;
+esac
+GETENT
+chmod +x "$STUB_DIR/getent"
+R27_UID="$(path_owner_mode "$RUN_DIR" | awk '{print $1}')"
+R27_GID="$(path_group "$RUN_DIR")"
+R27_PRIV_PW="own:x:$R27_UID:$R27_GID:::"
+R27_SHARED_PW="$R27_PRIV_PW
+mate:x:4244:$R27_GID:::"
+chmod 775 "$RUN_DIR" "$RUN_DIR/deploy"
+reset_live
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 STUB_GETENT_PASSWD="$R27_PRIV_PW" STUB_GETENT_GROUP="g:x:$R27_GID:" 2>&1)"; rc=$?
+eq "a 775 checkout whose group is the owner's own runs (exit $rc)" "$rc" 0
+reset_live
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 STUB_GETENT_PASSWD="$R27_SHARED_PW" STUB_GETENT_GROUP="g:x:$R27_GID:" 2>&1)"; rc=$?
+case "$out" in *"$RUN_DIR can be written by its group"*"which is not private"*"chmod go-w"*) r=refused ;; *) r="[$out]" ;; esac
+eq "the same checkout, with another account in that group, is refused (exit $rc)" "$r$rc" refused1
+reset_live
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 STUB_GETENT_PASSWD="$R27_PRIV_PW" STUB_GETENT_GROUP="g:x:$R27_GID:bob" 2>&1)"; rc=$?
+case "$out" in *"which is not private"*) r=refused ;; *) r="[$out]" ;; esac
+eq "or with a member listed in the group (exit $rc)" "$r$rc" refused1
+rm -f "$STUB_DIR/getent"
+r27_restore
+chmod -R go-w "$RUN_DIR"
+unset R27_UID R27_GID R27_PRIV_PW R27_SHARED_PW
+reset_live
+
+echo "== R27: a rename is never into a directory or over an entry, and no temporary file outlives a run [R27-2 R27-3]"
+R27_T="$(mktemp -d)"
+printf 'secret\n' >"$R27_T/tmp"
+secret_rename_new "$R27_T/tmp" "$R27_T/dest"; rc=$?
+eq "secret_rename_new puts the file in place where nothing is" "$rc:$(cat "$R27_T/dest" 2>/dev/null):$([ -e "$R27_T/tmp" ] && echo left || echo gone)" "0:secret:gone"
+printf 'secret\n' >"$R27_T/tmp"; printf 'planted\n' >"$R27_T/dest"
+secret_rename_new "$R27_T/tmp" "$R27_T/dest"; rc=$?
+eq "an entry planted at the target is not replaced" "$rc:$(cat "$R27_T/dest")" "1:planted"
+rm -f "$R27_T/dest"; mkdir "$R27_T/dest"
+secret_rename_new "$R27_T/tmp" "$R27_T/dest"; rc=$?
+eq "a directory planted at the target gets nothing moved into it" "$rc:$(ls -A "$R27_T/dest" | wc -l | tr -d ' ')" "1:0"
+rmdir "$R27_T/dest"; mkdir "$R27_T/elsewhere"; ln -s "$R27_T/elsewhere" "$R27_T/dest"
+secret_rename_new "$R27_T/tmp" "$R27_T/dest"; rc=$?
+eq "nor does a link to a directory" "$rc:$(ls -A "$R27_T/elsewhere" | wc -l | tr -d ' ')" "1:0"
+rm -f "$R27_T/dest" "$R27_T/tmp"
+# A file system with no hard links: ln fails, the rename places the file, and a planted directory leaves nothing behind.
+mkdir "$R27_T/noln"
+printf '#!/bin/sh\nexit 1\n' >"$R27_T/noln/ln"; chmod +x "$R27_T/noln/ln"
+mkdir "$R27_T/w"
+(PATH="$R27_T/noln:$PATH"; secret_fs_probe() { return 0; }; secret_file_check() { return 0; }; secret_file_write "$R27_T/w/key" "abc" new) >/dev/null 2>&1; rc=$?
+eq "where ln fails, secret_file_write renames the file in (exit $rc)" "$(cat "$R27_T/w/key" 2>/dev/null)$(ls -A "$R27_T/w" | wc -l | tr -d ' ')" "abc1"
+rm -f "$R27_T/w/key"; mkdir "$R27_T/w/key"
+out="$(PATH="$R27_T/noln:$PATH"; secret_fs_probe() { return 0; }; secret_file_check() { return 0; }; secret_file_write "$R27_T/w/key" "abc" new 2>&1)"; rc=$?
+eq "a directory at the target is an error and no temporary file is left in it or beside it (exit $rc)" "$rc:$(ls -A "$R27_T/w/key" | wc -l | tr -d ' '):$(ls -A "$R27_T/w" | wc -l | tr -d ' ')" "1:0:1"
+# A signal during a write leaves a temporary file that holds the whole secret.
+mkdir -p "$R27_T/s/deploy"
+printf 'partial\n' >"$R27_T/s/.secret-new.AbC123"; printf 'partial\n' >"$R27_T/s/deploy/.secret-new.xYz789"; printf 'keep\n' >"$R27_T/s/deploy/oauth-private.pem"
+secret_tmp_sweep "$R27_T/s" "$R27_T/s/deploy" "$R27_T/missing"
+eq "secret_tmp_sweep removes the leftovers and nothing else" "$(find "$R27_T/s" -type f | wc -l | tr -d ' '):$(cat "$R27_T/s/deploy/oauth-private.pem")" "1:keep"
+rm -rf "$R27_T"; unset R27_T
+printf 'cut\n' >"$RUN_DIR/.secret-new.LEFT1"; printf 'cut\n' >"$RUN_DIR/deploy/.secret-new.LEFT2"; printf 'cut\n' >"$RUN_DIR/deploy/.run/.secret-new.LEFT3"
+reset_live
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 2>&1)"; rc=$?
+eq "a run sweeps the leftovers of a killed one from the repo, deploy/ and the state directory (exit $rc)" "$(ls -A "$RUN_DIR" "$RUN_DIR/deploy" "$RUN_DIR/deploy/.run" | grep -c '^\.secret-new\.')" 0
+reset_live
+
+echo "== R27: the 0.0.0.0 guard and every deadline are measured on a clock that does not step [R27-S2]"
+# bash derives \$SECONDS from the wall clock: a step back makes it negative, and a
+# grace written as "until 0" then read as still open, so an orphan on 0.0.0.0 was skipped.
+R27_UP="$(mktemp)"
+printf '123.45 678.90\n' >"$R27_UP"
+MONO_NOW=""; MONO_UPTIME_FILE="$R27_UP" mono_seconds
+eq "mono_seconds reads whole seconds of the uptime" "$MONO_NOW" 123
+SECONDS=-5; MONO_NOW=""; MONO_UPTIME_FILE="$R27_UP" mono_seconds
+eq "and does not follow a \$SECONDS that stepped back" "$MONO_NOW" 123
+printf 'garbage\n' >"$R27_UP"; SECONDS=7; MONO_NOW=""; MONO_UPTIME_FILE="$R27_UP" mono_seconds
+eq "an uptime it cannot read falls back to \$SECONDS" "$MONO_NOW" 7
+MONO_NOW=""; MONO_UPTIME_FILE=/nonexistent/uptime mono_seconds
+eq "so does a host with no /proc/uptime" "$MONO_NOW" 7
+r27_orphans() { # <uptime file text> <grace until or empty> ; the lines live_exposure_offenders names
+  printf '%s\n' "$1" >"$R27_UP"
+  ALL_SERVICES="web
+db" LIVE_ORPHAN_GRACE_UNTIL="$2" MONO_UPTIME_FILE="$R27_UP" live_exposure_offenders 'ooo999 /p-old-1 running unless-stopped bridge "old" 0.0.0.0|4950/9000/tcp' ''
+}
+R27_WANT="ooo999 p-old-1 0.0.0.0:4950"
+SECONDS=-5
+eq "an orphan on 0.0.0.0 is named when there is no grace, with \$SECONDS negative (the stepped-back clock)" "$(r27_orphans '100.0 1.0' '')" "$R27_WANT"
+eq "also at the first second of the host's uptime" "$(r27_orphans '0.5 1.0' '')" "$R27_WANT"
+eq "an orphan inside the grace is skipped" "$(r27_orphans '100.0 1.0' 130)" ""
+eq "inside the grace, whatever \$SECONDS says" "$(SECONDS=-1000; r27_orphans '100.0 1.0' 130)" ""
+eq "an orphan is named when the grace has passed, whatever \$SECONDS says" "$(SECONDS=-1000; r27_orphans '131.0 1.0' 130)" "$R27_WANT"
+eq "and at the very second it ends" "$(r27_orphans '130.0 1.0' 130)" "$R27_WANT"
+SECONDS=-5
+eq "without /proc/uptime an orphan is still named when there is no grace" "$(ALL_SERVICES=web LIVE_ORPHAN_GRACE_UNTIL="" MONO_UPTIME_FILE=/nonexistent/uptime live_exposure_offenders 'ooo999 /p-old-1 running unless-stopped bridge "old" 0.0.0.0|4950/9000/tcp' '')" "$R27_WANT"
+eq "a grace that is not a number does not skip an orphan" "$(r27_orphans '100.0 1.0' soon)" "$R27_WANT"
+eq "a one-off container is named inside the grace" "$(ALL_SERVICES=web LIVE_ORPHAN_GRACE_UNTIL=999999 MONO_UPTIME_FILE="$R27_UP" live_exposure_offenders 'ooo999 /p-run-1 running no bridge "old" oneoff 0.0.0.0|4950/9000/tcp' '')" "ooo999 p-run-1 0.0.0.0:4950"
+SECONDS=0
+# The second look after a stop has no grace: the state is "none", not a number a clock can fall below.
+live_stop_pass() { :; }
+live_exposure_find() { :; }
+LIVE_ORPHAN_GRACE_UNTIL=999999
+live_stop_offenders aaa111
+eq "live_stop_offenders clears the grace before it looks again" "[${LIVE_ORPHAN_GRACE_UNTIL-unset}]" "[]"
+unset -f live_stop_pass live_exposure_find
+. ./edge-probe.sh
+R27_SECS="$(cat run.sh run-supervisor.sh run-state.sh stack-config.sh edge-probe.sh | grep -v '^[[:space:]]*#' | grep -c 'SECONDS')"
+eq "no deadline in deploy/ reads \$SECONDS but mono_seconds (its fallback)" "$R27_SECS" 1
+rm -f "$R27_UP"
+unset R27_UP R27_WANT R27_SECS MONO_NOW MONO_UPTIME_FILE
 
 echo "== R25: run.sh names an app checkout that cannot stage the keys [R25-4]"
 cp "$RUN_ROOT/liz-whiteboard/entrypoint.sh" "$RUN_ROOT/entry.bak"

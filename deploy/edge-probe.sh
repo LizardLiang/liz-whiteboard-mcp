@@ -429,6 +429,18 @@ dk_stop() { # <docker arguments>
   dk "$@"
 }
 
+# Sets MONO_NOW to whole seconds of a clock that does not step: the uptime in
+# $MONO_UPTIME_FILE (/proc/uptime: CLOCK_BOOTTIME, read without a fork), else
+# $SECONDS. Every deadline and grace in deploy/ is measured with it, never with
+# $SECONDS alone: bash derives $SECONDS from the wall clock, so a step back (NTP, a
+# resume) makes it negative, and a grace written as "until 0" then reads as still open.
+mono_seconds() {
+  local up=""
+  { read -r up _ <"${MONO_UPTIME_FILE:-/proc/uptime}"; } 2>/dev/null || up=""
+  up="${up%%.*}"
+  if [[ "$up" =~ ^[0-9]+$ ]]; then MONO_NOW="$up"; else MONO_NOW="$SECONDS"; fi
+}
+
 # What `docker inspect` is asked for, one line per container:
 #   <id> <name> <state> <restart policy> <network mode> <compose service or -> then
 #   publishall (-P), <HostIp>|<HostPort>/<containerPort>/<proto> for every binding in
@@ -451,12 +463,17 @@ INSPECT_FORMAT='{{.Id}} {{.Name}} {{.State.Status}} {{or .HostConfig.RestartPoli
 # offence (see live_stop_offenders), and nothing starts it again without an
 # operator command. A container whose compose service the config does not name
 # is an orphan `up --remove-orphans` removes: it is skipped until
-# LIVE_ORPHAN_GRACE_UNTIL ($SECONDS) has passed, so the poll does not refuse a
-# stack for a container compose is about to remove. A one-off container
+# LIVE_ORPHAN_GRACE_UNTIL (a mono_seconds value; empty means no grace at all) has
+# passed, so the poll does not refuse a stack for a container compose is about to
+# remove. A one-off container
 # (`compose run`) is never removed that way and is judged from the first poll.
 live_exposure_offenders() { # <inspect lines> <network verdicts>
   local lines="$1" verdicts="$2" id name state restart mode service rest tok hostip port target oid oname ok vname vreason
-  local alive ref
+  local alive ref in_grace=0
+  if [ -n "${LIVE_ORPHAN_GRACE_UNTIL:-}" ]; then
+    mono_seconds
+    if [ "$MONO_NOW" -lt "$LIVE_ORPHAN_GRACE_UNTIL" ] 2>/dev/null; then in_grace=1; fi
+  fi
   while read -r id name state restart mode service rest; do
     [ -n "$id" ] || continue
     name="${name#/}"
@@ -470,7 +487,7 @@ live_exposure_offenders() { # <inspect lines> <network verdicts>
         alive=0
         case "$restart" in always|unless-stopped|on-failure) ;; *) continue ;; esac ;;
     esac
-    if [ -n "${ALL_SERVICES:-}" ] && [ "$service" != "-" ] && [ "$SECONDS" -lt "${LIVE_ORPHAN_GRACE_UNTIL:-0}" ] &&
+    if [ -n "${ALL_SERVICES:-}" ] && [ "$service" != "-" ] && [ "$in_grace" -eq 1 ] &&
        ! grep -qxF -- "$service" <<<"$ALL_SERVICES" && [[ " $rest " != *" oneoff "* ]]; then
       continue
     fi
@@ -664,7 +681,7 @@ live_stop_offenders() { # <container ids>
   for _ in 1 2; do
     # shellcheck disable=SC2086
     live_stop_pass $ids
-    LIVE_ORPHAN_GRACE_UNTIL=0
+    LIVE_ORPHAN_GRACE_UNTIL=""
     # A look a signal cut (no output, a status) is not a clean look: it is unread.
     found="$(live_exposure_find)" || found="- the look was cut short (exit status $?)"
     left="$(awk '$1 != "-" && !seen[$2]++' <<<"$found")"
