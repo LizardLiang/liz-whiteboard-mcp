@@ -293,7 +293,9 @@ secret_file_write() { # <path> <text> [new | replace | append]
     if [ "$me" = 0 ] && [ -n "$uid" ] && [ "$uid" != 0 ]; then chown -h "$uid:${gid:-$uid}" -- "$f" 2>/dev/null || chown -h "$uid" -- "$f" 2>/dev/null || true; fi
   else
     if [ "$how" = replace ]; then rm -f -- "$f" 2>/dev/null; fi
-    if [ -e "$f" ] || [ -L "$f" ] || ! ln -- "$tmp" "$f" 2>/dev/null; then
+    # link(2) never follows and never replaces; a file system with no hard links
+    # (exFAT, some network shares) gets a rename, after the same look.
+    if [ -e "$f" ] || [ -L "$f" ] || { ! ln -- "$tmp" "$f" 2>/dev/null && { [ -e "$f" ] || [ -L "$f" ] || ! mv -- "$tmp" "$f" 2>/dev/null; }; }; then
       rm -f -- "$tmp"
       echo "[run] ERROR: cannot create $f (an entry is already there, or the directory is not writable)" >&2
       return 1

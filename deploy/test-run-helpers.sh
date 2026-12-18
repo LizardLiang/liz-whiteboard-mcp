@@ -1873,11 +1873,19 @@ out="$(run_sup STUB_MODE=loopback STUB_APP_CTX="$RUN_ROOT/old" STUB_UP_SECS=2 2>
 eq "and the function at the start of a line is (exit $rc)" "$rc" 0
 rm -rf "$RUN_ROOT/old"
 # R26-P2: a config.yml that cannot be written is not left, and no temporary file is.
-real_ln="$(command -v ln)"
+# A file system with no hard links: ln fails everywhere, and the write still lands (by rename).
+r="$(
+  d="$(mktemp -d)"; printf '#!/bin/sh\nexit 1\n' >"$d/ln"; chmod +x "$d/ln"; mkdir "$d/w"
+  PATH="$d:$PATH"; secret_file_write "$d/w/k" topsecret 2>&1; echo "rc=$? $(cat "$d/w/k") left=$(ls -A "$d/w" | wc -l | tr -d ' ')"
+  rm -rf "$d"
+)"
+eq "a file system without hard links: the secret is still written, whole" "$r" "rc=0 topsecret left=1"
+real_ln="$(command -v ln)"; real_mv="$(command -v mv)"
 printf '#!/bin/sh\ncase "$*" in *config.yml*) exit 1 ;; esac\nexec %s "$@"\n' "$real_ln" >"$STUB_DIR/ln"; chmod +x "$STUB_DIR/ln"
+printf '#!/bin/sh\ncase "$*" in *config.yml*) exit 1 ;; esac\nexec %s "$@"\n' "$real_mv" >"$STUB_DIR/mv"; chmod +x "$STUB_DIR/mv"
 reset_live
 out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
-rm -f "$STUB_DIR/ln"
+rm -f "$STUB_DIR/ln" "$STUB_DIR/mv"
 case "$out" in *"cannot write"*"config.yml"*) r=refused ;; *) r="[$out]" ;; esac
 eq "a config.yml that cannot be put in place stops the run (exit $rc)" "$r$rc" refused1
 eq "and neither it nor a temporary file is left" "$(ls -A "$STATE" | grep -cE '^config\.yml$|secret-new')" 0
