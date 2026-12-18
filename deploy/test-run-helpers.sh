@@ -1604,6 +1604,115 @@ if [ "$(id -u)" = 0 ]; then
 else
   echo "SKIP  a state directory owned by another user: needs root to make one"
 fi
+echo "== R24: the state directory has no group or other bits, is resolved once, and its files are private [R24-S3 R24-S4]"
+mkdir -m 755 "$SD_ROOT/readable"; chmod 755 "$SD_ROOT/readable"
+out="$(run_sup STUB_MODE=loopback RUN_STATE_DIR="$SD_ROOT/readable" 2>&1)"; rc=$?
+case "$out" in *"can be read by its group or others (mode 755"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a state directory with mode 755 is refused (exit $rc)" "$r$rc" refused1
+eq "and nothing is written into it" "$(ls -A "$SD_ROOT/readable" | wc -l | tr -d ' ')" 0
+mkdir "$SD_ROOT/half"; chmod 750 "$SD_ROOT/half"
+out="$(run_sup STUB_MODE=loopback RUN_STATE_DIR="$SD_ROOT/half" 2>&1)"; rc=$?
+case "$out" in *"can be read by its group or others (mode 750"*) r=refused ;; *) r="[$out]" ;; esac
+eq "mode 750 is refused too (exit $rc)" "$r$rc" refused1
+eq "a state file made under umask 000 is still mode 600" "$(umask 000; fresh_write "$SD_ROOT/f600" x; path_owner_mode "$SD_ROOT/f600" | awk '{print $2}')" 600
+eq "and so is an empty one" "$(umask 000; fresh_file "$SD_ROOT/f600e"; path_owner_mode "$SD_ROOT/f600e" | awk '{print $2}')" 600
+reset_live
+run_attached loopback
+modes="$(for f in status supervisor.log up.log; do path_owner_mode "$STATE/$f" | awk '{print $2}'; done | sort -u | tr '\n' ' ')"
+eq "after a run, status, supervisor.log and up.log are mode 600" "$modes" "600 "
+# One resolution: STATE_DIR is the physical path that was judged, however the name was written.
+mkdir -m 700 "$SD_ROOT/phys"; ln -s "$SD_ROOT/phys" "$SD_ROOT/via"
+r="$(prepare_state_dir "$SD_ROOT/via/sub" "$RUN_DIR" >/dev/null 2>&1; echo "$STATE_DIR")"
+eq "a name through a linked parent: STATE_DIR is the physical path" "$r" "$(cd -P "$SD_ROOT/phys" && pwd -P)/sub"
+case "$(state_dir_problem "$SD_ROOT/via/sub" "$RUN_DIR")" in *"not the physical path"*) r=refused ;; *) r="[$(state_dir_problem "$SD_ROOT/via/sub" "$RUN_DIR")]" ;; esac
+eq "a path that is not physical is not judged (it could be swapped)" "$r" refused
+# The default state directory lives in <repo>/deploy: a clone made under umask 002, or
+# a user's clone run by root, has a group-writable or foreign deploy/ and still works.
+chmod 775 "$RUN_DIR/deploy"
+reset_live
+run_attached loopback
+eq "a group-writable deploy/ (umask 002 clone): the default state directory is accepted" "$rc" 0
+chmod 755 "$RUN_DIR/deploy"
+mkdir -p "$SD_ROOT/g/run"; chmod 700 "$SD_ROOT/g/run"; chmod 775 "$SD_ROOT/g"
+out="$(run_sup STUB_MODE=loopback RUN_STATE_DIR="$SD_ROOT/g/run" 2>&1)"; rc=$?
+case "$out" in *"which its group or others can write"*) r=refused ;; *) r="[$out]" ;; esac
+eq "but the same parent for any other directory is still refused (exit $rc)" "$r$rc" refused1
+chmod 755 "$SD_ROOT/g"
+
+echo "== R24: key files keep their owner, and an unusable one is named [R24-S2 R24-5 R24-S8]"
+if [ "$(id -u)" = 0 ]; then
+  chown 65534 "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/deploy/oauth-refresh.key"
+  reset_live
+  run_attached loopback
+  eq "as root: a key owned by another uid is not handed to uid 1000 (owner stays 65534)" "$(path_owner_mode "$RUN_DIR/deploy/oauth-private.pem" | awk '{print $1}')$(path_owner_mode "$RUN_DIR/deploy/oauth-refresh.key" | awk '{print $1}')" 6553465534
+  chown 0 "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/deploy/oauth-refresh.key"
+  reset_live
+  run_attached loopback
+  eq "as root: a root-owned key stays root-owned" "$(path_owner_mode "$RUN_DIR/deploy/oauth-private.pem" | awk '{print $1}')$(path_owner_mode "$RUN_DIR/deploy/oauth-refresh.key" | awk '{print $1}')" 00
+else
+  echo "SKIP  key owners under root: needs root to make a foreign-owned file"
+fi
+chmod 644 "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/deploy/oauth-refresh.key"
+reset_live
+run_attached loopback
+eq "keys with mode 644 are made 600 and the run goes on" "$rc$(path_owner_mode "$RUN_DIR/deploy/oauth-private.pem" | awk '{print $2}')$(path_owner_mode "$RUN_DIR/deploy/oauth-refresh.key" | awk '{print $2}')" 0600600
+printf '#!/bin/sh\nexit 0\n' >"$STUB_DIR/chmod"; chmod +x "$STUB_DIR/chmod"
+/bin/chmod 644 "$RUN_DIR/deploy/oauth-refresh.key"
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+case "$out" in *"oauth-refresh.key has mode 644 and chmod 600 did not take"*"drvfs"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a key whose mode chmod cannot change (drvfs) is refused with the reason (exit $rc)" "$r$rc" refused1
+rm -f "$STUB_DIR/chmod"
+/bin/chmod 600 "$RUN_DIR/deploy/oauth-refresh.key"
+mv "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/key.pem.bak"; mkdir "$RUN_DIR/deploy/oauth-private.pem"
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+case "$out" in *"oauth-private.pem is a directory"*"plain docker compose up"*"rmdir"*) r=says-why ;; *) r="[$out]" ;; esac
+eq "a directory where the signing key belongs (plain docker compose up) is named with its fix (exit $rc)" "$r$rc" says-why1
+rmdir "$RUN_DIR/deploy/oauth-private.pem"; mv "$RUN_DIR/key.pem.bak" "$RUN_DIR/deploy/oauth-private.pem"
+
+echo "== R24: config.yml does not outlive a run.sh that never started a supervisor [R24-10]"
+rm -f "$STATE/supervisor.log"; mkdir "$STATE/supervisor.log"
+reset_live
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+case "$out" in *"cannot create"*"supervisor.log"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a run.sh that cannot make its log exits 1 (exit $rc)" "$r$rc" refused1
+eq "and leaves no config.yml" "$([ -e "$STATE/config.yml" ] && echo left || echo gone)" gone
+rmdir "$STATE/supervisor.log"
+
+echo "== R24: no signal trap of run.sh calls read, directly or through a function [R24-6]"
+# A trap handler that runs the read builtin while a nap (read -t) is under way makes
+# bash clear the nap's timeout, and the nap never ends (seen with bash 5.2): the
+# handlers of run.sh may only set variables. Names of functions the handler calls
+# are followed through run.sh and run-state.sh.
+trap_handler_reads() { # <script>: prints "<handler> -> <function>" for each offender
+  local script="$1" handler fn seen="" queue line
+  local -a todo=()
+  fn_body() { # <name>
+    awk -v n="$1" '$0 ~ "^" n "\\(\\) \\{" { p = 1; print; if ($0 ~ /}[[:space:]]*$/) exit; next } p { print } p && /^}/ { exit }' "$script" "$PWD/run-state.sh" | sed 's/#.*//'
+  }
+  while read -r handler; do
+    todo=("$handler")
+    seen=" $handler "
+    while [ "${#todo[@]}" -gt 0 ]; do
+      fn="${todo[0]}"; todo=("${todo[@]:1}")
+      line="$(fn_body "$fn")"
+      if grep -Eq '(^|[^A-Za-z_-])read[[:space:]]' <<<"$line"; then echo "$handler -> $fn"; fi
+      for w in $(grep -Eo '[A-Za-z_][A-Za-z0-9_]*' <<<"$line" | sort -u); do
+        case "$seen" in *" $w "*) continue ;; esac
+        [ -n "$(fn_body "$w")" ] || continue
+        seen="$seen$w "
+        todo+=("$w")
+      done
+    done
+  done < <(grep -E "^trap [A-Za-z_]+ [A-Z ]*(INT|TERM|HUP|PIPE|QUIT|USR1|USR2)" "$script" | awk '{print $2}' | sort -u)
+}
+eq "run.sh's INT, TERM, HUP and PIPE handlers reach no read" "$(trap_handler_reads "$PWD/run.sh" | tr '\n' ' ')" ""
+BAD_RUN="$(mktemp)"
+printf 'on_signal() { read -r x <f; }\ntrap on_signal INT TERM\n' >"$BAD_RUN"
+eq "and the check fires on a handler that reads" "$(trap_handler_reads "$BAD_RUN" | tr '\n' ' ')" "on_signal -> on_signal "
+printf 'on_signal() { helper; }\nhelper() { proc_gone; }\nproc_gone() { read -r y <g; }\ntrap on_signal TERM\n' >"$BAD_RUN"
+eq "and on a handler that reaches a read through functions" "$(trap_handler_reads "$BAD_RUN" | tr '\n' ' ')" "on_signal -> proc_gone "
+rm -f "$BAD_RUN"
+
 # Links planted in a private state directory are replaced, never written through,
 # and an old state.sh is removed, never run.
 for f in supervisor.log status config.yml up.log up.pid supervisor.log.1; do rm -rf "$STATE/$f"; ln -s "$SD_ROOT/victim" "$STATE/$f"; done
@@ -1805,13 +1914,17 @@ out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 PATH="$STUB_DIR:$SANDBOX" 2>&1)
 eq "a setsid and a perl that both fail: the supervisor still starts and the run exits 0" "$rc" 0
 case "$out" in *"its own process group only"*) r=group ;; *) r="[$out]" ;; esac
 eq "and run.sh says it is in a process group only" "$r" group
-sandbox setsid
-printf '#!/bin/sh\nexit 1\n' >"$SANDBOX/setsid"; chmod +x "$SANDBOX/setsid"
-reset_live
-out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 PATH="$STUB_DIR:$SANDBOX" 2>&1)"; rc=$?
-eq "a setsid that fails, a working perl: the run exits 0" "$rc" 0
-case "$out" in *"its own session (perl)"*) r=perl ;; *) r="[$out]" ;; esac
-eq "and the supervisor is in a session made by perl" "$r" perl
+if command -v perl >/dev/null 2>&1; then
+  sandbox setsid
+  printf '#!/bin/sh\nexit 1\n' >"$SANDBOX/setsid"; chmod +x "$SANDBOX/setsid"
+  reset_live
+  out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 PATH="$STUB_DIR:$SANDBOX" 2>&1)"; rc=$?
+  eq "a setsid that fails, a working perl: the run exits 0" "$rc" 0
+  case "$out" in *"its own session (perl)"*) r=perl ;; *) r="[$out]" ;; esac
+  eq "and the supervisor is in a session made by perl" "$r" perl
+else
+  echo "SKIP  the session made by perl: perl is not installed"
+fi
 rm -rf "$SANDBOX"
 reset_live
 

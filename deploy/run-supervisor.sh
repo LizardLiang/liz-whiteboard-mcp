@@ -107,6 +107,7 @@ await_pid() { # <pid> <seconds>
 # more than a line, however fast the containers print. (The state directory is
 # private: nobody else can plant an entry there; see prepare_state_dir.)
 up_log_writer() {
+  umask 077 # the new up.log awk makes after each cut is as private as the first
   UP_LOG="$UP_LOG" awk -v cap="$RUN_LOG_MAX_BYTES" '
     {
       print > ENVIRON["UP_LOG"]
@@ -225,9 +226,6 @@ up_identity_holds() { # <pid> <start> <token>
   [ "$2" != - ] && now="$(proc_start "$1")" && [ "$now" = "$2" ] && proc_env_token "$1" "$3"
 }
 
-# Recovery: the supervisor of the last run ended mid-run (killed, the OOM killer, a
-# reboot). Its `up` is ended when its identity holds, the project is judged once
-# more like after a normal run, and then stopped.
 # The processes (the docker CLI of `up` and the compose plugin under it) whose
 # environment holds LIZ_RUN_TOKEN=<token>. Needs /proc; prints nothing without it.
 procs_with_token() { # <token>
@@ -240,6 +238,9 @@ procs_with_token() { # <token>
   return 0
 }
 
+# Recovery: the supervisor of the last run ended mid-run (killed, the OOM killer, a
+# reboot). Its `up` is ended when its identity holds, the project is judged once
+# more like after a normal run, and then stopped.
 if [ "$MODE" = recover ]; then
   echo "[run] recovery: the supervisor of the last run ended without a result"
   up_pid="" up_start="" up_token=""

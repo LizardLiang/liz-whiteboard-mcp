@@ -55,27 +55,61 @@ while :; do
     echo "[run] ERROR: the recovery ended with status $rc (log $STATE_DIR/supervisor.log): fix what it reports, then run deploy/run.sh again" >&2
     exit "$rc"
   fi
-  TOKEN="$(run_token)"
+  TOKEN="$(run_token)" || { echo "[run] ERROR: cannot make a run token (no /dev/urandom or openssl)" >&2; exit 1; }
 done
-trap 'lock_release "$TOKEN"' EXIT
+CONFIG_MINE=0
+cleanup_run() {
+  lock_release "$TOKEN"
+  [[ "$CONFIG_MINE" -eq 0 ]] || rm -f -- "$STATE_DIR/config.yml"
+}
+trap cleanup_run EXIT
 # Files an older run.sh left (it sourced state.sh; nothing is sourced now).
 rm -f -- "$STATE_DIR/state.sh" "$STATE_DIR/supervisor.pid" "$STATE_DIR/status.tmp"
 
+# A key file that is missing when the stack starts is made by Docker as a
+# directory at the bind source: say so, and how to fix it, before anything else.
+refuse_key_dir() { # <path>
+  if [[ -d "$1" ]]; then
+    echo "[run] ERROR: $1 is a directory (Docker makes one when the stack is started without the key, for example by a plain docker compose up): remove it (rmdir $1) and run deploy/run.sh again" >&2
+    exit 1
+  fi
+}
+
+# Both keys must be readable by their owner only. A file system that ignores chmod
+# (a Windows drive mounted in WSL, drvfs) shows every file as mode 0777: keep the
+# repository on the Linux file system there. A host that cannot say a file's mode
+# is not judged.
+require_private_key() { # <path>
+  local om mode
+  chmod 600 "$1" 2>/dev/null || true
+  om="$(path_owner_mode "$1")" || return 0
+  mode="${om#* }"
+  if (( (8#$mode & 8#077) != 0 )); then
+    echo "[run] ERROR: $1 has mode $mode and chmod 600 did not take: on a Windows drive mounted in WSL (drvfs) every file looks world-readable; keep this repository on the Linux file system. Elsewhere, run: chmod 600 $1" >&2
+    exit 1
+  fi
+}
+
 KEYFILE="deploy/oauth-private.pem"
-if [[ ! -f "$KEYFILE" ]]; then
+refuse_key_dir "$KEYFILE"
+if [[ ! -e "$KEYFILE" && ! -L "$KEYFILE" ]]; then
   echo "[run] generating persistent RS256 signing key → $KEYFILE"
-  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$KEYFILE" 2>/dev/null
+  if ! (umask 077 && openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$KEYFILE"); then
+    echo "[run] ERROR: could not write $KEYFILE (needs openssl; its message is above)" >&2
+    exit 1
+  fi
+elif [[ -L "$KEYFILE" || ! -f "$KEYFILE" ]]; then
+  echo "[run] ERROR: $KEYFILE is a link or not a file: restore the key from your backup of it, or remove it to make a new one (every MCP client then signs in again)" >&2
+  exit 1
 fi
+require_private_key "$KEYFILE"
 
 # The key the app signs refresh tokens with (OAUTH_REFRESH_KEY_FILE in
 # docker-compose.yml): 32 random bytes, hex, mode 0600, created new (never
 # through a file or link already there). Keep it out of the database backup;
 # losing or changing it signs every MCP client out (they authorize again).
 REFRESH_KEYFILE="deploy/oauth-refresh.key"
-if [[ -d "$REFRESH_KEYFILE" ]]; then
-  echo "[run] ERROR: $REFRESH_KEYFILE is a directory (Docker makes one when the stack starts without the key): remove it (rmdir $REFRESH_KEYFILE) and run deploy/run.sh again" >&2
-  exit 1
-fi
+refuse_key_dir "$REFRESH_KEYFILE"
 if [[ ! -e "$REFRESH_KEYFILE" && ! -L "$REFRESH_KEYFILE" ]]; then
   echo "[run] generating the refresh-token key → $REFRESH_KEYFILE"
   REFRESH_KEY="$(openssl rand -hex 32)"
@@ -84,31 +118,18 @@ if [[ ! -e "$REFRESH_KEYFILE" && ! -L "$REFRESH_KEYFILE" ]]; then
     exit 1
   fi
   unset REFRESH_KEY
-  chmod 600 "$REFRESH_KEYFILE"
 elif [[ -L "$REFRESH_KEYFILE" || ! -f "$REFRESH_KEYFILE" ]] ||
      [[ "$(tr -d '[:space:]' <"$REFRESH_KEYFILE" 2>/dev/null | wc -c | tr -d ' ')" -lt 32 ]]; then
   # The app refuses a key shorter than 32 characters.
   echo "[run] ERROR: $REFRESH_KEYFILE is a link, not a file, or holds fewer than 32 characters: restore the key from your backup of it, or remove it to make a new one (every MCP client then signs in again)" >&2
   exit 1
 fi
+require_private_key "$REFRESH_KEYFILE"
 
-# The app reads both keys as its unprivileged user (bun, uid 1000 in the image;
-# APP_KEY_UID changes it). Bind mounts keep the host owner, so a key that root
-# made (mode 0600) would be unreadable there: run as root, run.sh hands a
-# root-owned key to that uid, nothing else.
-if [[ "$(id -u)" == 0 ]]; then
-  APP_KEY_UID="${APP_KEY_UID:-1000}"
-  if ! [[ "$APP_KEY_UID" =~ ^[0-9]{1,9}$ ]]; then
-    echo "[run] ERROR: APP_KEY_UID=$APP_KEY_UID is not a uid" >&2
-    exit 1
-  fi
-  for key in "$KEYFILE" "$REFRESH_KEYFILE"; do
-    if [[ -f "$key" && ! -L "$key" && "$(path_owner_mode "$key" | cut -d' ' -f1)" == 0 ]]; then
-      chown -h "$APP_KEY_UID" "$key"
-    fi
-  done
-fi
-
+# Both key files keep the owner and mode they have here (0600). The app image reads
+# them as root first and gives its unprivileged user its own copy (liz-whiteboard's
+# entrypoint.sh), so no host file is handed to any uid: it works whoever owns the
+# files, with rootless Docker and Podman too.
 # .env is auto-loaded by docker compose for ${VAR} interpolation.
 if ! grep -q '^MCP_CLIENT_SECRET=' .env 2>/dev/null; then
   {
@@ -209,6 +230,8 @@ if ! fresh_write "$STATE_DIR/config.yml" "$STACK_CONFIG"; then
   echo "[run] ERROR: cannot write $STATE_DIR/config.yml" >&2
   exit 1
 fi
+# Until a supervisor holds it, this run.sh owns the file and removes it on any exit.
+CONFIG_MINE=1
 
 echo "[run] stack → ${PUBLIC_URL:-http://localhost:$CADDY_DEFAULT_PORT}   (app at /, MCP at /mcp)"
 if [[ -z "$WANT_PROXY_IP" ]]; then
@@ -259,6 +282,7 @@ LAUNCH_OK=1
 launch_supervisor run "$TOKEN" "${PROBE_URL:--}" "$RECREATE" "$@" || LAUNCH_OK=0
 # The lock and the supervisor carry LAUNCH_TOKEN now (a new one per attempt).
 TOKEN="$LAUNCH_TOKEN"
+[[ "$LAUNCH_OK" -eq 0 ]] || CONFIG_MINE=0 # the supervisor removes it when it finishes
 if [[ "$LAUNCH_OK" -eq 0 ]]; then
   echo "[run] ERROR: the supervisor did not start (log $LOG)" >&2
   exit 1

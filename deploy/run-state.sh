@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The state directory, the run lock and the supervisor start of deploy/run.sh and
-# deploy/run-supervisor.sh (sourced, not run; needs deploy/edge-probe.sh for knob).
+# deploy/run-supervisor.sh (sourced, not run).
 # What the supervisor does and why: README, "The supervisor". Shared here:
 #   - the state directory: refused unless only this user (or root) can change it;
 #   - files in it: each created new (an entry already there is removed, never
@@ -41,65 +41,82 @@ path_owner_mode() { # <path>
 }
 
 # Words for why <dir> cannot hold run state, or nothing (returns 0) when it can.
-# Refused: a symbolic link; not a directory; owned by anyone but this user or
-# root; writable by its group or others; inside a directory another user could
-# change (owned by someone else, or writable by group or others without the
-# sticky bit /tmp has). The directories that hold <repo dir> are not judged: who
-# can change them can change these scripts. A mode or owner this host cannot
-# read is refused.
-state_dir_problem() { # <dir> <repo dir, physical>
-  local dir me om uid mode p
+# <dir> is a physical path (no link in it: prepare_state_dir resolves it once and
+# passes that string); it is judged as written, never resolved again, and the
+# judgement ends by checking that it still names the same directory. Refused: a
+# symbolic link; not a directory; owned by anyone but this user or root; with any
+# group or other permission bit at all (the run's log, status and config hold
+# secrets); inside a directory another user could change (owned by someone else,
+# or writable by group or others without the sticky bit /tmp has). The directories
+# that hold <repo dir> are not judged, and nor is <repo dir>/deploy (the default
+# state directory lives in it): who can change them can change these scripts. A
+# mode or owner this host cannot read is refused.
+state_dir_problem() { # <dir, physical> <repo dir, physical>
+  local dir="$1" me om uid mode p
   me="$(id -u)"
-  if [ -L "$1" ]; then echo "is a symbolic link"; return 1; fi
-  if [ ! -d "$1" ]; then echo "is not a directory"; return 1; fi
-  dir="$(cd -P -- "$1" 2>/dev/null && pwd -P)" || { echo "cannot be entered"; return 1; }
+  if [ -L "$dir" ]; then echo "is a symbolic link"; return 1; fi
+  if [ ! -d "$dir" ]; then echo "is not a directory"; return 1; fi
+  if [ "$(cd -P -- "$dir" 2>/dev/null && pwd -P)" != "$dir" ]; then echo "is not the physical path of a directory (resolve it once, then judge that path)"; return 1; fi
   om="$(path_owner_mode "$dir")" || { echo "has an owner and mode this host cannot read (no stat -c or stat -f)"; return 1; }
   read -r uid mode <<<"$om"
   if [ "$uid" != "$me" ] && [ "$uid" != 0 ]; then echo "is owned by uid $uid, not by you ($me) or root"; return 1; fi
   if (( (8#$mode & 8#022) != 0 )); then echo "is writable by its group or others (mode $mode)"; return 1; fi
+  if (( (8#$mode & 8#077) != 0 )); then echo "can be read by its group or others (mode $mode; chmod 700 it)"; return 1; fi
   if [ ! -w "$dir" ] || [ ! -x "$dir" ]; then echo "is not writable by you (owner uid $uid, mode $mode)"; return 1; fi
   p="$dir"
   while [ "$p" != / ]; do
     p="${p%/*}"
     [ -n "$p" ] || p=/
     case "$2/" in "${p%/}/"*) break ;; esac
+    [ "$p" != "$2/deploy" ] || continue
     om="$(path_owner_mode "$p")" || { echo "is inside $p, whose owner and mode this host cannot read"; return 1; }
     read -r uid mode <<<"$om"
     if [ "$uid" != "$me" ] && [ "$uid" != 0 ]; then echo "is inside $p, owned by uid $uid (another user could swap it)"; return 1; fi
     if (( (8#$mode & 8#022) != 0 && (8#$mode & 8#1000) == 0 )); then echo "is inside $p, which its group or others can write (mode $mode, no sticky bit)"; return 1; fi
   done
+  if [ "$(cd -P -- "$dir" 2>/dev/null && pwd -P)" != "$dir" ]; then echo "is not the physical path of a directory, or changed while it was judged"; return 1; fi
   return 0
 }
 
-# Makes <dir> (mode 700) when it does not exist, then judges it
-# (state_dir_problem). Sets STATE_DIR to its physical path and LOCK; prints the
-# refusal and returns 1 when it cannot be used. Never falls back to another
-# directory: --stop and the next run must find the same one.
+# Makes <dir> (mode 700) when it does not exist, resolves it ONCE to its physical
+# path, and judges that path (state_dir_problem). Sets STATE_DIR to that same
+# string (it is never resolved a second time, so nothing swapped in between is
+# used) and LOCK; prints the refusal and returns 1 when it cannot be used. Never
+# falls back to another directory: --stop and the next run must find the same one.
 prepare_state_dir() { # <dir> <repo dir, physical> [create: 1 (default) or 0]
-  local why
+  local why resolved=""
   if [ "${3:-1}" = 1 ] && [ ! -e "$1" ] && [ ! -L "$1" ]; then
     (umask 077 && mkdir -p -- "$1") 2>/dev/null
   fi
-  if ! why="$(state_dir_problem "$1" "$2")"; then
-    echo "[run] ERROR: the state directory $1 (RUN_STATE_DIR) $why. It holds the supervisor's log, status and lock, so only you (or root) may be able to change it: use a directory of your own with mode 700, for example RUN_STATE_DIR=\$HOME/.liz-run (on a Windows drive mounted in WSL every directory is writable by all: use one on the Linux file system)." >&2
+  if [ -L "$1" ]; then
+    why="is a symbolic link"
+  elif [ ! -d "$1" ]; then
+    why="is not a directory"
+  elif ! resolved="$(cd -P -- "$1" 2>/dev/null && pwd -P)" || [ -z "$resolved" ]; then
+    why="cannot be entered"
+  else
+    why="$(state_dir_problem "$resolved" "$2")" || true
+  fi
+  if [ -n "$why" ]; then
+    echo "[run] ERROR: the state directory $1 (RUN_STATE_DIR) $why. It holds the supervisor's log, status and lock, so only you (or root) may be able to read or change it: use a directory of your own with mode 700, for example RUN_STATE_DIR=\$HOME/.liz-run (on a Windows drive mounted in WSL every directory is writable by all: use one on the Linux file system)." >&2
     return 1
   fi
-  STATE_DIR="$(cd -P -- "$1" && pwd -P)"
+  STATE_DIR="$resolved"
   LOCK="$STATE_DIR/lock"
 }
 
-# Writes <text> and a line break to <file>, created new: what was there (a file,
-# or a link someone planted) is removed first, and noclobber refuses an entry
-# that appears in between.
+# Writes <text> and a line break to <file>, created new and private (mode 600):
+# what was there (a file, or a link someone planted) is removed first, and
+# noclobber refuses an entry that appears in between.
 fresh_write() { # <file> <text>
   rm -f -- "$1" 2>/dev/null
-  (set -C && printf '%s\n' "$2" >"$1") 2>/dev/null
+  (umask 077 && set -C && printf '%s\n' "$2" >"$1") 2>/dev/null
 }
 
-# Creates <file> empty and new (see fresh_write).
+# Creates <file> empty, new and private (see fresh_write).
 fresh_file() { # <file>
   rm -f -- "$1" 2>/dev/null
-  (set -C && : >"$1") 2>/dev/null
+  (umask 077 && set -C && : >"$1") 2>/dev/null
 }
 
 # A new random run token: 32 hex digits.
