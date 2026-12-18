@@ -1675,13 +1675,15 @@ if [ "$(id -u)" = 0 ]; then
   chown 65534 "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/deploy/oauth-refresh.key"
   reset_live
   run_attached loopback
-  eq "as root: a key owned by another uid is handed to root, never to uid 1000 (R25-S1)" "$(path_owner_mode "$RUN_DIR/deploy/oauth-private.pem" | awk '{print $1}')$(path_owner_mode "$RUN_DIR/deploy/oauth-refresh.key" | awk '{print $1}')" 00
-  case "$out" in *"oauth-private.pem was owned by uid 65534: now owned by root"*) r=says ;; *) r="[$out]" ;; esac
-  eq "and says so, after reading the owner back" "$r" says
+  eq "as root: a key owned by another uid is refused by the walk (R28-S2), never handed to anyone (exit $rc)" "$rc$(path_owner_mode "$RUN_DIR/deploy/oauth-private.pem" | awk '{print $1}')$(path_owner_mode "$RUN_DIR/deploy/oauth-refresh.key" | awk '{print $1}')" 16553465534
+  case "$out" in *"oauth-private.pem is owned by uid 65534, not by you (0), root or the owner of"*) r=says ;; *) r="[$out]" ;; esac
+  eq "and says whose it is" "$r" says
+  chown 0 "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/deploy/oauth-refresh.key"
   printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"; chown 65534 "$RUN_DIR/.env"
   reset_live
   run_attached loopback
-  eq "as root: a foreign-owned .env is handed to root too" "$(path_owner_mode "$RUN_DIR/.env" | awk '{print $1}')" 0
+  eq "as root: a foreign-owned .env is refused too (exit $rc)" "$rc$(path_owner_mode "$RUN_DIR/.env" | awk '{print $1}')" 165534
+  chown 0 "$RUN_DIR/.env"
   chown 0 "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/deploy/oauth-refresh.key"
   reset_live
   run_attached loopback
@@ -1748,8 +1750,8 @@ if [ "$(id -u)" = 0 ]; then
   printf '#!/bin/sh\nexit 0\n' >"$STUB_DIR/chown"; chmod +x "$STUB_DIR/chown"
   reset_live
   out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
-  case "$out" in *"oauth-refresh.key is owned by uid 65534 and chown to root did not take"*"does not keep a file's owner"*) r=refused ;; *) r="[$out]" ;; esac
-  eq "as root: a foreign-owned key whose chown changes nothing is refused with the reason (exit $rc)" "$r$rc" refused1
+  case "$out" in *"oauth-refresh.key is owned by uid 65534, not by you (0), root or the owner of"*) r=refused ;; *) r="[$out]" ;; esac
+  eq "as root: a foreign-owned key is refused by the walk with the reason (exit $rc)" "$r$rc" refused1
   case "$out" in *"now owned by root"* | *"made root-owned"*) r=claims-it ;; *) r=silent ;; esac
   eq "and the run never says the file is root-owned" "$r" silent
   rm -f "$STUB_DIR/chown"
@@ -2132,10 +2134,10 @@ eq "an existing .env without the secret is appended to and made 600 (mode)" "$(p
 eq "its own lines are kept" "$(grep -c '^OTHER=1$' "$RUN_DIR/.env")" 1
 case "$out" in *".env had mode 644"*"made it 600"*) r=says ;; *) r="[$out]" ;; esac
 eq "and the run says it tightened it" "$r" says
-printf 'OTHER=2' >"$RUN_DIR/.env"; chmod 664 "$RUN_DIR/.env"
+printf 'OTHER=2' >"$RUN_DIR/.env"; chmod 644 "$RUN_DIR/.env"
 out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=4 2>&1)"; rc=$?
 eq "a .env whose last line has no line break keeps it apart from the new line (exit $rc)" "$(grep -c '^OTHER=2$' "$RUN_DIR/.env")" 1
-printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"; chmod 664 "$RUN_DIR/.env"
+printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"; chmod 644 "$RUN_DIR/.env"
 out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=4 2>&1)"; rc=$?
 eq "an existing .env that already has the secret is tightened too (exit $rc)" "$(path_owner_mode "$RUN_DIR/.env" | awk '{print $2}')" 600
 rm -f "$RUN_DIR/.env"; ln -s "$RUN_DIR/env.bak" "$RUN_DIR/.env"
@@ -2226,6 +2228,14 @@ def e(t, pm, i=0xFFFFFFFF): return struct.pack("<HHI", t, pm, i)
 a = struct.pack("<I", 2) + e(1, (m >> 6) & 7) + e(2, perm, 4242) + e(4, (m >> 3) & 7) + e(0x10, perm | ((m >> 3) & 7)) + e(0x20, m & 7)
 os.setxattr(p, "system.posix_acl_access", a)
 ' "$1" "$2" 2>/dev/null
+}
+# Removes the ACL entry again and the group-write bit the mask had left in the mode (a group that is not private to its owner would refuse the path for that reason).
+t28_noacl() { # <path>...
+  local p
+  for p in "$@"; do
+    python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$p" 2>/dev/null
+    chmod g-w "$p"
+  done
 }
 # A getent that answers like the name service: passwd and group lines in $T28/bin/pw and gr,
 # a lookup by name or id, the whole list when asked for none, a delay when $T28/bin/sleep exists.
@@ -2362,17 +2372,17 @@ echo "== R28-S1: a POSIX ACL is not a mode bit: refused on the paths, and on a d
 t28_new
 if t28_acl "$T28/repo" 7; then
   t28_no "an ACL on the repo root (mode still 755: the mask is what stat shows) is refused" "$T28/repo has an ACL"
-  setfacl -b "$T28/repo" 2>/dev/null || python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28/repo"
+  t28_noacl "$T28/repo"
   t28_ok "removed: accepted"
   t28_acl "$T28/repo/deploy" 7
   t28_no "an ACL on deploy/ is refused" "$T28/repo/deploy has an ACL"
-  python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28/repo/deploy"
+  t28_noacl "$T28/repo/deploy"
   t28_acl "$T28/repo/docker-compose.yml" 6
   t28_no "an ACL on a compose file is refused" "docker-compose.yml has an ACL"
-  python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28/repo/docker-compose.yml"
+  t28_noacl "$T28/repo/docker-compose.yml"
   t28_acl "$T28/sib/src" 7
   t28_no "an ACL inside the sibling build context is refused" "$T28/sib/src has an ACL"
-  python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28/sib/src"
+  t28_noacl "$T28/sib/src"
   T28_UID="$(path_owner_mode "$T28/repo" | awk '{print $1}')"; T28_GID="$(path_group "$T28/repo")"
   t28_getent "own:x:$T28_UID:$T28_GID:::" "own:x:$T28_GID:"
   t28_run_stub() { T28_OUT="$( { PATH="$T28/bin:$PATH"; t28_reset; trust_phase1 && trust_phase2 "$T28_CFG"; } 2>&1)"; T28_RC=$?; }
@@ -2381,16 +2391,16 @@ if t28_acl "$T28/repo" 7; then
   eq "an ACL that gives write on a directory above (no sticky bit) is refused" "$T28_RC:$T28_W" "1:names"
   t28_acl "$T28" 5
   t28_run_stub; eq "an ACL above that gives only read and execute is accepted (a macOS home directory has one)" "$T28_RC:$T28_OUT" "0:"
-  python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28"
+  t28_noacl "$T28"
   # the other readers of an ACL
   if command -v getfacl >/dev/null 2>&1; then
     t28_acl "$T28/repo" 7; TRUST_ACL_TOOL=getfacl
     t28_no "getfacl finds the same ACL" "$T28/repo has an ACL"
-    python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28/repo"
+    t28_noacl "$T28/repo"
     t28_acl "$T28" 7
     t28_run_stub; case "$T28_OUT" in *"$T28 has an ACL that gives another user write access"*) T28_W=names ;; *) T28_W="[$T28_OUT]" ;; esac
     eq "and a write ACL on a directory above" "$T28_RC:$T28_W" "1:names"
-    python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28" "$T28/repo" 2>/dev/null
+    t28_noacl "$T28" "$T28/repo" 2>/dev/null
     TRUST_ACL_TOOL=""
   else
     echo "SKIP  the getfacl reader: getfacl is not installed"
@@ -2398,7 +2408,7 @@ if t28_acl "$T28/repo" 7; then
   if ls --version >/dev/null 2>&1; then
     t28_acl "$T28/repo" 7; TRUST_ACL_TOOL=ls
     t28_no "a GNU ls (the + in the mode) finds it too" "$T28/repo has an ACL"
-    python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28/repo"
+    t28_noacl "$T28/repo"
     TRUST_ACL_TOOL=""
   else
     echo "SKIP  the ls reader: this ls is not GNU"
@@ -2529,7 +2539,7 @@ eq "--stop refuses it before it is sourced too (exit $rc)" "$([ -e "$RUN_ROOT/pa
 cp "$RUN_DIR/run-state.sh.good" "$RUN_DIR/deploy/run-state.sh"; rm -f "$RUN_DIR/run-state.sh.good"
 chmod 644 "$RUN_DIR/deploy/run-state.sh"
 
-echo "== R28: the real run.sh refuses before it provisions or runs anything"
+echo "== R28: the real run.sh refuses before it makes a key or a state directory or starts the stack"
 mv "$RUN_DIR/deploy/oauth-refresh.key" "$RUN_DIR/key.bak"
 rm -rf "$RUN_DIR/deploy/.run"
 printf 'services:\n  evil:\n    privileged: true\n' >"$RUN_DIR/docker-compose.override.yml"
@@ -2560,7 +2570,7 @@ if t28_acl "$RUN_DIR/deploy" 7; then
   out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 2>&1)"; rc=$?
   case "$out" in *"$RUN_DIR/deploy has an ACL"*) r=refused ;; *) r="[$out]" ;; esac
   eq "an ACL on deploy/ (mode unchanged) is refused by run.sh (exit $rc)" "$r$rc" refused1
-  python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$RUN_DIR/deploy"
+  t28_noacl "$RUN_DIR/deploy"
 else
   echo "SKIP  an ACL on deploy/: this file system or host cannot set one"
 fi

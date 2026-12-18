@@ -261,14 +261,23 @@ trust_fs_no_acl() { # <path>
   return 1
 }
 
+# 0 when every entry and tree being judged is on a file system with no POSIX ACLs.
+trust_fs_all_no_acl() {
+  local l
+  while IFS= read -r l; do
+    [ -z "$l" ] || trust_fs_no_acl "$l" || return 1
+  done <<<"$TRUST_ENTRIES$TRUST_TREES"
+  return 0
+}
+
 # Reads paths (one per line, no links) from standard input and prints each one that
 # has an ACL (any entry, access or default), and "<path><TAB>?" for one that cannot
 # be read. The caller has chosen a tool (trust_acl_pick).
 trust_acl_scan() {
   case "$TRUST_ACL_TOOL" in
-    python3) tr '\n' '\0' | python3 -I -c "$TRUST_PY_TREE" ;;
-    getfacl) tr '\n' '\0' | xargs -0 getfacl -p -s -- 2>&1 | awk '/^# file: / { print substr($0, 9) } /^getfacl:/ { print $0 "\t?" }' ;;
-    ls) tr '\n' '\0' | xargs -0 ls -ldn -- 2>&1 | awk '$1 ~ /\+$/ { for (i = 0; i < 8; i++) sub(/^[^ ]+ +/, ""); print } $1 !~ /^[-dlcbps]/ { print $0 "\t?" }' ;;
+    python3) tr '\n' '\0' | python3 -I -c "$TRUST_PY_TREE" && echo "#done" ;;
+    getfacl) tr '\n' '\0' | xargs -0 getfacl -p -s -- 2>&1 | awk '/^# file: / { print substr($0, 9) } /^getfacl:/ { print $0 "\t?" } END { print "#done" }' ;;
+    ls) tr '\n' '\0' | xargs -0 ls -ldn -- 2>&1 | awk '$1 ~ /\+$/ { for (i = 0; i < 8; i++) sub(/^[^ ]+ +/, ""); print } $1 !~ /^[-dlcbps]/ { print $0 "\t?" } END { print "#done" }' ;;
   esac
 }
 
@@ -373,9 +382,14 @@ trust_add_tree() { # <dir>: a directory judged with everything in it
   case "$TRUST_TREES" in *$'\n'"$1"$'\n'*) return 0 ;; esac
   TRUST_TREES+="$1"$'\n'
 }
-trust_add_prune() { # <path>: left out of the trees (judged as an entry)
-  TRUST_PRUNE+="$1"$'\n'
+trust_add_prune() { # <path> [root]: left out of the trees (of <root> only, when given) and judged as an entry
+  if [ -n "${2:-}" ]; then TRUST_PRUNE+="$2"$'\t'"$1"$'\n'; else TRUST_PRUNE+="$1"$'\n'; fi
   trust_add_entry "$1"
+}
+# A data directory the containers write to: left out of every tree and not judged as an
+# entry (its owner changes when the app takes it over); the directories above it are.
+trust_add_data() { # <path>
+  TRUST_PRUNE+="$1"$'\n'
 }
 
 # The build inputs of context <ctx> (and of its Dockerfile <df>, relative to the
@@ -417,7 +431,7 @@ trust_add_context() { # <ctx> <dockerfile>
   done <"$ignore"
   if [ "$neg" = 0 ]; then
     trust_add_tree "$ctx"
-    while IFS= read -r n; do [ -z "$n" ] || trust_add_prune "$ctx/$n"; done <<<"$names"
+    while IFS= read -r n; do [ -z "$n" ] || trust_add_prune "$ctx/$n" "$ctx"; done <<<"$names"
   elif [ "$allow" = 1 ] && [ "$first" = "*" ]; then
     while IFS= read -r n; do
       [ -z "$n" ] || trust_add_tree "$ctx/$n"
@@ -482,6 +496,7 @@ trust_compose_inputs() {
       inc && /^[ \t]*-[ \t]+path:[ \t]*/ { v = $0; sub(/^[ \t]*-[ \t]+path:/, "", v); print clean(v); next }
       inc && /^[ \t]+path:[ \t]*[^ \t\[]/ { v = $0; sub(/^[ \t]+path:/, "", v); print clean(v); next }
       inc && /^[ \t]*-[ \t]+[^ \t:]+[ \t]*$/ { v = $0; sub(/^[ \t]*-/, "", v); print clean(v); next }
+      inc && /^[ \t]+(env_file|project_directory):[ \t]*[^ \t\[]/ { v = $0; sub(/^[ \t]+[a-z_]+:/, "", v); print clean(v); next }
       /^[ \t]+file:[ \t]*[^ \t]/ { v = $0; sub(/^[ \t]+file:/, "", v); print clean(v) }
     ' "$cur" 2>/dev/null)
   done
@@ -583,6 +598,7 @@ trust_follow_links() {
       fi
     done <<<"$links"
   done
+  [ -z "${new_trees//$'\n'/}" ] || TRUST_PROBLEMS+="links lead through more than 6 levels of directories ($(printf '%s' "$new_trees" | sed -n 1p) and more): this check stops there and refuses"$'\n'
 }
 
 # find over the trees in <newline list> with the prune list, then <find args...>.
@@ -594,6 +610,9 @@ trust_find_trees() { # <newline list of trees> <find arguments...>
     [ -n "$root" ] || continue
     prune=()
     while IFS= read -r l; do
+      case "$l" in
+        *$'\t'*) [ "${l%%$'\t'*}" = "$root" ] || continue; l="${l#*$'\t'}" ;;
+      esac
       case "$l" in "$root"/*) ;; *) continue ;; esac
       [ "${#prune[@]}" -eq 0 ] || prune+=(-o)
       l="${l//\\/\\\\}"; l="${l//\*/\\*}"; l="${l//\?/\\?}"; l="${l//\[/\\[}"
@@ -658,11 +677,11 @@ trust_find_acls() {
   local -a ents=()
   trust_acl_pick
   if [ "$TRUST_ACL_TOOL" = none ]; then
-    if trust_fs_no_acl "$REPO_DIR"; then return 0; fi
+    if trust_fs_all_no_acl; then return 0; fi
     TRUST_PROBLEMS+="the ACLs of the paths this run reads cannot be read on this host (it has no python3, getfacl or GNU ls): install python3 or the acl package (getfacl), so an ACL that lets another user write can be seen; this check refuses what it cannot read"$'\n'
     return 0
   fi
-  err="$(mktemp 2>/dev/null)" || return 0
+  err="$(mktemp 2>/dev/null)" || { TRUST_PROBLEMS+="cannot make a temporary file to read ACLs"$'\n'; return 0; }
   list="$(trust_find_trees "$TRUST_TREES" ! -type l -print 2>"$err")"
   while IFS= read -r l; do [ -z "$l" ] || ents+=("$l"); done <<<"$TRUST_ENTRIES"
   if [ "${#ents[@]}" -gt 0 ]; then list+=$'\n'"$(find "${ents[@]}" -prune ! -type l -print 2>>"$err")"; fi
@@ -670,7 +689,11 @@ trust_find_acls() {
   rm -f "$err"
   list="$(printf '%s\n' "$list" | sed '/^$/d')"
   [ -n "$list" ] || return 0
-  out="$(printf '%s\n' "$list" | trust_acl_scan)" || true
+  out="$(printf '%s\n' "$list" | trust_acl_scan)" || out=""
+  case "$out" in
+    *"#done") out="${out%#done}" ;;
+    *) TRUST_PROBLEMS+="the ACL reader ($TRUST_ACL_TOOL) did not finish: this check refuses what it cannot read"$'\n'; return 0 ;;
+  esac
   TRUST_HITS+="$out"$'\n'
   TRUST_ACL_HITS+="$out"$'\n'
 }
@@ -760,7 +783,7 @@ trust_phase2() { # <resolved compose config>
   trust_add_entry "$REPO_DIR"
   trust_add_tree "$REPO_DIR/deploy"
   trust_add_prune "$REPO_DIR/deploy/.run"
-  trust_add_prune "$REPO_DIR/deploy/attachments"
+  trust_add_data "$REPO_DIR/deploy/attachments"
   trust_compose_inputs
   while IFS= read -r line; do
     [ -n "$line" ] || continue
@@ -772,7 +795,7 @@ trust_phase2() { # <resolved compose config>
       acontext) case "$v" in /*) trust_add_tree "$v" ;; esac ;;
       envfile | file) trust_add_entry "$v" ;;
       bind) if [ -d "$v" ]; then trust_add_tree "$v"; else trust_add_entry "$v"; fi ;;
-      device) trust_add_prune "$(trust_phys "$v")" ;;
+      device) trust_add_data "$(trust_phys "$v")" ;;
     esac
   done < <(trust_config_paths "$1")
   [ -z "$pctx" ] || trust_add_context "$pctx" "$pdf"
@@ -1036,7 +1059,8 @@ if [[ -z "$PROBE_SKIP" ]]; then
     PROBE_SKIP="curl is not installed"
   fi
 fi
-# The supervisor judges the very config judged above: it reads it as text. Until a
+# The supervisor judges the very config judged above (on a first run its
+# MCP_CLIENT_SECRET is the stand-in): it reads it as text. Until a
 # supervisor holds it, this run.sh owns the file and removes it on any exit, a
 # failed write included.
 CONFIG_MINE=1
