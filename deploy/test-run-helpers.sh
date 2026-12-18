@@ -2360,10 +2360,13 @@ MONO_NOW=""; MONO_UPTIME_FILE="$R27_UP" mono_seconds
 eq "mono_seconds reads whole seconds of the uptime" "$MONO_NOW" 123
 SECONDS=-5; MONO_NOW=""; MONO_UPTIME_FILE="$R27_UP" mono_seconds
 eq "and does not follow a \$SECONDS that stepped back" "$MONO_NOW" 123
-printf 'garbage\n' >"$R27_UP"; SECONDS=7; MONO_NOW=""; MONO_UPTIME_FILE="$R27_UP" mono_seconds
+printf 'garbage\n' >"$R27_UP"; SECONDS=7; MONO_NOW=""; MONO_BASE=""; MONO_UPTIME_FILE="$R27_UP" mono_seconds
 eq "an uptime it cannot read falls back to \$SECONDS" "$MONO_NOW" 7
-MONO_NOW=""; MONO_UPTIME_FILE=/nonexistent/uptime mono_seconds
+MONO_NOW=""; MONO_BASE=""; MONO_UPTIME_FILE=/nonexistent/uptime mono_seconds
 eq "so does a host with no /proc/uptime" "$MONO_NOW" 7
+printf '50.0 1.0\n' >"$R27_UP"; MONO_UPTIME_FILE="$R27_UP" mono_seconds; MONO_UPTIME_FILE=/nonexistent/uptime mono_seconds
+eq "an uptime that stops reading after it read once is the end of time, not \$SECONDS (one scale per process)" "$([ "$MONO_NOW" -gt 1000000000000 ] && echo far || echo "[$MONO_NOW]")" far
+MONO_BASE=""
 r27_orphans() { # <uptime file text> <grace until or empty> ; the lines live_exposure_offenders names
   printf '%s\n' "$1" >"$R27_UP"
   ALL_SERVICES="web
@@ -2393,7 +2396,7 @@ unset -f live_stop_pass live_exposure_find
 R27_SECS="$(cat run.sh run-supervisor.sh run-state.sh stack-config.sh edge-probe.sh | grep -v '^[[:space:]]*#' | grep -c 'SECONDS')"
 eq "no deadline in deploy/ reads \$SECONDS but mono_seconds (its fallback)" "$R27_SECS" 1
 rm -f "$R27_UP"
-unset R27_UP R27_WANT R27_SECS MONO_NOW MONO_UPTIME_FILE
+unset R27_UP R27_WANT R27_SECS MONO_NOW MONO_BASE MONO_UPTIME_FILE
 
 echo "== R25: run.sh names an app checkout that cannot stage the keys [R25-4]"
 cp "$RUN_ROOT/liz-whiteboard/entrypoint.sh" "$RUN_ROOT/entry.bak"

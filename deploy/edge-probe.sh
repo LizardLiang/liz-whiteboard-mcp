@@ -434,11 +434,22 @@ dk_stop() { # <docker arguments>
 # $SECONDS. Every deadline and grace in deploy/ is measured with it, never with
 # $SECONDS alone: bash derives $SECONDS from the wall clock, so a step back (NTP, a
 # resume) makes it negative, and a grace written as "until 0" then reads as still open.
+# One scale per process: an uptime that stops reading after it read once counts as
+# the end of time, never as $SECONDS.
 mono_seconds() {
   local up=""
   { read -r up _ <"${MONO_UPTIME_FILE:-/proc/uptime}"; } 2>/dev/null || up=""
   up="${up%%.*}"
-  if [[ "$up" =~ ^[0-9]+$ ]]; then MONO_NOW="$up"; else MONO_NOW="$SECONDS"; fi
+  if [[ "$up" =~ ^[0-9]+$ ]]; then
+    MONO_NOW="$up"; MONO_BASE=uptime
+  elif [ "${MONO_BASE:-}" = uptime ]; then
+    # The uptime read before and cannot now: $SECONDS is a different scale, so every
+    # deadline and grace stored earlier would be compared across scales. Time is taken
+    # as far past them all, which ends a grace and a deadline.
+    MONO_NOW=$((1 << 60))
+  else
+    MONO_NOW="$SECONDS"; MONO_BASE=seconds
+  fi
 }
 
 # What `docker inspect` is asked for, one line per container:

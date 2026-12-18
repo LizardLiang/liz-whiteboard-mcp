@@ -12,8 +12,8 @@ cd "$(dirname "$0")/.."
 REPO_DIR="$(pwd -P)"
 # shellcheck source=deploy/run-state.sh
 . deploy/run-state.sh
-# Before anything is provisioned, read as a secret or run: --stop included, since
-# it runs docker compose from this directory too. Only the owner of the checkout
+# Before anything is provisioned, read as a secret or run (run-state.sh above only
+# defines functions): --stop included, since it runs docker compose from this directory too. Only the owner of the checkout
 # (and a group of its own) may be able to write it, and the directories above it.
 checkout_trust_refusal "$REPO_DIR" || exit 1
 # shellcheck source=deploy/stack-config.sh
