@@ -63,6 +63,35 @@ config_network_field() { # <field> <compose config text>
   ' <<<"$2"
 }
 
+# The whole value of the environment variable <key> of <service>, quotes dropped
+# (nothing when it has none). Compose folds a long value onto lines indented
+# deeper than the key, and writes a value with a line break as a block scalar
+# (`|-`) whose lines are indented deeper too: every such line is joined to the
+# value by a space, so nothing after the first line is lost.
+config_env_value() { # <service> <key> <compose config text>
+  awk -v svc="$1" -v key="$2" '
+    function lead(s) { match(s, /^ */); return RLENGTH }
+    on {
+      if ($0 ~ /^ *$/ || lead($0) > 6) {
+        s = $0; sub(/^ +/, "", s)
+        if (s != "") v = (v == "" ? s : v " " s)
+        next
+      }
+      exit
+    }
+    /^services:/ { in_services = 1; next }
+    /^[^ ]/ { in_services = 0 }
+    !in_services { next }
+    /^  [^ ]/ { cur = $0; sub(/^ +/, "", cur); sub(/:.*/, "", cur); gsub(/["\047]/, "", cur); next }
+    cur == svc && index($0, "      " key ":") == 1 {
+      v = substr($0, length(key) + 8); sub(/^ +/, "", v)
+      if (v ~ /^[|>]/) v = ""
+      on = 1
+    }
+    END { if (on) print v }
+  ' <<<"$3" | tr -d "\"'"
+}
+
 # What `docker compose --profile '*' config --no-env-resolution` resolves: the
 # one view the gate judges. `--profile '*'` lists every service, including one
 # under a `profiles:` entry that is not active (`docker compose up <name>`
@@ -255,18 +284,8 @@ parse_stack_config() { # <compose config text>
   set -- "${1//$'\r'/}" # docker.exe prints CRLF
   WANT_SUBNET="$(config_network_field subnet "$1")"
   WANT_GATEWAY="$(config_network_field gateway "$1")"
-  # The whole value, spaces included. A value with a line break is a block
-  # scalar (`|-`) whose lines are indented deeper: joined by spaces.
-  WANT_EDGE="$(awk '
-    /^      EDGE_TRUSTED_PROXY:/ {
-      v = $0; sub(/^      EDGE_TRUSTED_PROXY: */, "", v)
-      if (v ~ /^[|>]/) { blk = 1; v = ""; next }
-      found = 1; print v; exit
-    }
-    blk && /^        / { sub(/^ +/, ""); v = (v == "" ? $0 : v " " $0); next }
-    blk { found = 1; print v; exit }
-    END { if (blk && !found) print v }
-  ' <<<"$1" | tr -d "\"'")"
+  # The whole value, spaces included, every folded or block-scalar line joined.
+  WANT_EDGE="$(config_env_value proxy EDGE_TRUSTED_PROXY "$1")"
   PROJECT="$(sed -n '/^name: */{s///p;q}' <<<"$1" | tr -d "\"'")"
   # The app's OAUTH_ISSUER is compose's PUBLIC_ORIGIN.
   PUBLIC_URL="$(sed -n '/^      OAUTH_ISSUER: */{s///p;q}' <<<"$1" | tr -d "\"'")"
@@ -283,7 +302,9 @@ parse_stack_config() { # <compose config text>
   ALL_NETWORK_MODES="$(service_network_modes "$1")"
   ALL_SERVICES="$(service_names "$1")"
   ALL_NETWORK_OFFENDERS="$(config_network_offenders "$1")"
-  WANT_APP_TRUSTED="$(sed -n '/^      TRUSTED_PROXY_IPS: */{s///p;q}' <<<"$1" | tr -d "\"'")"
+  # The whole value the app gets: a long list compose folds onto a second line
+  # is judged entry by entry, like the app reads it.
+  WANT_APP_TRUSTED="$(config_env_value app TRUSTED_PROXY_IPS "$1")"
   # Caddy's own pinned address: what the app must trust (see proxy_address_problem).
   # Empty when the proxy service pins none: then there is no address to compare with.
   WANT_PROXY_IP="$(service_ipv4_address proxy "$1")"
@@ -304,9 +325,10 @@ ip_in_cidr() { # <dotted IPv4> <a.b.c.d/n>
 
 # Judges the address the app trusts for X-Forwarded-For. It must be Caddy: the
 # proxy service's own address, pinned in the stack network (<proxy address>), or
-# a range that contains it. Prints "ERROR <why>" when
-#   - the pinned address is the gateway or outside the stack subnet (Docker could
-#     not give it to Caddy);
+# a range that contains it, every entry of the whole value (split like the app
+# splits it). Prints "ERROR <why>" when
+#   - the pinned address is not a plain IPv4 address, is the gateway or is
+#     outside the stack subnet (Docker could not give it to Caddy);
 #   - an entry is not a plain IPv4 address or CIDR (an IPv6 address, a name, a
 #     zone, an octet with a leading zero);
 #   - an entry is an address of the stack network other than Caddy's (another
@@ -320,38 +342,28 @@ ip_in_cidr() { # <dotted IPv4> <a.b.c.d/n>
 #     would share one rate-limit key).
 # "WARNING <why>" when the app trusts nobody, and nothing when it is fine.
 proxy_address_problem() { # <stack subnet> <gateway> <app TRUSTED_PROXY_IPS> <proxy address>
-  local entry pin="${4:-}" covered=0
+  local entry pin="${4:-}" covered=0 why
+  local -a entries=()
   if [ -z "$3" ]; then
     echo "WARNING the app service has no TRUSTED_PROXY_IPS, so it believes no X-Forwarded-For and every client shares Caddy's rate-limit key. Set it to the address of the proxy service (STACK_PROXY_IP)."
     return 0
   fi
   is_cidr "$1" || return 0
-  if [ -n "$pin" ] && is_ipv4 "$pin" && [[ "$pin" != *.0[0-9]* && "$pin" != 0[0-9]* ]]; then
-    if [ "$pin" = "$2" ]; then
-      echo "ERROR STACK_PROXY_IP ($pin) is the network gateway, not an address for the proxy container: set STACK_PROXY_IP to an unused address in $1."
-      return 0
-    fi
-    if ! ip_in_cidr "$pin" "$1"; then
-      echo "ERROR STACK_PROXY_IP ($pin) is outside the stack subnet $1, so Docker cannot give it to the proxy container: set STACK_PROXY_IP to an unused address in STACK_SUBNET (it must also be below the addresses Docker hands out first; the default is the last usable one)."
-      return 0
-    fi
-  else
-    pin=""
+  if [ -n "$pin" ]; then
+    why="$(stack_address_problem "STACK_PROXY_IP ($pin)" "$pin" "$1" "$2")"
+    if [ -n "$why" ]; then echo "$why"; return 0; fi
   fi
-  for entry in ${3//,/ }; do
-    if [[ "$entry" == *.0[0-9]* || "$entry" == 0[0-9]* ]]; then
-      echo "ERROR TRUSTED_PROXY_IPS entry $entry has a leading zero in an octet: write it as a plain dotted address (10.89.0.254)."
-      return 0
+  # Split the way the app splits it (/[\s,]+/): commas and every kind of space.
+  # No glob expansion: an entry such as `*` stays itself.
+  read -r -a entries <<<"${3//[,$'\t\r\n\v\f']/ }"
+  for entry in ${entries[@]+"${entries[@]}"}; do
+    if [[ "$entry" == */* ]]; then
+      why="$(leading_zero_problem "TRUSTED_PROXY_IPS entry $entry" "$entry")"
+    else
+      why="$(stack_address_problem "TRUSTED_PROXY_IPS ($entry)" "$entry" "$1" "$2" lenient)"
     fi
+    if [ -n "$why" ]; then echo "$why"; return 0; fi
     if is_ipv4 "$entry"; then
-      if [ "$entry" = "$2" ]; then
-        echo "ERROR TRUSTED_PROXY_IPS ($entry) is the network gateway, not the proxy container: set STACK_PROXY_IP to an unused address in $1."
-        return 0
-      fi
-      if ! ip_in_cidr "$entry" "$1"; then
-        echo "ERROR TRUSTED_PROXY_IPS ($entry) is outside the stack subnet $1, so Docker cannot give it to the proxy container: set STACK_PROXY_IP to an unused address in STACK_SUBNET (it must also be below the addresses Docker hands out first; the default is the last usable one)."
-        return 0
-      fi
       if [ -n "$pin" ] && (( $(ip_to_int "$entry") != $(ip_to_int "$pin") )); then
         echo "ERROR TRUSTED_PROXY_IPS entry $entry is another address of the stack network, not Caddy ($pin): the app would believe that container's X-Forwarded-For. Unset TRUSTED_PROXY_IPS (shell and .env) to use Caddy's address."
         return 0
@@ -376,6 +388,33 @@ proxy_address_problem() { # <stack subnet> <gateway> <app TRUSTED_PROXY_IPS> <pr
     echo "ERROR TRUSTED_PROXY_IPS ($3) holds no address that is Caddy ($pin): the app would stop trusting Caddy and every client would share one rate-limit key."
   fi
 }
+
+# "ERROR <label> has a leading zero ..." when an octet of <value> has one (bash
+# arithmetic would read it as octal; the app refuses it). Nothing otherwise.
+leading_zero_problem() { # <label> <value>
+  [[ "$2" == *.0[0-9]* || "$2" == 0[0-9]* ]] || return 0
+  echo "ERROR $1 has a leading zero in an octet: write it as a plain dotted address (10.89.0.254)."
+}
+
+# "ERROR <label> ..." when <address> cannot be the proxy container's address in
+# the stack network: an octet with a leading zero, not a plain IPv4 address (with
+# `lenient`, that is left to the caller), the gateway, or outside <subnet>.
+# Nothing when it can.
+stack_address_problem() { # <label> <address> <stack subnet> <gateway> [lenient]
+  local why
+  why="$(leading_zero_problem "$1" "$2")"
+  if [ -n "$why" ]; then echo "$why"; return 0; fi
+  if ! is_ipv4 "$2"; then
+    [ "${5:-}" = lenient ] || echo "ERROR $1 is not a plain IPv4 address: set STACK_PROXY_IP to an unused address in $3."
+    return 0
+  fi
+  if [ "$2" = "$4" ]; then
+    echo "ERROR $1 is the network gateway, not an address for the proxy container: set STACK_PROXY_IP to an unused address in $3."
+  elif ! ip_in_cidr "$2" "$3"; then
+    echo "ERROR $1 is outside the stack subnet $3, so Docker cannot give it to the proxy container: set STACK_PROXY_IP to an unused address in STACK_SUBNET (it must also be below the addresses Docker hands out first; the default is the last usable one)."
+  fi
+}
+
 # 0 when one of the network's IPAM entries ("subnet gateway" per line) is the wanted one.
 network_matches() { # <IPAM lines> <subnet> <gateway>
   grep -qxF "$2 $3" <<<"$1"
