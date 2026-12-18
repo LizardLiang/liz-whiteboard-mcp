@@ -1933,6 +1933,9 @@ eq "an existing .env without the secret is appended to and made 600 (mode)" "$(p
 eq "its own lines are kept" "$(grep -c '^OTHER=1$' "$RUN_DIR/.env")" 1
 case "$out" in *".env had mode 644"*"made it 600"*) r=says ;; *) r="[$out]" ;; esac
 eq "and the run says it tightened it" "$r" says
+printf 'OTHER=2' >"$RUN_DIR/.env"; chmod 664 "$RUN_DIR/.env"
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=4 2>&1)"; rc=$?
+eq "a .env whose last line has no line break keeps it apart from the new line (exit $rc)" "$(grep -c '^OTHER=2$' "$RUN_DIR/.env")" 1
 printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"; chmod 664 "$RUN_DIR/.env"
 out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=4 2>&1)"; rc=$?
 eq "an existing .env that already has the secret is tightened too (exit $rc)" "$(path_owner_mode "$RUN_DIR/.env" | awk '{print $2}')" 600

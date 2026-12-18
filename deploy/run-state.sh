@@ -205,6 +205,8 @@ secret_file_write() { # <path> <text> [new | replace | append]
   [ -n "$dir" ] || dir=/
   if [ "${3:-new}" = append ] && { [ -e "$f" ] || [ -L "$f" ]; }; then
     secret_file_check "$f" || return 1
+    # A last line with no line break must not take the new line onto itself.
+    if [ -s "$f" ] && [ -n "$(tail -c 1 "$f" 2>/dev/null)" ]; then printf '\n' >>"$f" 2>/dev/null; fi
     printf '%s\n' "$2" >>"$f" 2>/dev/null || { echo "[run] ERROR: cannot write $f" >&2; return 1; }
     return 0
   fi
@@ -233,7 +235,7 @@ secret_file_provision() { # <path> <generator command...>
   secret_fs_probe "$dir" || return 1
   echo "[run] generating $f"
   if ! text="$("$@")" || [ -z "$text" ]; then
-    echo "[run] ERROR: could not generate $f (needs openssl; its message is above)" >&2
+    echo "[run] ERROR: could not generate $f (needs a working openssl; any message from it is above)" >&2
     return 1
   fi
   secret_file_write "$f" "$text"
