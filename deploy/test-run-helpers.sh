@@ -9,6 +9,8 @@ cd "$(dirname "$0")"
 . ./stack-config.sh
 # shellcheck source=deploy/edge-probe.sh
 . ./edge-probe.sh
+# shellcheck source=deploy/run-state.sh
+. ./run-state.sh
 
 FAILS=0
 eq() { # <name> <got> <want>
@@ -27,6 +29,25 @@ run_stub() { # [VAR=value ...] -- <command...>
   while [ "$#" -gt 0 ] && [ "$1" != -- ]; do assignments+=("$1"); shift; done
   shift
   cd "$RUN_DIR" && exec env PATH="$STUB_DIR:$PATH" ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" ${assignments[@]+"${assignments[@]}"} "$@"
+}
+
+# run.sh through run_stub, polling every second (the words before `--` are
+# environment assignments; a later one wins, so RUN_WATCH_INTERVAL=2 overrides).
+# The words after `--` are run.sh's arguments. run_sup_timeout ends it after
+# <seconds> (exit 124).
+run_sup() { # [VAR=value ...] [-- run.sh args...]
+  local -a assignments=()
+  while [ "$#" -gt 0 ] && [ "$1" != -- ]; do assignments+=("$1"); shift; done
+  [ "$#" -eq 0 ] || shift
+  run_stub RUN_WATCH_INTERVAL=1 ${assignments[@]+"${assignments[@]}"} -- bash deploy/run.sh "$@"
+}
+run_sup_timeout() { # <seconds> [VAR=value ...] [-- run.sh args...]
+  local secs="$1"
+  local -a assignments=()
+  shift
+  while [ "$#" -gt 0 ] && [ "$1" != -- ]; do assignments+=("$1"); shift; done
+  [ "$#" -eq 0 ] || shift
+  run_stub RUN_WATCH_INTERVAL=1 ${assignments[@]+"${assignments[@]}"} -- timeout "$secs" bash deploy/run.sh "$@"
 }
 
 config() { # <project name> <trusted value lines> <subnet> <gateway>
@@ -450,12 +471,17 @@ lan_publish_gate >/dev/null 2>&1; eq "the gate refuses a profiled service publis
 out="$(lan_publish_gate 2>&1 || true)"
 case "$out" in *"lanproxy 0.0.0.0:4877"*) r=names-lanproxy ;; *) r="[$out]" ;; esac
 eq "and names it" "$r" names-lanproxy
-# The real script, in a copy of the repo layout, with the stub for docker.
-RUN_DIR="$(mktemp -d)"
-mkdir -p "$RUN_DIR/deploy"
-cp "$PWD/run.sh" "$PWD/run-supervisor.sh" "$PWD/stack-config.sh" "$PWD/edge-probe.sh" "$RUN_DIR/deploy/"
-: >"$RUN_DIR/deploy/oauth-private.pem"
-printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"
+# The real script, in a copy of the repo layout (RUN_DIR), with the stub for
+# docker. The keys exist, so no openssl is needed.
+make_run_dir() {
+  RUN_DIR="$(mktemp -d)"
+  mkdir -p "$RUN_DIR/deploy"
+  cp "$PWD/run.sh" "$PWD/run-supervisor.sh" "$PWD/run-state.sh" "$PWD/stack-config.sh" "$PWD/edge-probe.sh" "$RUN_DIR/deploy/"
+  : >"$RUN_DIR/deploy/oauth-private.pem"
+  (umask 077 && printf '%064d\n' 0 >"$RUN_DIR/deploy/oauth-refresh.key")
+  printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"
+}
+make_run_dir
 : >"$STUB_UP_LOG"
 out="$(run_stub -- bash deploy/run.sh -d lanproxy 2>&1)"; rc=$?
 eq "run.sh -d lanproxy exits 1" "$rc" 1
@@ -515,6 +541,12 @@ sed 's/^      TRUSTED_PROXY_IPS: 10.89.0.254$/      TRUSTED_PROXY_IPS: 10.89.0.2
   cat "$STUB_DIR/loopback.yml"
   printf 'networks:\n  natok:\n    driver: bridge\n    driver_opts:\n      com.docker.network.bridge.gateway_mode_ipv4: nat\n'
 } >"$STUB_DIR/natok.yml"
+# A long TRUSTED_PROXY_IPS that compose folds onto a second line (R23-S6): the
+# stray entry only there, or Caddy's address there too.
+for last in folded:10.89.0.2 foldedok:10.89.0.254; do
+  awk -v last="${last#*:}" '/^      TRUSTED_PROXY_IPS: / { print "      TRUSTED_PROXY_IPS: 10.89.0.254, 10.89.0.254, 10.89.0.254, 10.89.0.254, 10.89.0.254,"; print "        " last; next } { print }' \
+    "$STUB_DIR/loopback.yml" >"$STUB_DIR/${last%%:*}.yml"
+done
 cat >"$STUB_DIR/docker" <<'STUB'
 #!/bin/sh
 D="$STUB_DIR"
@@ -530,7 +562,7 @@ case "$*" in
   "compose --profile * config --no-env-resolution")
     case "$STUB_MODE" in
       lanproxy) printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n  lanproxy:\n    profiles:\n      - lan\n    ports:\n      - mode: ingress\n        target: 8080\n        published: "4945"\n  prof:\n    profiles:\n      - other\n    image: x\n' ;;
-      loopback|probe|pinned|macvlan|routed|natok) cat "$D/$STUB_MODE.yml" ;;
+      loopback|probe|pinned|macvlan|routed|natok|folded|foldedok) cat "$D/$STUB_MODE.yml" ;;
       badproxy) sed 's|TRUSTED_PROXY_IPS: 10.89.0.254|TRUSTED_PROXY_IPS: 10.99.0.5|' "$D/loopback.yml" ;;
       stray-*) sed "s|TRUSTED_PROXY_IPS: 10.89.0.254|TRUSTED_PROXY_IPS: ${STUB_MODE#stray-}|" "$D/loopback.yml" ;;
       noproxy) grep -v TRUSTED_PROXY_IPS "$D/loopback.yml" ;;
@@ -570,6 +602,19 @@ case "$*" in
       trap '' TERM
       exec >/dev/null 2>&1 # a killed run.sh must not leave its caller waiting on this pipe
       while :; do sleep 1; done
+    fi
+    # Container output: STUB_UP_NOISY chunks of about 100 KB, ten a second.
+    if [ -n "$STUB_UP_NOISY" ]; then
+      n=0
+      while [ "$n" -lt "$STUB_UP_NOISY" ]; do
+        awk -v n="$n" 'BEGIN { for (i = 0; i < 1000; i++) print "container log line " n "-" i " xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }'
+        sleep 0.1
+        n=$((n + 1))
+      done
+    fi
+    # The web container moves to 0.0.0.0 STUB_UP_LATE seconds after up starts (only the poll can see it in time).
+    if [ -n "$STUB_UP_LATE" ]; then
+      ( sleep "$STUB_UP_LATE"; awk '{ sub(/127\.0\.0\.1\|4944/, "0.0.0.0|4944"); print }' "$D/live.txt" >"$D/live.late" && mv "$D/live.late" "$D/live.txt" ) &
     fi
     # An `up` that ends after STUB_DETACHED_SECS leaving the web container on 0.0.0.0, and makes `ps` slow from then on.
     if [ -n "$STUB_UP_FINAL" ]; then
@@ -661,19 +706,15 @@ chmod +x "$STUB_DIR/docker"
 printf '#!/bin/sh\nexit 7\n' >"$STUB_DIR/curl"
 chmod +x "$STUB_DIR/curl"
 export STUB_UP_LOG="$STUB_DIR/up.log"
-RUN_DIR="$(mktemp -d)"
-mkdir -p "$RUN_DIR/deploy"
-cp "$PWD/run.sh" "$PWD/run-supervisor.sh" "$PWD/stack-config.sh" "$PWD/edge-probe.sh" "$RUN_DIR/deploy/"
-: >"$RUN_DIR/deploy/oauth-private.pem"
-printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"
+make_run_dir
 run_with_mode() { # <what the one read does> [run.sh args]; the live state is what set_live wrote
   local mode="$1"; shift
   : >"$STUB_UP_LOG"
-  out="$(run_stub STUB_MODE="$mode" RUN_WATCH_INTERVAL=1 -- bash deploy/run.sh -d "$@" 2>&1)"; rc=$?
+  out="$(run_sup STUB_MODE="$mode" -- -d "$@" 2>&1)"; rc=$?
 }
 run_attached() { # <read mode> : run.sh without -d
   : >"$STUB_UP_LOG"
-  out="$(run_stub STUB_MODE="$1" STUB_UP_SECS=4 RUN_WATCH_INTERVAL=1 -- bash deploy/run.sh 2>&1)"; rc=$?
+  out="$(run_sup STUB_MODE="$1" STUB_UP_SECS=4 2>&1)"; rc=$?
 }
 # The containers Docker would report: the web container in the given state, a db beside it.
 set_live() { # <state> <restart policy> <network mode> <tokens, space separated> [networks]
@@ -982,7 +1023,7 @@ echo "-- detached: up -d --wait is polled during the wait [R18-5]"
 set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
 SECONDS=0
 : >"$STUB_UP_LOG"
-out="$(run_stub STUB_MODE=loopback STUB_DETACHED_SECS=8 RUN_WATCH_INTERVAL=1 -- bash deploy/run.sh -d --wait 2>&1)"; rc=$?
+out="$(run_sup STUB_MODE=loopback STUB_DETACHED_SECS=8 -- -d --wait 2>&1)"; rc=$?
 eq "up -d --wait with a 0.0.0.0 container: exits 1" "$rc" 1
 eq "during the wait, not after it" "$([ "$SECONDS" -lt 6 ] && echo yes || echo "no ($SECONDS s)")" yes
 eq "and the project is stopped" "$(log_count '^STOPPED$')" 1
@@ -990,7 +1031,7 @@ echo "-- an orphan up is about to remove is not judged during the first seconds 
 set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
 printf 'ccc333 /p-extra-1 running unless-stopped p_default extra 0.0.0.0|4993/9000/tcp net:p_default\n' >>"$STUB_DIR/live.txt"
 : >"$STUB_UP_LOG"
-out="$(run_stub STUB_MODE=loopback STUB_UP_REMOVES=extra STUB_UP_SECS=4 RUN_WATCH_INTERVAL=1 -- bash deploy/run.sh 2>&1)"; rc=$?
+out="$(run_sup STUB_MODE=loopback STUB_UP_REMOVES=extra STUB_UP_SECS=4 2>&1)"; rc=$?
 eq "attached: an orphan on 0.0.0.0 that --remove-orphans removes does not stop the project (exits 0)" "$rc" 0
 eq "and nothing is stopped" "$(log_count '^STOPPED$')" 0
 set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
@@ -1002,7 +1043,7 @@ eq "naming the binding" "$r" names-binding
 set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
 printf 'ccc333 /p-extra-1 running unless-stopped p_default extra 0.0.0.0|4993/9000/tcp net:p_default\n' >>"$STUB_DIR/live.txt"
 : >"$STUB_UP_LOG"
-out="$(run_stub STUB_MODE=loopback RUN_ORPHAN_GRACE=0 STUB_UP_SECS=4 RUN_WATCH_INTERVAL=1 -- bash deploy/run.sh 2>&1)"; rc=$?
+out="$(run_sup STUB_MODE=loopback RUN_ORPHAN_GRACE=0 STUB_UP_SECS=4 2>&1)"; rc=$?
 eq "RUN_ORPHAN_GRACE=0 judges an orphan from the first poll" "$rc" 1
 echo "-- ALLOW_LAN_PROXY=1 prints the warning once, not at every poll"
 set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
@@ -1018,7 +1059,7 @@ for sig in TERM HUP; do
   : >"$STUB_UP_LOG"
   rm -f "$STUB_DIR/up.pid"
   SECONDS=0
-  run_stub STUB_MODE=loopback STUB_UP_SECS=30 RUN_WATCH_INTERVAL=1 -- bash deploy/run.sh >"$STUB_DIR/sig.out" 2>&1 &
+  run_sup STUB_MODE=loopback STUB_UP_SECS=30 >"$STUB_DIR/sig.out" 2>&1 &
   sig_pid=$!
   sleep 2
   kill -"$sig" "$sig_pid" 2>/dev/null
@@ -1043,7 +1084,7 @@ echo "== R19: the final check survives a signal, and the gate's other edges"
 for sig in TERM HUP; do
   set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
   rm -f "$STUB_DIR/slowps"; : >"$STUB_UP_LOG"
-  run_stub STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=1 RUN_WATCH_INTERVAL=2 -- bash deploy/run.sh -d >"$STUB_DIR/sig.out" 2>&1 &
+  run_sup STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=1 RUN_WATCH_INTERVAL=2 -- -d >"$STUB_DIR/sig.out" 2>&1 &
   sig_pid=$!
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -e "$STUB_DIR/slowps" ] && break; sleep 0.5; done
   sleep 1.5 # up ended at 1 s, the loop wakes at 2 s: this lands inside the slow `docker ps` of the final check
@@ -1057,13 +1098,13 @@ rm -f "$STUB_DIR/slowps"
 # R19-7: an `up` that ignores SIGTERM is killed after RUN_UP_STOP_WAIT seconds, and the offender is stopped.
 set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; : >"$STUB_UP_LOG"
 SECONDS=0
-out="$(run_stub STUB_MODE=loopback STUB_UP_IGNORES_TERM=1 RUN_UP_STOP_WAIT=2 RUN_WATCH_INTERVAL=1 -- timeout 30 bash deploy/run.sh -d 2>&1)"; rc=$?
+out="$(run_sup_timeout 30 STUB_MODE=loopback STUB_UP_IGNORES_TERM=1 RUN_UP_STOP_WAIT=2 -- -d 2>&1)"; rc=$?
 eq "an up that ignores SIGTERM: run.sh exits 1 (not a timeout)" "$rc" 1
 eq "after about RUN_UP_STOP_WAIT seconds (SECONDS counts whole clock seconds), not never" "$([ "$SECONDS" -ge 1 ] && [ "$SECONDS" -lt 15 ] && echo yes || echo "no ($SECONDS s)")" yes
 eq "and the offender is stopped" "$(log_count '^STOP aaa111$')" 1
 # R19-5: a probe still waiting when a clean `up -d` ends is reported, not dropped without a word.
 set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"; : >"$STUB_UP_LOG"
-out="$(run_stub STUB_MODE=probe RUN_PROBE_WAIT=1 RUN_WATCH_INTERVAL=1 -- timeout 60 bash deploy/run.sh -d 2>&1)"; rc=$?
+out="$(run_sup_timeout 60 STUB_MODE=probe RUN_PROBE_WAIT=1 -- -d 2>&1)"; rc=$?
 eq "a clean up -d with a probe that has no answer yet: run.sh exits 0" "$rc" 0
 case "$out" in *"edge probe not finished"*"https://edge.example.test/__edge-probe"*) r=says-unfinished ;; *) r="[$out]" ;; esac
 eq "and says the probe did not finish, with the URL to ask" "$r" says-unfinished
@@ -1071,7 +1112,7 @@ eq "and says the probe did not finish, with the URL to ask" "$r" says-unfinished
 set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
 printf 'ccc333 /p-extra-run-1 running no p_default extra 0.0.0.0|4993/9000/tcp oneoff net:p_default\n' >>"$STUB_DIR/live.txt"
 : >"$STUB_UP_LOG"
-out="$(run_stub STUB_MODE=loopback STUB_UP_REMOVES=extra STUB_UP_SECS=4 RUN_WATCH_INTERVAL=1 -- bash deploy/run.sh 2>&1)"; rc=$?
+out="$(run_sup STUB_MODE=loopback STUB_UP_REMOVES=extra STUB_UP_SECS=4 2>&1)"; rc=$?
 eq "attached: a one-off container on 0.0.0.0 is refused during the grace" "$rc" 1
 case "$out" in *"p-extra-run-1 0.0.0.0:4993"*) r=names-binding ;; *) r="[$out]" ;; esac
 eq "and named" "$r" names-binding
@@ -1114,7 +1155,7 @@ if command -v perl >/dev/null 2>&1; then
 set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
 rm -f "$STUB_DIR/slowps"; : >"$STUB_UP_LOG"
 set -m
-run_stub STUB_DOCKER_TAKES_SIGNALS=1 STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=1 RUN_WATCH_INTERVAL=2 -- bash deploy/run.sh -d >"$STUB_DIR/sig.out" 2>&1 &
+run_sup STUB_DOCKER_TAKES_SIGNALS=1 STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=1 RUN_WATCH_INTERVAL=2 -- -d >"$STUB_DIR/sig.out" 2>&1 &
 sig_pid=$!
 set +m
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -e "$STUB_DIR/slowps" ] && break; sleep 0.5; done
@@ -1140,7 +1181,7 @@ if command -v perl >/dev/null 2>&1; then
 # The supervisor is in a session of its own: the held Ctrl-C does not reach it.
 set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; : >"$STUB_UP_LOG"; : >"$STUB_DIR/slowps"
 set -m
-run_stub STUB_DOCKER_TAKES_SIGNALS=1 STUB_MODE=loopback STUB_UP_SECS=30 RUN_ORPHAN_GRACE=0 RUN_WATCH_INTERVAL=1 DOCKER_CALL_TIMEOUT=5 -- bash deploy/run.sh >"$STUB_DIR/sig.out" 2>&1 &
+run_sup STUB_DOCKER_TAKES_SIGNALS=1 STUB_MODE=loopback STUB_UP_SECS=30 RUN_ORPHAN_GRACE=0 DOCKER_CALL_TIMEOUT=5 >"$STUB_DIR/sig.out" 2>&1 &
 sig_pid=$!
 set +m
 for _ in $(seq 1 50); do grep -q UP-RAN "$STUB_UP_LOG" && break; sleep 0.1; done
@@ -1159,7 +1200,7 @@ else
 fi
 # R21-S6: the reader of `run.sh | tee` ends while the check runs: writes fail, the check still stops the listener.
 set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; : >"$STUB_UP_LOG"
-run_stub STUB_MODE=loopback STUB_UP_SECS=30 RUN_ORPHAN_GRACE=0 RUN_WATCH_INTERVAL=1 -- bash deploy/run.sh 2>&1 |
+run_sup STUB_MODE=loopback STUB_UP_SECS=30 RUN_ORPHAN_GRACE=0 2>&1 |
   { while IFS= read -r line; do case "$line" in *"edge probe"*) break ;; esac; done; }
 rc=${PIPESTATUS[0]}
 eq "the reader of a pipe ends: run.sh exits 1 (not by SIGPIPE, 141)" "$rc" 1
@@ -1241,48 +1282,58 @@ else
 fi
 echo "== R22: the supervisor (its own session, a log, a status file)"
 STATE="$RUN_DIR/deploy/.run"
-wait_for_file() { for _ in $(seq 1 100); do [ -s "$1" ] && return 0; sleep 0.1; done; return 1; } # <file>
+# The pid of the supervisor once it has taken the run lock over (nothing before).
+lock_sup_pid() { local role="" pid=""; { read -r role pid _ <"$STATE/lock/owner"; } 2>/dev/null; [ "$role" = supervisor ] && echo "$pid"; }
+wait_for_sup() { local i; for ((i = 0; i < 100; i++)); do [ -n "$(lock_sup_pid)" ] && return 0; sleep 0.1; done; return 1; }
+wait_for_file() { local i; for ((i = 0; i < 100; i++)); do [ -s "$1" ] && return 0; sleep 0.1; done; return 1; } # <file>
+status_word() { local w=""; read -r w _ <"$STATE/status" 2>/dev/null; echo "$w"; }
+status_rc() { local w="" c=""; read -r w c _ <"$STATE/status" 2>/dev/null; echo "$w $c"; } # "done <rc>"
 reset_live
 run_attached loopback
 eq "a clean run: run.sh exits 0" "$rc" 0
-eq "the status file says done 0" "$(cat "$STATE/status")" "done 0"
-eq "the pid file is gone when the supervisor has ended" "$([ -e "$STATE/supervisor.pid" ] && echo there || echo gone)" gone
-case "$(cat "$STATE/supervisor.log")" in *"stub: compose up is running"*) r=in-log ;; *) r="[$(cat "$STATE/supervisor.log")]" ;; esac
-eq "up's output is in the log file" "$r" in-log
-case "$out" in *"stub: compose up is running"*"supervisor pid"*|*"supervisor pid"*"stub: compose up is running"*) r=shown ;; *) r="[$out]" ;; esac
-eq "run.sh shows the log, and names the supervisor and its log" "$r" shown
+eq "the status file says done 0" "$(status_rc)" "done 0"
+case "$(cat "$STATE/status")" in "done 0 "*[0-9a-f]) r=has-token ;; *) r="[$(cat "$STATE/status")]" ;; esac
+eq "and carries the run token [R23-S8]" "$r" has-token
+eq "the lock is gone when the supervisor has ended" "$([ -e "$STATE/lock" ] && echo there || echo gone)" gone
+eq "and so are config.yml and up.pid [N23-19]" "$(ls "$STATE" | grep -cxE 'config.yml|up.pid|state.sh|supervisor.pid')" 0
+case "$(cat "$STATE/up.log")" in *"stub: compose up is running"*) r=in-up-log ;; *) r="[$(cat "$STATE/up.log")]" ;; esac
+eq "up's output is in up.log [R23-5]" "$r" in-up-log
+case "$(cat "$STATE/supervisor.log")" in *"stub: compose up is running"*) r="[container output in supervisor.log]" ;; *) r=not-in-log ;; esac
+eq "and not in the supervisor's log [R23-5]" "$r" not-in-log
+case "$out" in *"supervisor pid"*"up.log"*) r=shown ;; *) r="[$out]" ;; esac
+eq "run.sh shows the log, names the supervisor and where up's output is" "$r" shown
 set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
 run_attached loopback
 eq "a refusal: run.sh exits 1" "$rc" 1
-eq "the status file says done 1" "$(cat "$STATE/status")" "done 1"
+eq "the status file says done 1" "$(status_rc)" "done 1"
 reset_live
 run_with_mode loopback
-eq "detached up, clean: done 0" "$(cat "$STATE/status")" "done 0"
+eq "detached up, clean: done 0" "$(status_rc)" "done 0"
 
 echo "-- signals at the supervisor itself while the final check runs [R22-S5]"
 for sig in HUP INT PIPE TTOU TTIN TERM; do
   set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
-  rm -f "$STUB_DIR/slowps" "$STATE/supervisor.pid"; : >"$STUB_UP_LOG"
-  run_stub STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=1 RUN_WATCH_INTERVAL=2 -- bash deploy/run.sh -d >"$STUB_DIR/sig.out" 2>&1 &
+  rm -f "$STUB_DIR/slowps"; : >"$STUB_UP_LOG"
+  run_sup STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=1 RUN_WATCH_INTERVAL=2 -- -d >"$STUB_DIR/sig.out" 2>&1 &
   sig_pid=$!
-  wait_for_file "$STATE/supervisor.pid"
-  sup_pid="$(cat "$STATE/supervisor.pid")"
+  wait_for_sup
+  sup_pid="$(lock_sup_pid)"
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -e "$STUB_DIR/slowps" ] && break; sleep 0.5; done
   sleep 1.5 # inside the slow `docker ps` of the final check
   for _ in 1 2 3 4 5 6 7 8 9 10; do kill -"$sig" "$sup_pid" 2>/dev/null; sleep 0.1; done
   wait "$sig_pid" 2>/dev/null; rc=$?
   eq "SIG$sig sent to the supervisor during the final check: run.sh exits 1" "$rc" 1
   eq "SIG$sig at the supervisor: the offender is stopped" "$(log_count '^STOP aaa111$')" 1
-  eq "SIG$sig at the supervisor: the status is done 1" "$(cat "$STATE/status")" "done 1"
+  eq "SIG$sig at the supervisor: the status is done 1" "$(status_rc)" "done 1"
 done
 rm -f "$STUB_DIR/slowps"
 echo "-- a flood of the terminal signals at the supervisor, from before the check until it ends [R22-S5 R22-S8]"
 set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
-rm -f "$STUB_DIR/slowps" "$STATE/supervisor.pid"; : >"$STUB_UP_LOG"
-run_stub STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=2 RUN_WATCH_INTERVAL=1 -- bash deploy/run.sh -d >"$STUB_DIR/sig.out" 2>&1 &
+rm -f "$STUB_DIR/slowps"; : >"$STUB_UP_LOG"
+run_sup STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=2 -- -d >"$STUB_DIR/sig.out" 2>&1 &
 sig_pid=$!
-wait_for_file "$STATE/supervisor.pid"
-sup_pid="$(cat "$STATE/supervisor.pid")"
+wait_for_sup
+sup_pid="$(lock_sup_pid)"
 for _ in $(seq 1 300); do
   kill -HUP "$sup_pid" 2>/dev/null || break
   kill -INT "$sup_pid" 2>/dev/null; kill -PIPE "$sup_pid" 2>/dev/null; kill -TTOU "$sup_pid" 2>/dev/null; kill -TTIN "$sup_pid" 2>/dev/null
@@ -1291,14 +1342,14 @@ done
 wait "$sig_pid" 2>/dev/null; rc=$?
 eq "a flood at the supervisor: run.sh exits 1 (the listener appears when up ends)" "$rc" 1
 eq "and the listener is stopped" "$(log_count '^STOP aaa111$')" 1
-eq "and the status is done 1" "$(cat "$STATE/status")" "done 1"
+eq "and the status is done 1" "$(status_rc)" "done 1"
 rm -f "$STUB_DIR/slowps"
 echo "-- a flood of SIGTERM at run.sh during the poll: the gate still runs [R22-S8]"
 set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
-rm -f "$STATE/supervisor.pid"; : >"$STUB_UP_LOG"
-run_stub STUB_MODE=loopback STUB_UP_SECS=30 RUN_ORPHAN_GRACE=0 RUN_WATCH_INTERVAL=1 -- bash deploy/run.sh >"$STUB_DIR/sig.out" 2>&1 &
+: >"$STUB_UP_LOG"
+run_sup STUB_MODE=loopback STUB_UP_SECS=30 RUN_ORPHAN_GRACE=0 >"$STUB_DIR/sig.out" 2>&1 &
 sig_pid=$!
-wait_for_file "$STATE/supervisor.pid"
+wait_for_sup
 for _ in $(seq 1 600); do kill -TERM "$sig_pid" 2>/dev/null || break; sleep 0.005; done
 wait "$sig_pid" 2>/dev/null; rc=$?
 eq "about 200 SIGTERM a second at run.sh: it exits 1, after the gate" "$rc" 1
@@ -1306,12 +1357,12 @@ eq "the 0.0.0.0 listener is stopped" "$(log_count '^STOP aaa111$')" 1
 eq "and the project is stopped" "$(log_count '^STOPPED$')" 1
 echo "-- the terminal's hangup and Ctrl-C reach run.sh's group, not the supervisor"
 set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
-rm -f "$STUB_DIR/slowps" "$STATE/supervisor.pid"; : >"$STUB_UP_LOG"
+rm -f "$STUB_DIR/slowps"; : >"$STUB_UP_LOG"
 set -m
-run_stub STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=1 RUN_WATCH_INTERVAL=2 -- bash deploy/run.sh -d >"$STUB_DIR/sig.out" 2>&1 &
+run_sup STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=1 RUN_WATCH_INTERVAL=2 -- -d >"$STUB_DIR/sig.out" 2>&1 &
 sig_pid=$!
 set +m
-wait_for_file "$STATE/supervisor.pid"
+wait_for_sup
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -e "$STUB_DIR/slowps" ] && break; sleep 0.5; done
 for _ in $(seq 1 30); do kill -HUP -- "-$sig_pid" 2>/dev/null || break; kill -INT -- "-$sig_pid" 2>/dev/null; sleep 0.1; done
 wait "$sig_pid" 2>/dev/null; rc=$?
@@ -1322,8 +1373,8 @@ rm -f "$STUB_DIR/slowps"
 echo "-- a stop request ends the stack, the compose plugin included [R22-S7]"
 if command -v pkill >/dev/null 2>&1; then
   reset_live
-  rm -f "$STATE/supervisor.pid" "$STUB_DIR/plugin.pid"; : >"$STUB_UP_LOG"
-  run_stub STUB_MODE=loopback STUB_UP_PLUGIN=1 RUN_WATCH_INTERVAL=1 -- bash deploy/run.sh >"$STUB_DIR/sig.out" 2>&1 &
+  rm -f "$STUB_DIR/plugin.pid"; : >"$STUB_UP_LOG"
+  run_sup STUB_MODE=loopback STUB_UP_PLUGIN=1 >"$STUB_DIR/sig.out" 2>&1 &
   sig_pid=$!
   wait_for_file "$STUB_DIR/plugin.pid"
   sleep 1
@@ -1341,7 +1392,7 @@ fi
 reset_live
 echo "-- the reader of run.sh's output ends: the whole project is still stopped [R22-4]"
 set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; : >"$STUB_UP_LOG"
-run_stub STUB_MODE=loopback STUB_UP_SECS=30 RUN_ORPHAN_GRACE=0 RUN_WATCH_INTERVAL=1 -- bash deploy/run.sh 2>&1 |
+run_sup STUB_MODE=loopback STUB_UP_SECS=30 RUN_ORPHAN_GRACE=0 2>&1 |
   { while IFS= read -r line; do case "$line" in *"supervisor pid"*) break ;; esac; done; }
 rc=${PIPESTATUS[0]}
 eq "2>&1 | reader that quits at once: run.sh exits 1" "$rc" 1
@@ -1353,31 +1404,315 @@ reset_live
 out="$(cd "$RUN_DIR" && bash deploy/run.sh --stop 2>&1)"; rc=$?
 case "$out" in *"no supervisor is running"*) r=says-none ;; *) r="[$out]" ;; esac
 eq "--stop with nothing running says so (exit $rc)" "$r$rc" says-none0
-rm -f "$STATE/supervisor.pid"; : >"$STUB_UP_LOG"
-run_stub STUB_MODE=loopback STUB_UP_SECS=30 RUN_WATCH_INTERVAL=1 -- bash deploy/run.sh >"$STUB_DIR/sig.out" 2>&1 &
+: >"$STUB_UP_LOG"
+run_sup STUB_MODE=loopback STUB_UP_SECS=30 >"$STUB_DIR/sig.out" 2>&1 &
 sig_pid=$!
-wait_for_file "$STATE/supervisor.pid"; sleep 1
-sup_pid="$(cat "$STATE/supervisor.pid")"
+wait_for_sup; sleep 1
+sup_pid="$(lock_sup_pid)"
 out="$(run_stub STUB_MODE=loopback -- bash deploy/run.sh 2>&1)"; rc=$?
 eq "a second run.sh while a supervisor runs is refused (exit 1)" "$rc" 1
 case "$out" in *"a supervisor is already running (pid $sup_pid"*"--stop"*) r=says-pid ;; *) r="[$out]" ;; esac
 eq "and names its pid and --stop" "$r" says-pid
 kill -KILL "$sig_pid" 2>/dev/null; wait "$sig_pid" 2>/dev/null
-alive=gone; kill -0 "$sup_pid" 2>/dev/null && alive=alive
+alive=gone; proc_alive "$sup_pid" && alive=alive
 eq "kill -9 of run.sh leaves the supervisor running" "$alive" alive
 up_pid="$(cat "$STUB_DIR/up.pid")"
 out="$(run_stub STUB_MODE=loopback -- bash deploy/run.sh --stop 2>&1)"; rc=$?
 eq "--stop: exits 0" "$rc" 0
 case "$out" in *"stopped (done "*) r=says-done ;; *) r="[$out]" ;; esac
 eq "and says the supervisor is done" "$r" says-done
-alive=gone; kill -0 "$sup_pid" 2>/dev/null && alive=alive
+alive=gone; proc_alive "$sup_pid" && alive=alive
 eq "the supervisor is gone" "$alive" gone
-alive=gone; kill -0 "$up_pid" 2>/dev/null && alive=alive
+alive=gone; proc_alive "$up_pid" && alive=alive
 eq "and so is the up it ran" "$alive" gone
 printf '1\n' >"$STATE/supervisor.pid"
 reset_live
 run_attached loopback
-eq "a pid file naming a live process that is not a supervisor is stale: run.sh runs (exit 0)" "$rc" 0
+eq "an older run.sh's pid file naming a live process is not a lock: run.sh runs (exit 0)" "$rc" 0
+eq "and the old pid file is removed" "$([ -e "$STATE/supervisor.pid" ] && echo there || echo gone)" gone
+
+echo "== R23: the run lock and the identity of its holder [R23-S7 R23-S8 R23-S9]"
+TOK=0123456789abcdef0123456789abcdef
+plant_lock() { # <role> <pid> <start> [status line]
+  rm -rf "$STATE/lock"; mkdir "$STATE/lock"
+  printf '%s %s %s %s\n' "$1" "$2" "$TOK" "$3" >"$STATE/lock/owner"
+  [ -z "${4:-}" ] || printf '%s\n' "$4" >"$STATE/status"
+}
+sleep 1000 &
+stranger=$!
+plant_lock supervisor "$stranger" proc:1 "done 0 $TOK"
+out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+alive=gone; proc_alive "$stranger" && alive=alive
+eq "--stop on a lock whose pid now belongs to another process (another start time): that process is not signalled" "$alive" alive
+case "$out" in *"no supervisor is running"*) r=says-none ;; *) r="[$out]" ;; esac
+eq "and it says no supervisor runs (exit $rc)" "$r$rc" says-none0
+eq "and the stale lock is cleared" "$([ -e "$STATE/lock" ] && echo there || echo gone)" gone
+plant_lock supervisor "$stranger" "$(proc_start "$stranger")" "running $TOK"
+out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+alive=gone; proc_alive "$stranger" && alive=alive
+eq "--stop on a lock naming a live process with the recorded start time but without the run token: not signalled" "$alive" alive
+case "$out" in *"Nothing is signalled"*"rm -rf"*) r=says-how ;; *) r="[$out]" ;; esac
+eq "it refuses (exit $rc) and says how to clear the lock" "$r$rc" says-how1
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+eq "a run.sh refuses that lock too (exit 1)" "$rc" 1
+eq "and the lock is left as it was" "$(cat "$STATE/lock/owner")" "supervisor $stranger $TOK $(proc_start "$stranger")"
+# A host that can tell no start time (BusyBox ps without /proc): a live holder cannot be verified.
+r="$(STATE_DIR="$STATE" LOCK="$STATE/lock"; proc_start() { return 1; }; stop_run 5 2>&1)"; rc=$?
+alive=gone; proc_alive "$stranger" && alive=alive
+eq "no /proc and no ps -o lstart: --stop refuses to signal a live pid (exit $rc)" "$alive$rc" alive1
+case "$r" in *"cannot tell when pid $stranger started"*"kill -TERM $stranger"*) r=manual ;; *) r="[$r]" ;; esac
+eq "and prints the manual instruction" "$r" manual
+if command -v busybox >/dev/null 2>&1; then
+  BBPS="$(mktemp -d)"; ln -s "$(command -v busybox)" "$BBPS/ps"
+  plant_lock supervisor "$stranger" proc:1 "done 0 $TOK"
+  out="$(run_stub PATH="$STUB_DIR:$BBPS:$PATH" -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+  alive=gone; proc_alive "$stranger" && alive=alive
+  eq "BusyBox ps: --stop with a stale pid now used by an unrelated process does not signal it" "$alive" alive
+  rm -rf "$BBPS"
+else
+  echo "SKIP  BusyBox ps: busybox is not installed"
+fi
+rm -rf "$STATE/lock"
+kill "$stranger" 2>/dev/null; wait "$stranger" 2>/dev/null
+
+echo "-- two run.sh started 50 ms apart: exactly one proceeds [R23-S8]"
+reset_live; : >"$STUB_UP_LOG"
+run_sup STUB_MODE=loopback STUB_UP_SECS=30 >"$STUB_DIR/a.out" 2>&1 &
+race_a=$!
+sleep 0.05
+run_sup STUB_MODE=loopback STUB_UP_SECS=30 >"$STUB_DIR/b.out" 2>&1 &
+race_b=$!
+refused=""
+for ((i = 0; i < 100; i++)); do
+  if ! kill -0 "$race_a" 2>/dev/null; then refused=a; break; fi
+  if ! kill -0 "$race_b" 2>/dev/null; then refused=b; break; fi
+  sleep 0.1
+done
+if [ "$refused" = a ]; then loser=$race_a; winner=$race_b; else loser=$race_b; winner=$race_a; fi
+wait "$loser" 2>/dev/null; rc=$?
+eq "one of the two exits at once with 1" "${refused:+exited}$rc" exited1
+case "$(cat "$STUB_DIR/$refused.out" 2>/dev/null)" in *"already running"*|*"another run.sh"*) r=says-why ;; *) r="[$(cat "$STUB_DIR/$refused.out" 2>/dev/null)]" ;; esac
+eq "and says another run holds the lock" "$r" says-why
+wait_for_sup
+for ((i = 0; i < 50; i++)); do [ "$(log_count '^UP-RAN ')" -ge 1 ] && break; sleep 0.1; done
+eq "the other one runs" "$(kill -0 "$winner" 2>/dev/null && echo running)" running
+eq "up ran once" "$(log_count '^UP-RAN ')" 1
+eq "the status is the survivor's: running with its token" "$(status_word) $(awk '{print $2}' "$STATE/status")" "running $(awk '{print $3}' "$STATE/lock/owner")"
+case "$(cat "$STATE/supervisor.log")" in *"already running"*|*"another run.sh"*) r="[the refused run wrote into the log]" ;; *) r=untouched ;; esac
+eq "the refused run did not write into the survivor's log" "$r" untouched
+out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+eq "--stop stops the survivor (exit 0)" "$rc" 0
+wait "$winner" 2>/dev/null; rc=$?
+eq "and the survivor run.sh exits with its supervisor's status" "$rc" "$(awk '{print $2}' "$STATE/status")"
+
+echo "-- a killed supervisor: the recovery ends its up, judges and stops the project [R23-S9]"
+reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid"
+run_sup STUB_MODE=loopback STUB_UP_SECS=60 >"$STUB_DIR/sig.out" 2>&1 &
+sig_pid=$!
+wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1
+sup_pid="$(lock_sup_pid)"; up_pid="$(cat "$STUB_DIR/up.pid")"
+kill -KILL "$sup_pid"
+SECONDS=0
+wait "$sig_pid" 2>/dev/null; rc=$?
+out="$(cat "$STUB_DIR/sig.out")"
+eq "SIGKILL of the supervisor under an attached run.sh: run.sh exits 1" "$rc" 1
+case "$out" in *"ended without a result"*"recovery"*"judged and stopped"*) r=recovered ;; *) r="[$out]" ;; esac
+eq "and starts a recovery that judges and stops the project" "$r" recovered
+alive=gone; proc_alive "$up_pid" && alive=alive
+eq "the orphaned up is ended" "$alive" gone
+eq "the project is stopped" "$(log_count '^STOPPED$')" 1
+eq "the status is the recovery's done 0" "$(status_rc)" "done 0"
+eq "and the lock is free" "$([ -e "$STATE/lock" ] && echo there || echo gone)" gone
+echo "-- run.sh and the supervisor both killed: the next run.sh recovers first, then runs"
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid"
+run_sup STUB_MODE=loopback STUB_UP_SECS=60 >"$STUB_DIR/sig.out" 2>&1 &
+sig_pid=$!
+wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1
+sup_pid="$(lock_sup_pid)"; up_pid="$(cat "$STUB_DIR/up.pid")"
+kill -KILL "$sig_pid" "$sup_pid"; wait "$sig_pid" 2>/dev/null
+# The poll is gone: a container on 0.0.0.0 appears that nobody judged.
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; : >"$STUB_UP_LOG"
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 2>&1)"; rc=$?
+case "$out" in *"recovery"*"p-web-1 0.0.0.0:4944"*) r=judged ;; *) r="[$out]" ;; esac
+eq "the next run.sh starts a recovery whose final check judges the unjudged listener" "$r" judged
+alive=gone; proc_alive "$up_pid" && alive=alive
+eq "and ends the orphaned up" "$alive" gone
+eq "the listener is stopped" "$(log_count '^STOP aaa111$')" 1
+eq "a refused recovery ends that run.sh (exit 1), so nothing starts over it" "$rc" 1
+eq "up did not run again" "$(log_count '^UP-RAN ')" 0
+reset_live; : >"$STUB_UP_LOG"
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 2>&1)"; rc=$?
+eq "a following run.sh works (exit 0)" "$rc" 0
+eq "and runs up" "$(log_count '^UP-RAN ')" 1
+echo "-- --stop starts the recovery too"
+reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid"
+run_sup STUB_MODE=loopback STUB_UP_SECS=60 >"$STUB_DIR/sig.out" 2>&1 &
+sig_pid=$!
+wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1
+sup_pid="$(lock_sup_pid)"; up_pid="$(cat "$STUB_DIR/up.pid")"
+kill -KILL "$sig_pid" "$sup_pid"; wait "$sig_pid" 2>/dev/null
+out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+case "$out" in *"recovery"*"judged and stopped"*) r=recovered ;; *) r="[$out]" ;; esac
+eq "--stop after the supervisor was killed: a recovery runs (exit $rc)" "$r$rc" recovered0
+alive=gone; proc_alive "$up_pid" && alive=alive
+eq "and the orphaned up is ended" "$alive" gone
+eq "and the project stopped" "$(log_count '^STOPPED$')" 1
+echo "-- the recovery signals only the up it recorded"
+sleep 1000 &
+stranger=$!
+reset_live; : >"$STUB_UP_LOG"
+plant_lock supervisor 999999 proc:1 "running $TOK"
+printf '%s %s %s\n' "$stranger" "proc:1" "$TOK" >"$STATE/up.pid"
+out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+alive=gone; proc_alive "$stranger" && alive=alive
+eq "an up.pid whose pid now belongs to another process: the recovery does not signal it" "$alive" alive
+case "$out" in *"is not the docker compose up of the last run"*) r=says-not ;; *) r="[$out]" ;; esac
+eq "and says so" "$r" says-not
+kill "$stranger" 2>/dev/null; wait "$stranger" 2>/dev/null
+
+echo "== R23: the state directory is private, and nothing in it is followed or sourced [R23-S5]"
+SD_ROOT="$(mktemp -d)"
+printf 'victim\n' >"$SD_ROOT/victim"
+reset_live
+ln -s "$SD_ROOT/real" "$SD_ROOT/link"; mkdir -m 700 "$SD_ROOT/real"
+out="$(run_sup STUB_MODE=loopback RUN_STATE_DIR="$SD_ROOT/link" 2>&1)"; rc=$?
+case "$out" in *"is a symbolic link"*) r=refused ;; *) r="[$out]" ;; esac
+eq "RUN_STATE_DIR that is a symbolic link is refused (exit $rc)" "$r$rc" refused1
+eq "and nothing is written through it" "$(ls -A "$SD_ROOT/real" | wc -l | tr -d ' ')" 0
+mkdir -m 770 "$SD_ROOT/group"; chmod 770 "$SD_ROOT/group"
+out="$(run_sup STUB_MODE=loopback RUN_STATE_DIR="$SD_ROOT/group" 2>&1)"; rc=$?
+case "$out" in *"writable by its group or others"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a group-writable state directory is refused (exit $rc)" "$r$rc" refused1
+: >"$SD_ROOT/file"
+out="$(run_sup STUB_MODE=loopback RUN_STATE_DIR="$SD_ROOT/file" 2>&1)"; rc=$?
+case "$out" in *"is not a directory"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a state path that is a file is refused (exit $rc)" "$r$rc" refused1
+mkdir -p "$SD_ROOT/open/run"; chmod 700 "$SD_ROOT/open/run"; chmod 777 "$SD_ROOT/open"
+out="$(run_sup STUB_MODE=loopback RUN_STATE_DIR="$SD_ROOT/open/run" 2>&1)"; rc=$?
+case "$out" in *"which its group or others can write"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a state directory inside one others can write (no sticky bit) is refused (exit $rc)" "$r$rc" refused1
+chmod 1777 "$SD_ROOT/open"
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=1 RUN_STATE_DIR="$SD_ROOT/open/run" 2>&1)"; rc=$?
+eq "with the sticky bit (like /tmp) it is accepted (exit 0)" "$rc" 0
+chmod 755 "$SD_ROOT/open"
+if [ "$(id -u)" = 0 ]; then
+  mkdir -p "$SD_ROOT/theirs"; chown 65534 "$SD_ROOT/theirs"; chmod 700 "$SD_ROOT/theirs"
+  out="$(run_sup STUB_MODE=loopback RUN_STATE_DIR="$SD_ROOT/theirs" 2>&1)"; rc=$?
+  case "$out" in *"is owned by uid 65534"*) r=refused ;; *) r="[$out]" ;; esac
+  eq "as root: a state directory owned by another user is refused (exit $rc)" "$r$rc" refused1
+  eq "and nothing is written into it" "$(ls -A "$SD_ROOT/theirs" | wc -l | tr -d ' ')" 0
+else
+  echo "SKIP  a state directory owned by another user: needs root to make one"
+fi
+# Links planted in a private state directory are replaced, never written through,
+# and an old state.sh is removed, never run.
+for f in supervisor.log status config.yml up.log up.pid supervisor.log.1; do rm -rf "$STATE/$f"; ln -s "$SD_ROOT/victim" "$STATE/$f"; done
+printf 'touch %s/pwned\n' "$SD_ROOT" >"$STATE/state.sh"
+reset_live
+run_attached loopback
+eq "a run with links planted for every state file exits 0" "$rc" 0
+eq "and the file they point to is untouched" "$(cat "$SD_ROOT/victim")" victim
+eq "an old state.sh is never run" "$([ -e "$SD_ROOT/pwned" ] && echo ran || echo not-run)" not-run
+eq "and is removed" "$([ -e "$STATE/state.sh" ] && echo there || echo gone)" gone
+eq "the state directory is mode 700" "$(path_owner_mode "$STATE" | awk '{print $2}')" 700
+rm -rf "$STATE/lock"; ln -s "$SD_ROOT/real" "$STATE/lock"
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+case "$out" in *"is held, but it is not a directory"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a lock that is a link is refused, not followed (exit $rc)" "$r$rc" refused1
+rm -f "$STATE/lock"
+rm -rf "$SD_ROOT"
+
+echo "== R23: numeric settings are whole seconds, clamped [R23-S10]"
+for pair in inf:3 nan:3 -1:3 1.5:3 0x10:3 '':3 ' 5':3 1e3:3 99:30 0:1 08:8 7:7; do
+  RUN_WATCH_INTERVAL="${pair%:*}" knob v RUN_WATCH_INTERVAL 3 1 30
+  eq "RUN_WATCH_INTERVAL='${pair%:*}' gives ${pair##*:}" "$v" "${pair##*:}"
+done
+r="$(RUN_ORPHAN_GRACE=inf knob v RUN_ORPHAN_GRACE 30 0 120 warn 2>&1)"
+case "$r" in *"RUN_ORPHAN_GRACE=inf is not a whole number"*"using 30"*) r=warns ;; *) r="[$r]" ;; esac
+eq "a value that is not used as written is said once" "$r" warns
+set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"; : >"$STUB_UP_LOG"
+SECONDS=0
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=40 STUB_UP_LATE=2 RUN_ORPHAN_GRACE=0 RUN_WATCH_INTERVAL=inf 2>&1)"; rc=$?
+eq "RUN_WATCH_INTERVAL=inf: a 0.0.0.0 listener that appears while up runs is judged by the poll (exit 1)" "$rc" 1
+eq "within seconds (the default interval), not when up ends (40 s)" "$([ "$SECONDS" -lt 15 ] && echo yes || echo "no ($SECONDS s)")" yes
+case "$out" in *"RUN_WATCH_INTERVAL=inf is not a whole number"*) r=warns ;; *) r="[$out]" ;; esac
+eq "and the log says the value was not used" "$r" warns
+out="$(run_sup STUB_MODE=loopback RUN_STOP_WAIT=inf -- --stop 2>&1)"; rc=$?
+eq "RUN_STOP_WAIT=inf is not an error for --stop (exit $rc)" "$rc" 0
+
+echo "== R23: the logs are capped, and container output stays out of the supervisor's [R23-5]"
+reset_live; : >"$STUB_UP_LOG"
+run_sup STUB_MODE=loopback STUB_UP_SECS=3 STUB_UP_NOISY=80 >"$STUB_DIR/sig.out" 2>&1 &
+sig_pid=$!
+max=0
+while kill -0 "$sig_pid" 2>/dev/null; do
+  s="$(wc -c <"$STATE/up.log" 2>/dev/null | tr -d ' ')"
+  [ "${s:-0}" -le "$max" ] || max="$s"
+  sleep 0.2
+done
+wait "$sig_pid"; rc=$?
+eq "a noisy up (about 8 MiB of container output): the run exits 0" "$rc" 0
+eq "up.log never grew past 4 MiB (cap 1 MiB, cut every second; largest seen $max bytes)" "$([ "$max" -le 4194304 ] && echo yes || echo no)" yes
+eq "up.log and up.log.1 together hold at most about 2 MiB at the end" "$([ "$(cat "$STATE/up.log" "$STATE/up.log.1" 2>/dev/null | wc -c)" -le 2200000 ] && echo yes || echo no)" yes
+eq "the supervisor's log stays small" "$([ "$(wc -c <"$STATE/supervisor.log")" -lt 65536 ] && echo yes || echo no)" yes
+eq "and holds no container output" "$(grep -c 'container log line' "$STATE/supervisor.log")" 0
+eq "the tail is kept in up.log.1" "$([ "$(grep -c 'container log line' "$STATE/up.log.1" 2>/dev/null)" -gt 0 ] && echo kept || echo missing)" kept
+# run.sh follows the supervisor's log into the new file when the supervisor rotates it.
+r="$(
+  LOG="$(mktemp)"; OUT_DEAD=0; LOG_REOPEN=0
+  printf 'one\n' >"$LOG"; exec 9<"$LOG"
+  mv "$LOG" "$LOG.1"; printf 'two\n' >"$LOG"; printf '[run] log rotated %s\nlost\n' "$TOK" >>"$LOG.1"
+  drain_log "$TOK"; drain_log "$TOK"
+  rm -f "$LOG" "$LOG.1"
+)"
+eq "the marker line makes run.sh read the new log, and is not shown" "$(tr '\n' ',' <<<"$r")" "one,two,"
+
+echo "== R23: the folded TRUSTED_PROXY_IPS is read whole [R23-S6]"
+folded="$(printf 'name: p\nservices:\n  app:\n    environment:\n      TRUSTED_PROXY_IPS: 10.89.0.254, 10.89.0.254, 10.89.0.254, 10.89.0.254, 10.89.0.254,\n        10.89.0.2\n      OTHER: x\n  proxy:\n    networks:\n      default:\n        ipv4_address: 10.89.0.254\n')"
+parse_stack_config "$folded"
+eq "a value compose folds onto two lines is read whole" "$WANT_APP_TRUSTED" "10.89.0.254, 10.89.0.254, 10.89.0.254, 10.89.0.254, 10.89.0.254, 10.89.0.2"
+case "$(pa "$WANT_APP_TRUSTED")" in "ERROR "*"10.89.0.2 "*) r=refused ;; *) r="[$(pa "$WANT_APP_TRUSTED")]" ;; esac
+eq "and its second-line entry is judged and refused" "$r" refused
+parse_stack_config "$(printf 'services:\n  app:\n    environment:\n      TRUSTED_PROXY_IPS: |-\n        10.89.0.254\n        10.89.0.2\n')"
+eq "a block scalar is joined" "$WANT_APP_TRUSTED" "10.89.0.254 10.89.0.2"
+case "$(pa "$WANT_APP_TRUSTED")" in "ERROR "*"entry 10.89.0.2 is another address"*) r=names-entry ;; *) r="[$(pa "$WANT_APP_TRUSTED")]" ;; esac
+eq "and the refusal names the entry, not |-" "$r" names-entry
+parse_stack_config "$(printf 'services:\n  aaa:\n    environment:\n      TRUSTED_PROXY_IPS: 10.89.0.2\n  app:\n    environment:\n      TRUSTED_PROXY_IPS: 10.89.0.254\n')"
+eq "the app's own value is read, not another service's" "$WANT_APP_TRUSTED" "10.89.0.254"
+eq "tabs, line breaks and commas split like the app splits (/[\\s,]+/)" "$(pa "$(printf '10.89.0.254\t10.89.0.254\n,10.89.0.254')")" ""
+case "$(pa '10.89.0.254 *')" in "ERROR "*"entry * is not"*) r=refused ;; *) r="[$(pa '10.89.0.254 *')]" ;; esac
+eq "an entry * is judged as written, not expanded as a glob" "$r" refused
+run_with_mode folded
+eq "run.sh with the folded stray value: exits 1" "$rc" 1
+case "$out" in *ERROR*"10.89.0.2"*) r=says-why ;; *) r="[$out]" ;; esac
+eq "and names the entry" "$r" says-why
+eq "before up runs" "$(cat "$STUB_UP_LOG")" ""
+run_with_mode foldedok
+eq "a folded value that is Caddy's address every time is accepted (exit 0)" "$rc" 0
+case "$(pa 10.89.0.254 010.89.0.254)" in "ERROR STACK_PROXY_IP (010.89.0.254) has a leading zero"*) r=refused ;; *) r="[$(pa 10.89.0.254 010.89.0.254)]" ;; esac
+eq "a pinned address with a leading zero is refused with its own label [N23-15]" "$r" refused
+case "$(pa 10.89.0.254 'x.y')" in "ERROR STACK_PROXY_IP (x.y) is not a plain IPv4 address"*) r=refused ;; *) r="[$(pa 10.89.0.254 'x.y')]" ;; esac
+eq "a pinned address that is not IPv4 is refused" "$r" refused
+
+echo "== R23: the refresh-token key"
+if command -v openssl >/dev/null 2>&1; then
+  rm -f "$RUN_DIR/deploy/oauth-refresh.key"
+  reset_live
+  run_attached loopback
+  eq "a missing refresh key: run.sh makes one and runs (exit 0)" "$rc" 0
+  eq "64 hex digits" "$(grep -cxE '[0-9a-f]{64}' "$RUN_DIR/deploy/oauth-refresh.key")" 1
+  eq "mode 600" "$(path_owner_mode "$RUN_DIR/deploy/oauth-refresh.key" | awk '{print $2}')" 600
+  k="$(cat "$RUN_DIR/deploy/oauth-refresh.key")"
+  run_attached loopback
+  eq "an existing key is kept" "$(cat "$RUN_DIR/deploy/oauth-refresh.key")" "$k"
+else
+  echo "SKIP  refresh key generation: openssl is not installed"
+fi
+mv "$RUN_DIR/deploy/oauth-refresh.key" "$RUN_DIR/key.bak"; mkdir "$RUN_DIR/deploy/oauth-refresh.key"
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+case "$out" in *"oauth-refresh.key is a directory"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a directory where the key belongs (Docker makes one) is refused (exit $rc)" "$r$rc" refused1
+rmdir "$RUN_DIR/deploy/oauth-refresh.key"; mv "$RUN_DIR/key.bak" "$RUN_DIR/deploy/oauth-refresh.key"
 
 echo "-- without setsid, and without setsid or perl"
 SANDBOX="$(mktemp -d)"
@@ -1394,17 +1729,17 @@ for leave_out in "setsid" "setsid perl"; do
   # shellcheck disable=SC2086
   sandbox $leave_out
   set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
-  out="$(run_stub STUB_MODE=loopback STUB_UP_SECS=4 RUN_WATCH_INTERVAL=1 PATH="$STUB_DIR:$SANDBOX" -- bash deploy/run.sh 2>&1)"; rc=$?
+  out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=4 PATH="$STUB_DIR:$SANDBOX" 2>&1)"; rc=$?
   eq "without $leave_out: a listener is refused (exit 1)" "$rc" 1
   eq "without $leave_out: and stopped" "$(log_count '^STOP aaa111$')" 1
-  eq "without $leave_out: status is done 1" "$(cat "$STATE/status")" "done 1"
+  eq "without $leave_out: status is done 1" "$(status_rc)" "done 1"
   reset_live
-  out="$(run_stub STUB_MODE=loopback STUB_UP_SECS=2 RUN_WATCH_INTERVAL=1 PATH="$STUB_DIR:$SANDBOX" -- bash deploy/run.sh 2>&1)"; rc=$?
+  out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 PATH="$STUB_DIR:$SANDBOX" 2>&1)"; rc=$?
   eq "without $leave_out: a clean run exits 0" "$rc" 0
-  rm -f "$STATE/supervisor.pid"; : >"$STUB_UP_LOG"
-  run_stub STUB_MODE=loopback STUB_UP_SECS=30 RUN_WATCH_INTERVAL=1 PATH="$STUB_DIR:$SANDBOX" -- bash deploy/run.sh >"$STUB_DIR/sig.out" 2>&1 &
+  : >"$STUB_UP_LOG"
+  run_sup STUB_MODE=loopback STUB_UP_SECS=30 PATH="$STUB_DIR:$SANDBOX" >"$STUB_DIR/sig.out" 2>&1 &
   sig_pid=$!
-  wait_for_file "$STATE/supervisor.pid"; sleep 1
+  wait_for_sup; sleep 1
   kill -TERM "$sig_pid"; wait "$sig_pid" 2>/dev/null; rc=$?
   eq "without $leave_out: TERM to run.sh stops the stack and exits non-zero" "$([ "$rc" -ne 0 ] && echo yes || echo "no ($rc)")" yes
   alive=gone; kill -0 "$(cat "$STUB_DIR/up.pid")" 2>/dev/null && alive=alive
@@ -1414,18 +1749,19 @@ done
 sandbox setsid perl
 printf '#!/bin/sh\nexit 1\n' >"$SANDBOX/setsid"; printf '#!/bin/sh\nexit 1\n' >"$SANDBOX/perl"; chmod +x "$SANDBOX/setsid" "$SANDBOX/perl"
 reset_live
-out="$(run_stub STUB_MODE=loopback STUB_UP_SECS=2 RUN_WATCH_INTERVAL=1 PATH="$STUB_DIR:$SANDBOX" -- bash deploy/run.sh 2>&1)"; rc=$?
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 PATH="$STUB_DIR:$SANDBOX" 2>&1)"; rc=$?
 eq "a setsid and a perl that both fail: the supervisor still starts and the run exits 0" "$rc" 0
 case "$out" in *"its own process group only"*) r=group ;; *) r="[$out]" ;; esac
 eq "and run.sh says it is in a process group only" "$r" group
 sandbox setsid
 printf '#!/bin/sh\nexit 1\n' >"$SANDBOX/setsid"; chmod +x "$SANDBOX/setsid"
 reset_live
-out="$(run_stub STUB_MODE=loopback STUB_UP_SECS=2 RUN_WATCH_INTERVAL=1 PATH="$STUB_DIR:$SANDBOX" -- bash deploy/run.sh 2>&1)"; rc=$?
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 PATH="$STUB_DIR:$SANDBOX" 2>&1)"; rc=$?
 eq "a setsid that fails, a working perl: the run exits 0" "$rc" 0
 case "$out" in *"its own session (perl)"*) r=perl ;; *) r="[$out]" ;; esac
 eq "and the supervisor is in a session made by perl" "$r" perl
-rm -rf "$SANDBOX"reset_live
+rm -rf "$SANDBOX"
+reset_live
 
 echo "-- bounded: the watcher holds nothing of the caller's, and leaves no sleep [N22-9 N22-10]"
 SECONDS=0

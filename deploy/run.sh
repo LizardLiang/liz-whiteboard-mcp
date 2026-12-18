@@ -1,60 +1,93 @@
 #!/usr/bin/env bash
 # Bring up the full liz-whiteboard stack behind one origin (http://localhost:8080).
-# Provisions a persistent RS256 signing key (mounted into the app) and an MCP
-# client secret (written to .env, auto-loaded by compose) if absent.
-# Pass extra args through (e.g. -d). `run.sh --stop` stops a run whose terminal is
-# gone. The work after the checks below is done by deploy/run-supervisor.sh,
-# which this script starts in a session of its own and whose log it shows (see
-# the end of this file).
+# Provisions a persistent RS256 signing key and a refresh-token key (both mounted
+# into the app) and an MCP client secret (written to .env, auto-loaded by
+# compose) if absent, judges the compose config, then hands the stack to a
+# supervisor detached from the terminal (deploy/run-supervisor.sh) and shows its
+# log. Extra arguments go to `docker compose up` (e.g. -d). `run.sh --stop` stops
+# a run whose terminal is gone. The supervisor, the state directory, the run lock
+# and the recovery of a killed supervisor: README, "The supervisor".
 set -euo pipefail
 cd "$(dirname "$0")/.."
+REPO_DIR="$(pwd -P)"
+# shellcheck source=deploy/stack-config.sh
+. deploy/stack-config.sh
+# shellcheck source=deploy/edge-probe.sh
+. deploy/edge-probe.sh
+# shellcheck source=deploy/run-state.sh
+. deploy/run-state.sh
 
-# Where the supervisor keeps its log (supervisor.log), its status (`running`, then
-# `done <exit status>`) and its pid (supervisor.pid).
-STATE_DIR="${RUN_STATE_DIR:-$PWD/deploy/.run}"
-nap() { sleep "$1" 2>/dev/null || sleep 1; } # <seconds>, fractions where sleep takes them
-# 0 (and SUPERVISOR_PID set) when supervisor.pid names a supervisor that is running.
-supervisor_running() {
-  local pid="" cmd
-  { read -r pid <"$STATE_DIR/supervisor.pid"; } 2>/dev/null
-  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
-  cmd="$(ps -o args= -p "$pid" 2>/dev/null)" || cmd=""
-  # A ps that cannot say (no -o args) leaves the pid file to decide.
-  [[ -z "$cmd" || "$cmd" == *run-supervisor.sh* ]] || return 1
-  SUPERVISOR_PID="$pid"
-}
+# The supervisor's log, status and lock (README, "The supervisor").
+STATE_ARG="${RUN_STATE_DIR:-$REPO_DIR/deploy/.run}"
 if [[ "${1:-}" == "--stop" && "$#" -eq 1 ]]; then
-  if ! supervisor_running; then
-    echo "[run] no supervisor is running (state in $STATE_DIR)"
+  set +e
+  if [[ ! -e "$STATE_ARG" && ! -L "$STATE_ARG" ]]; then
+    echo "[run] no supervisor is running (no state in $STATE_ARG)"
     exit 0
   fi
-  echo "[run] asking supervisor $SUPERVISOR_PID to stop the stack (log $STATE_DIR/supervisor.log)"
-  kill -TERM "$SUPERVISOR_PID" 2>/dev/null || true
-  for _ in $(seq 1 "${RUN_STOP_WAIT:-300}"); do
-    if ! supervisor_running; then
-      word=""; code=""
-      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        { read -r word code <"$STATE_DIR/status"; } 2>/dev/null || true
-        [[ "$word" != "done" ]] || break
-        sleep 0.1
-      done
-      echo "[run] stopped (${word:-no status} ${code:-})"
-      exit 0
+  prepare_state_dir "$STATE_ARG" "$REPO_DIR" 0 || exit 1
+  knob STOP_WAIT RUN_STOP_WAIT 300 1 3600 warn
+  stop_run "$STOP_WAIT"
+  exit $?
+fi
+prepare_state_dir "$STATE_ARG" "$REPO_DIR" || exit 1
+
+# One run at a time: the lock is taken before anything else, and a run.sh that
+# does not get it changes nothing in the state directory.
+TOKEN="$(run_token)" || { echo "[run] ERROR: cannot make a run token (no /dev/urandom or openssl)" >&2; exit 1; }
+while :; do
+  if ! lock_take "$TOKEN"; then
+    if [[ "$LOCK_RESULT" == live && "$LOCK_ROLE" == launcher ]]; then
+      echo "[run] ERROR: another run.sh (pid $LOCK_PID) is starting a supervisor: wait for it, or stop it with: bash deploy/run.sh --stop" >&2
+    elif [[ "$LOCK_RESULT" == live ]]; then
+      echo "[run] ERROR: a supervisor is already running (pid $LOCK_PID, run $LOCK_TOKEN, log $STATE_DIR/supervisor.log): stop it first with: bash deploy/run.sh --stop" >&2
+    else
+      lock_unknown_help
     fi
-    sleep 1
-  done
-  echo "[run] ERROR: supervisor $SUPERVISOR_PID is still running after ${RUN_STOP_WAIT:-300} s: see $STATE_DIR/supervisor.log" >&2
-  exit 1
-fi
-if supervisor_running; then
-  echo "[run] ERROR: a supervisor is already running (pid $SUPERVISOR_PID, log $STATE_DIR/supervisor.log): stop it first with: bash deploy/run.sh --stop" >&2
-  exit 1
-fi
+    exit 1
+  fi
+  [[ "$LOCK_RESULT" == recover ]] || break
+  # The last run's supervisor died mid-run: its stack is judged and stopped first.
+  rc=0
+  recover_run "$TOKEN" || rc=$?
+  lock_release "$TOKEN"
+  if [[ "$rc" -ne 0 ]]; then
+    echo "[run] ERROR: the recovery ended with status $rc (log $STATE_DIR/supervisor.log): fix what it reports, then run deploy/run.sh again" >&2
+    exit "$rc"
+  fi
+  TOKEN="$(run_token)"
+done
+trap 'lock_release "$TOKEN"' EXIT
+# Files an older run.sh left (it sourced state.sh; nothing is sourced now).
+rm -f -- "$STATE_DIR/state.sh" "$STATE_DIR/supervisor.pid" "$STATE_DIR/status.tmp"
 
 KEYFILE="deploy/oauth-private.pem"
 if [[ ! -f "$KEYFILE" ]]; then
   echo "[run] generating persistent RS256 signing key → $KEYFILE"
   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$KEYFILE" 2>/dev/null
+fi
+
+# The key the app signs refresh tokens with (OAUTH_REFRESH_KEY_FILE in
+# docker-compose.yml): 32 random bytes, hex, mode 0600, created new (never
+# through a file or link already there). Keep it out of the database backup;
+# losing or changing it signs every MCP client out (they authorize again).
+REFRESH_KEYFILE="deploy/oauth-refresh.key"
+if [[ -d "$REFRESH_KEYFILE" ]]; then
+  echo "[run] ERROR: $REFRESH_KEYFILE is a directory (Docker makes one when the stack starts without the key): remove it (rmdir $REFRESH_KEYFILE) and run deploy/run.sh again" >&2
+  exit 1
+fi
+if [[ ! -e "$REFRESH_KEYFILE" && ! -L "$REFRESH_KEYFILE" ]]; then
+  echo "[run] generating the refresh-token key → $REFRESH_KEYFILE"
+  REFRESH_KEY="$(openssl rand -hex 32)"
+  if ! [[ "$REFRESH_KEY" =~ ^[0-9a-f]{64}$ ]] || ! (umask 077 && set -C && printf '%s\n' "$REFRESH_KEY" >"$REFRESH_KEYFILE"); then
+    echo "[run] ERROR: could not write $REFRESH_KEYFILE (needs openssl)" >&2
+    exit 1
+  fi
+  unset REFRESH_KEY
+  chmod 600 "$REFRESH_KEYFILE"
+elif [[ -L "$REFRESH_KEYFILE" || ! -s "$REFRESH_KEYFILE" ]]; then
+  echo "[run] ERROR: $REFRESH_KEYFILE is a link or empty: restore the key from your backup of it, or remove it to make a new one (every MCP client then signs in again)" >&2
+  exit 1
 fi
 
 # .env is auto-loaded by docker compose for ${VAR} interpolation.
@@ -115,10 +148,6 @@ fi
 # service alias (Caddy answers 502 "no such host"). When the existing network
 # differs from the pinned one, recreate every container (one downtime, once).
 # Read the values the way compose resolves them (see parse_stack_config).
-# shellcheck source=deploy/stack-config.sh
-. "$(dirname "$0")/stack-config.sh"
-# shellcheck source=deploy/edge-probe.sh
-. "$(dirname "$0")/edge-probe.sh"
 STACK_CONFIG="$(stack_compose_config)" || exit 1
 parse_stack_config "$STACK_CONFIG"
 PROXY_PROBLEM="$(proxy_address_problem "$WANT_SUBNET" "$WANT_GATEWAY" "$WANT_APP_TRUSTED" "$WANT_PROXY_IP")"
@@ -129,7 +158,7 @@ esac
 # Caddy published beyond loopback lets a LAN client choose its own rate-limit
 # key (X-Forwarded-For): refuse unless ALLOW_LAN_PROXY=1.
 lan_publish_gate || exit 1
-RECREATE=()
+RECREATE=0
 NET_ID=""
 if [[ -n "$PROJECT" ]]; then
   NET_ID="$(docker network ls -q \
@@ -142,42 +171,25 @@ if [[ -n "$NET_ID" ]]; then
   HAVE="$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{"\n"}}{{end}}' "$NET_ID" 2>/dev/null || true)"
   if ! network_matches "$HAVE" "$WANT_SUBNET" "$WANT_GATEWAY"; then
     echo "[run] the stack network is $(tr '\n' ',' <<<"${HAVE:-unknown}"), not $WANT_SUBNET $WANT_GATEWAY: recreating the containers so they rejoin the new network"
-    RECREATE=(--force-recreate)
+    RECREATE=1
   fi
 fi
 
-# From here on, a supervisor does the work (deploy/run-supervisor.sh): it runs
-# `docker compose up`, polls what is listening while `up` runs, runs the final
-# check, and stops the stack on an offence. run.sh only starts it, shows its log
-# and passes a stop request on. The supervisor runs in a session of its own with
-# its output in a file, so nothing at the terminal can reach it: a Ctrl-C held
-# down, a closing terminal (HUP), a dead `| tee` (PIPE), `stty tostop`, a flood of
-# SIGTERM at run.sh. (A dead reader only ends run.sh's printing.) What it found and did is its log; whether it finished, and
-# with what exit status, is its status file (not a `wait`, which a signal can
-# cut). The files are in $RUN_STATE_DIR (default deploy/.run): supervisor.log,
-# status (`running`, then `done <exit status>`) and supervisor.pid.
-#
-# Ctrl-C, SIGTERM and SIGHUP at run.sh each send the supervisor one stop request
-# (SIGTERM): it ends `up` (compose stops the stack),
-# runs the final check, and run.sh exits with its status. `kill -9` of run.sh
-# leaves the supervisor running: `bash deploy/run.sh --stop` asks it to stop.
+# The edge probe, when PUBLIC_ORIGIN allows one (see probe_skip_reason).
 PROBE_SKIP="$(probe_skip_reason "$PUBLIC_URL")"
-UP_ARGS=("$@")
-# The supervisor reads what compose resolved, so it judges the very config this
-# script judged above.
-umask 077
-mkdir -p "$STATE_DIR"
-chmod 700 "$STATE_DIR" 2>/dev/null || true
-printf '%s\n' "$STACK_CONFIG" >"$STATE_DIR/config.yml"
 PROBE_URL=""
-if [[ -n "$PROBE_SKIP" ]]; then
-  :
-elif ! command -v curl >/dev/null 2>&1; then
-  PROBE_SKIP="curl is not installed"
-else
-  PROBE_URL="$(probe_url "$PUBLIC_URL")"
+if [[ -z "$PROBE_SKIP" ]]; then
+  if command -v curl >/dev/null 2>&1; then
+    PROBE_URL="$(probe_url "$PUBLIC_URL")"
+  else
+    PROBE_SKIP="curl is not installed"
+  fi
 fi
-declare -p RECREATE UP_ARGS PROBE_URL >"$STATE_DIR/state.sh"
+# The supervisor judges the very config judged above: it reads it as text.
+if ! fresh_write "$STATE_DIR/config.yml" "$STACK_CONFIG"; then
+  echo "[run] ERROR: cannot write $STATE_DIR/config.yml" >&2
+  exit 1
+fi
 
 echo "[run] stack → ${PUBLIC_URL:-http://localhost:$CADDY_DEFAULT_PORT}   (app at /, MCP at /mcp)"
 if [[ -z "$WANT_PROXY_IP" ]]; then
@@ -193,26 +205,28 @@ if [[ -n "$PROBE_SKIP" ]]; then
   echo "[run] edge probe skipped: $PROBE_SKIP. Set PUBLIC_ORIGIN in .env to the edge's public origin (https://host[:port], no path) to have this script check the trust after start."
 fi
 
-LOG="$STATE_DIR/supervisor.log"
-STATUS="$STATE_DIR/status"
-rm -f "$STATUS"
-: >"$LOG"
-# A signal may land at any point below: it only records the stop request, which is
-# sent once the supervisor has its own handler (it writes `running` then).
-SUP_PID=""
+if ! new_log; then
+  echo "[run] ERROR: cannot create $STATE_DIR/supervisor.log" >&2
+  exit 1
+fi
+# A signal may land at any point below: it only records the stop request, which
+# is sent once the supervisor has its own handler (it writes `running` then), and
+# only to a supervisor whose identity holds (signal_supervisor). The handler
+# itself reads nothing: a read builtin run by a trap clears the timeout of the
+# `read -t` it interrupted (nap), which then waits forever. The follow loop sends
+# the request (FOLLOW_TICK) within one nap.
 SUP_READY=0
 STOP_WANTED=0
 STOP_SENT=0
 send_stop() {
   [[ "$SUP_READY" -eq 1 && "$STOP_WANTED" -eq 1 && "$STOP_SENT" -eq 0 ]] || return 0
   STOP_SENT=1
-  kill -TERM "$SUP_PID" 2>/dev/null
+  signal_supervisor "$TOKEN" ||
+    echo "[run] WARNING: the supervisor's identity could not be verified, so the stop request was not sent: use bash deploy/run.sh --stop" >&2
   return 0
 }
-on_signal() {
-  STOP_WANTED=1
-  send_stop
-}
+on_signal() { STOP_WANTED=1; }
+FOLLOW_TICK=send_stop
 # The reader of run.sh's output is gone: nothing more is printed, and nothing else
 # changes (the supervisor and the stack are not told).
 OUT_DEAD=0
@@ -222,83 +236,27 @@ trap on_pipe PIPE
 # Errexit off from here: a failed write or read is a status this loop handles.
 set +e
 
-# The supervisor leaves the terminal's session when it can (setsid; perl's
-# POSIX::setsid on a host without it, such as macOS), so no signal or hangup the
-# terminal sends reaches it. Without either, it only gets a process group of its
-# own and ignores HUP, INT, PIPE, TTOU and TTIN itself: the signals the terminal
-# sends to its foreground group, a hangup and a tty write still cannot reach it,
-# but it stays in the terminal's session.
-start_supervisor() { # <mechanism: setsid | perl | group>
-  local sup
-  sup="$(dirname "$0")/run-supervisor.sh"
-  export RUN_STATE_DIR="$STATE_DIR"
-  case "$1" in
-    setsid)
-      SUP_MODE="its own session"
-      setsid bash "$sup" </dev/null >>"$LOG" 2>&1 & ;;
-    perl)
-      SUP_MODE="its own session (perl)"
-      perl -e 'use POSIX qw(setsid); setsid() or die "setsid: $!"; exec @ARGV' bash "$sup" </dev/null >>"$LOG" 2>&1 & ;;
-    *)
-      SUP_MODE="its own process group only: no working setsid or perl on this host"
-      set -m
-      nohup bash "$sup" </dev/null >>"$LOG" 2>&1 &
-      set +m ;;
-  esac
-  SUP_PID=$!
-}
-# The first mechanism that gets a supervisor to its `running` status is used: a
-# host where `setsid` or perl exists but cannot detach (some Windows shells)
-# falls through to the next. A supervisor that never got there is not left
-# behind; an attempt only fails before the supervisor has started anything.
-mechanisms=()
-if command -v setsid >/dev/null 2>&1; then mechanisms+=(setsid); fi
-if command -v perl >/dev/null 2>&1; then mechanisms+=(perl); fi
-mechanisms+=(group)
-word=""
-for mechanism in "${mechanisms[@]}"; do
-  rm -f "$STATUS"
-  start_supervisor "$mechanism"
-  # `running` is written once the supervisor has its handlers.
-  word=""
-  for _ in $(seq 1 300); do
-    { read -r word _ <"$STATUS"; } 2>/dev/null
-    [[ "$word" != "running" && "$word" != "done" ]] || break
-    kill -0 "$SUP_PID" 2>/dev/null || break
-    nap 0.1
-  done
-  [[ "$word" == "running" || "$word" == "done" ]] && break
-  kill -TERM "$SUP_PID" 2>/dev/null
-done
+if ! launch_supervisor run "$TOKEN" "${PROBE_URL:--}" "$RECREATE" "$@"; then
+  echo "[run] ERROR: the supervisor did not start (log $LOG)" >&2
+  exit 1
+fi
 SUP_READY=1
-echo "[run] supervisor pid $SUP_PID in $SUP_MODE, log $LOG (stop it with: bash deploy/run.sh --stop)"
+echo "[run] supervisor pid ${SUP_PID:-?} in $SUP_MODE, log $LOG (stop it with: bash deploy/run.sh --stop)"
 send_stop
-# Shows the log as it grows. A write that fails (the reader of `| tee` is gone, the
-# terminal closed) ends the printing, nothing else: the supervisor is not affected.
-exec 9<"$LOG"
-drain_log() {
-  local line=""
-  while IFS= read -r line <&9; do
-    [[ "$OUT_DEAD" -eq 1 ]] || printf '%s\n' "$line" 2>/dev/null || OUT_DEAD=1
-  done
-  [[ -z "$line" || "$OUT_DEAD" -eq 1 ]] || printf '%s' "$line" 2>/dev/null || OUT_DEAD=1
-  return 0
-}
-while :; do
-  drain_log
-  word=""; code=""
-  { read -r word code <"$STATUS"; } 2>/dev/null
-  if [[ "$word" == "done" ]]; then
-    drain_log
-    exit "${code:-1}"
+rc=0
+follow_supervisor "$TOKEN" || rc=$?
+if [[ "$rc" -eq 255 ]]; then
+  # Killed (SIGKILL, the OOM killer): a recovery supervisor ends its up, runs the
+  # final check and stops the project.
+  echo "[run] ERROR: the supervisor ended without a result (see $LOG)" >&2
+  RECOVERY_TOKEN="$(run_token)"
+  if lock_take "$RECOVERY_TOKEN" && [[ "$LOCK_RESULT" == recover ]]; then
+    recover_run "$RECOVERY_TOKEN"
+    lock_release "$RECOVERY_TOKEN"
+  else
+    [[ "$LOCK_RESULT" != taken ]] || lock_release "$RECOVERY_TOKEN"
+    echo "[run] ERROR: no recovery started (the lock: ${LOCK_RESULT:-?}): check what is running with docker compose ps, and run bash deploy/run.sh --stop" >&2
   fi
-  if ! kill -0 "$SUP_PID" 2>/dev/null; then
-    # It is gone: a status it wrote just before is read once more.
-    drain_log
-    { read -r word code <"$STATUS"; } 2>/dev/null
-    [[ "$word" != "done" ]] || exit "${code:-1}"
-    echo "[run] ERROR: the supervisor ended without a result (see $LOG): check what is running with docker compose ps and stop it by hand if needed" >&2
-    exit 1
-  fi
-  nap 0.2
-done
+  exit 1
+fi
+exit "$rc"

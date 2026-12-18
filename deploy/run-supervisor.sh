@@ -1,42 +1,32 @@
 #!/usr/bin/env bash
-# The supervisor of deploy/run.sh. Not run by hand: run.sh starts it in a session
-# of its own (see start_supervisor there) after it has judged the compose config,
-# and only reads its log and its status file.
-#
-# It runs `docker compose up`, polls what is listening while `up` runs, and
-# judges once more when `up` ends (live_exposure_gate in edge-probe.sh): an
-# offender is neutralised and the project stopped. Nothing here depends on the
-# terminal run.sh was started from:
-#   - its stdin is /dev/null and its stdout and stderr are the log file, so a
-#     closed terminal, a dead `| tee` or `stty tostop` cannot fail a write (the
-#     Docker CLI exits on a write error);
-#   - it ignores HUP, INT, PIPE, TTOU and TTIN. The one signal it acts on is TERM,
-#     the stop request: `up` is ended (the CLI and the compose plugin under it), the
-#     check still runs, and the stack stops the way compose stops it. A signal
-#     cannot cut the check short: nothing in it is a `wait` whose status matters;
-#   - errexit is off (a failed command is a status the code reads, not an exit),
-#     so a signal that lands inside a `$(...)` cannot end it either;
-#   - its result is the status file, written last: `done <exit status>`. The pid
-#     file holds its pid while it runs.
-# Settings arrive in the environment (RUN_STATE_DIR, RUN_WATCH_INTERVAL, ...) and
-# in $RUN_STATE_DIR: config.yml (what compose resolved) and state.sh (the
-# arguments for `up`, the recreate flag, the probe URL).
-RUN_STATE_DIR="${RUN_STATE_DIR:?run-supervisor.sh is started by run.sh}"
-cd "$(dirname "$0")/.." || exit 1
+# The supervisor of deploy/run.sh. What it does and why: README, "The supervisor".
+# Only run.sh starts it, detached from the terminal, after the config checks:
+#   run-supervisor.sh run <token> <launcher pid> <probe url or -> <recreate 0|1> [up args...]
+#   run-supervisor.sh recover <token> <launcher pid>
+# RUN_STATE_DIR names the state directory run.sh judged; it is judged again here.
+# Nothing is sourced from it: the settings are the arguments above, and the
+# compose config is config.yml, read as text. It takes the run lock over from its
+# launcher, or does nothing.
+MODE="${1:-}"
+TOKEN="${2:-}"
+LAUNCHER="${3:-}"
+cd "$(dirname "$0")/.." || exit 2
+REPO_DIR="$(pwd -P)"
 
 UP_PID=""
 PROBE_PID=""
 WATCH_SLEEP=""
 INTERRUPTED=0
 
-# Sends <signal> to `up`: the docker CLI, and the compose plugin under it. With
-# stdout on a terminal the CLI does not pass a TERM on, so the plugin gets its own.
+# Sends <signal> to `up`: the compose plugin under the docker CLI first (with
+# stdout on a terminal the CLI does not pass a TERM on, and once the CLI is gone
+# its children are no longer found by its pid), then the CLI.
 signal_up() { # <signal name without SIG>
   [[ -n "$UP_PID" ]] || return 0
-  kill -"$1" "$UP_PID" 2>/dev/null
   if [[ "$1" != KILL ]] && command -v pkill >/dev/null 2>&1; then
     pkill -"$1" -P "$UP_PID" 2>/dev/null
   fi
+  kill -"$1" "$UP_PID" 2>/dev/null
   return 0
 }
 # The stop request.
@@ -49,58 +39,115 @@ stop_up() {
 trap stop_up TERM
 trap '' HUP INT PIPE TTOU TTIN
 
-write_status() { # <text>
-  printf '%s\n' "$1" >"$RUN_STATE_DIR/status.tmp" && mv -f "$RUN_STATE_DIR/status.tmp" "$RUN_STATE_DIR/status"
-}
-
 # shellcheck source=deploy/stack-config.sh
-. "$PWD/deploy/stack-config.sh"
+. "$REPO_DIR/deploy/stack-config.sh"
 # shellcheck source=deploy/edge-probe.sh
-. "$PWD/deploy/edge-probe.sh"
-# shellcheck disable=SC1091
-. "$RUN_STATE_DIR/state.sh"
-parse_stack_config "$(<"$RUN_STATE_DIR/config.yml")"
+. "$REPO_DIR/deploy/edge-probe.sh"
+# shellcheck source=deploy/run-state.sh
+. "$REPO_DIR/deploy/run-state.sh"
+
+case "$MODE" in
+  run) ROLE=supervisor ;;
+  recover) ROLE=recovery ;;
+  *) echo "[run] ERROR: run-supervisor.sh is started by deploy/run.sh" >&2; exit 2 ;;
+esac
+if ! [[ "$TOKEN" =~ $RUN_TOKEN_RE && "$LAUNCHER" =~ ^[0-9]+$ ]]; then
+  echo "[run] ERROR: run-supervisor.sh is started by deploy/run.sh" >&2
+  exit 2
+fi
+prepare_state_dir "${RUN_STATE_DIR:-}" "$REPO_DIR" 0 || exit 2
+if ! lock_takeover "$ROLE" "$TOKEN" "$LAUNCHER"; then
+  echo "[run] ERROR: the run lock is not held by the run.sh that started this supervisor: it does nothing" >&2
+  exit 2
+fi
+LOG="$STATE_DIR/supervisor.log"
+UP_LOG="$STATE_DIR/up.log"
+CONFIG="$STATE_DIR/config.yml"
+UP_PID_FILE="$STATE_DIR/up.pid"
+
+# Named once: how often the poll looks after the first WATCH_SLOW_AFTER seconds,
+# and how long the edge probe keeps asking.
+WATCH_SLOW_AFTER=600
+WATCH_SLOW_INTERVAL=30
+PROBE_DEADLINE=240
+PROBE_RETRY_NAP=2
+UP_FAIL_TAIL_LINES=20
+# The settings, whole seconds only: anything else (inf, nan, a sign, a fraction,
+# hex, empty) is the default, and a value outside the range is clamped; either
+# is said once in the log (knob, edge-probe.sh).
+knob WATCH_INTERVAL RUN_WATCH_INTERVAL 3 1 30 warn
+knob ORPHAN_GRACE RUN_ORPHAN_GRACE 30 0 120 warn
+knob UP_STOP_WAIT RUN_UP_STOP_WAIT 15 0 60 warn
+knob PROBE_WAIT RUN_PROBE_WAIT 10 0 60 warn
+knob DOCKER_CALL_TIMEOUT DOCKER_CALL_TIMEOUT 60 1 600 warn
+knob DOCKER_STOP_TIMEOUT DOCKER_STOP_TIMEOUT 120 1 600 warn
+export DOCKER_CALL_TIMEOUT DOCKER_STOP_TIMEOUT
 
 # Waits until <pid> has ended, at most <seconds>.
 await_pid() { # <pid> <seconds>
   local waited=0
-  while kill -0 "$1" 2>/dev/null && (( waited < $2 )); do
+  while proc_alive "$1" && ((waited < $2)); do
     sleep 1
     waited=$((waited + 1))
   done
 }
 
+# Keeps the logs near RUN_LOG_MAX_BYTES. up.log (opened for appending by `up`) is
+# cut to nothing after its tail is copied to up.log.1. The supervisor's own log is
+# renamed to supervisor.log.1 and a new one opened; the old one ends with the line
+# that tells run.sh to read the new one.
+cap_logs() {
+  local size
+  size="$(wc -c <"$UP_LOG" 2>/dev/null)" || size=0
+  size="${size//[!0-9]/}"
+  if [ "${size:-0}" -gt "$RUN_LOG_MAX_BYTES" ] && fresh_file "$UP_LOG.1"; then
+    tail -c "$RUN_LOG_MAX_BYTES" "$UP_LOG" >>"$UP_LOG.1" 2>/dev/null
+    : >"$UP_LOG"
+  fi
+  size="$(wc -c <"$LOG" 2>/dev/null)" || size=0
+  size="${size//[!0-9]/}"
+  if [ "${size:-0}" -gt "$RUN_LOG_MAX_BYTES" ] && fresh_file "$LOG.new"; then
+    if mv -f -- "$LOG" "$LOG.1" && mv -f -- "$LOG.new" "$LOG"; then
+      echo "[run] log rotated $TOKEN"
+      exec >>"$LOG" 2>&1
+      echo "[run] the log went on past $RUN_LOG_MAX_BYTES bytes: the earlier lines are in $LOG.1"
+    fi
+  fi
+  return 0
+}
+
 # Once the stack answers, ask Caddy through the PUBLIC URL (the way a client
 # reaches it, so the edge in between is part of the test) whether it keys the
 # request by an address inside the stack network. Runs beside `docker compose up`
-# and stops by itself after four minutes, or when the supervisor ends (a probe
-# still waiting when a clean `up -d` ends gets RUN_PROBE_WAIT seconds, then is
-# stopped). The answer is Caddy's own: no request reaches the app. One fetch per
-# try: its answer is the verdict. A fetch that failed for a reason asking again
-# cannot fix (an edge certificate this host does not trust) is reported once and
-# the probe stops.
+# and stops by itself after PROBE_DEADLINE seconds, or when the supervisor ends
+# (a probe still waiting when a clean `up -d` ends gets RUN_PROBE_WAIT seconds,
+# then is stopped). The answer is Caddy's own: no request reaches the app. One
+# fetch per try: its answer is the verdict. A fetch that failed for a reason
+# asking again cannot fix (an edge certificate this host does not trust) is
+# reported once and the probe stops.
 probe_when_up() { # <probe url>
-  local deadline=$((SECONDS + 240)) status nap=""
-  trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+  local deadline=$((SECONDS + PROBE_DEADLINE)) status pause=""
+  trap 'kill "$pause" 2>/dev/null; exit 0' TERM
   edge_check_subnet "$WANT_SUBNET" || return 0
-  while (( SECONDS < deadline )); do
+  while ((SECONDS < deadline)); do
     status=0
     edge_try "$1" "$WANT_SUBNET" "$WANT_EDGE" || status=$?
     [ "$status" -eq 2 ] || return 0
-    sleep 2 &
-    nap=$!
-    wait "$nap"
+    sleep "$PROBE_RETRY_NAP" &
+    pause=$!
+    wait "$pause"
   done
-  echo "[run] edge probe skipped: $1 did not answer within 4 minutes"
+  echo "[run] edge probe skipped: $1 did not answer within $PROBE_DEADLINE seconds"
 }
 
 # Every way out of the supervisor ends the probe, the watch sleep and an `up`
-# still running, then writes the status.
+# still running, removes the files only this run needed (the resolved config can
+# hold secrets from the shell), writes the status and frees the lock.
 finish() {
   local rc=$?
   if [[ -n "$PROBE_PID" ]] && kill -0 "$PROBE_PID" 2>/dev/null; then
     if [[ "$rc" -eq 0 ]]; then
-      await_pid "$PROBE_PID" "${RUN_PROBE_WAIT:-10}"
+      await_pid "$PROBE_PID" "$PROBE_WAIT"
     fi
     if kill -0 "$PROBE_PID" 2>/dev/null; then
       [[ "$rc" -ne 0 ]] || echo "[run] edge probe not finished: ask Caddy through the public URL later with: curl -s $PROBE_URL (it answers ok or shared)"
@@ -112,14 +159,79 @@ finish() {
   WATCH_SLEEP=""
   signal_up TERM
   UP_PID=""
-  rm -f "$RUN_STATE_DIR/supervisor.pid"
-  write_status "done $rc"
+  rm -f -- "$CONFIG" "$UP_PID_FILE"
+  write_status "done $rc $TOKEN"
+  lock_release "$TOKEN"
   return 0
 }
 trap finish EXIT
+write_status "running $TOKEN"
 
-echo $$ >"$RUN_STATE_DIR/supervisor.pid"
-write_status running
+# The compose config run.sh judged (recovery: the one of the run it recovers;
+# when that is gone, compose is asked again).
+if [ -f "$CONFIG" ] && [ ! -L "$CONFIG" ]; then
+  parse_stack_config "$(cat -- "$CONFIG")"
+elif [ "$MODE" = recover ] && STACK_CONFIG="$(stack_compose_config)"; then
+  parse_stack_config "$STACK_CONFIG"
+else
+  echo "[run] ERROR: the compose config of this run ($CONFIG) is missing" >&2
+  [ "$MODE" = recover ] || exit 1
+  PROJECT=""
+fi
+
+# 0 when <pid> is the `up` that up.pid recorded: the same start time, and (where
+# /proc shows it) LIZ_RUN_TOKEN=<token> in its environment.
+up_identity_holds() { # <pid> <start> <token>
+  local now
+  [ "$2" != - ] && now="$(proc_start "$1")" && [ "$now" = "$2" ] && proc_env_token "$1" "$3"
+}
+
+# Recovery: the supervisor of the last run ended mid-run (killed, the OOM killer, a
+# reboot). Its `up` is ended when its identity holds, the project is judged once
+# more like after a normal run, and then stopped.
+if [ "$MODE" = recover ]; then
+  echo "[run] recovery: the supervisor of the last run ended without a result"
+  up_pid="" up_start="" up_token=""
+  { read -r up_pid up_start up_token <"$UP_PID_FILE"; } 2>/dev/null
+  if ! [[ "$up_pid" =~ ^[0-9]+$ ]] || ! proc_alive "$up_pid"; then
+    echo "[run] recovery: no docker compose up of the last run is running"
+  elif ! up_identity_holds "$up_pid" "$up_start" "$up_token"; then
+    echo "[run] recovery: pid $up_pid is not the docker compose up of the last run, or this host cannot tell: it is not signalled"
+  else
+    echo "[run] recovery: ending the docker compose up of the last run (pid $up_pid)"
+    UP_PID="$up_pid"
+    signal_up TERM
+    await_pid "$up_pid" "$UP_STOP_WAIT"
+    if proc_alive "$up_pid" && up_identity_holds "$up_pid" "$up_start" "$up_token"; then
+      signal_up KILL
+    fi
+    UP_PID=""
+  fi
+  LIVE_ORPHAN_GRACE_UNTIL=0
+  LIVE_BEFORE_STOP=""
+  live_exposure_gate || exit 1
+  stop=(compose --profile "*")
+  [ -z "${PROJECT:-}" ] || stop=(compose -p "$PROJECT" --profile "*")
+  rc=0
+  out="$(dk_stop "${stop[@]}" stop 2>&1)" || rc=$?
+  [ -z "$out" ] || printf '%s\n' "$out"
+  if [ "$rc" -ne 0 ]; then
+    echo "[run] ERROR: \`docker ${stop[*]} stop\` failed ($(failure_note "$rc" "")): stop the project by hand" >&2
+    exit 1
+  fi
+  echo "[run] recovery: the project is judged and stopped (containers and volumes kept); start it again with deploy/run.sh"
+  exit 0
+fi
+
+PROBE_URL="${4:-}"
+[ "$PROBE_URL" != - ] || PROBE_URL=""
+RECREATE=()
+[ "${5:-0}" != 1 ] || RECREATE=(--force-recreate)
+UP_ARGS=("${@:6}")
+if [[ "$INTERRUPTED" -eq 1 ]]; then
+  echo "[run] stopped before docker compose up started"
+  exit 130
+fi
 
 if [[ -n "$PROBE_URL" ]]; then
   echo "[run] probing $PROBE_URL once after start"
@@ -127,45 +239,57 @@ if [[ -n "$PROBE_URL" ]]; then
   PROBE_PID=$!
 fi
 
-# The live gate judges what is listening, or can come back, after `up` starts: a
-# container `--no-recreate` kept (running, in restart back-off, paused or stopped
-# with a restart policy), an orphan the config no longer names, network_mode, a
-# network with a LAN address. `up` runs in the background, attached or detached
-# (-d, --detach, --wait), and the gate polls until it ends (every
-# RUN_WATCH_INTERVAL seconds, default 3; every 30 after ten minutes), then once
-# more. An orphan `--remove-orphans` is about to remove is not judged for
-# RUN_ORPHAN_GRACE seconds (default 30) of the poll, and is judged in the final
-# check; a one-off container (`compose run`) is never removed that way and is
-# judged from the first poll. A violation neutralises the offenders (restart
-# policy no, stop), stops the project and ends `up`. Every docker call is bounded
-# by a timeout, and a call a signal ended is made again.
+# `up` runs in the background, attached or detached; its output (build progress,
+# container logs) goes to up.log, not to this log (docker compose logs serves the
+# container logs). LIZ_RUN_TOKEN marks it, so a recovery can tell it from another
+# process that later gets its pid. See README, "The supervisor", for what the
+# poll judges.
+fresh_file "$UP_LOG" || { echo "[run] ERROR: cannot create $UP_LOG" >&2; exit 1; }
+echo "[run] docker compose up runs; its output (build, container logs) is in $UP_LOG, and docker compose logs shows the containers'"
 UP=(docker compose up --build --remove-orphans ${RECREATE[@]+"${RECREATE[@]}"} ${UP_ARGS[@]+"${UP_ARGS[@]}"})
-"${UP[@]}" </dev/null &
+LIZ_RUN_TOKEN="$TOKEN" "${UP[@]}" </dev/null >>"$UP_LOG" 2>&1 &
 UP_PID=$!
+fresh_write "$UP_PID_FILE" "$UP_PID $(proc_start "$UP_PID" || echo -) $TOKEN"
 [[ "$INTERRUPTED" -eq 0 ]] || signal_up TERM # a stop request between `up &` and here
 
 # An offence ends `up` before the offenders are stopped: a running `up` starts a
-# container again. `up` gets RUN_UP_STOP_WAIT seconds (default 15) to end after
-# SIGTERM, then SIGKILL.
+# container again. `up` gets RUN_UP_STOP_WAIT seconds to end after SIGTERM, then
+# SIGKILL.
 halt_up() {
   [[ -n "$UP_PID" ]] || return 0
   signal_up TERM
-  await_pid "$UP_PID" "${RUN_UP_STOP_WAIT:-15}"
+  await_pid "$UP_PID" "$UP_STOP_WAIT"
   signal_up KILL
   wait "$UP_PID" 2>/dev/null
   UP_PID=""
 }
 LIVE_BEFORE_STOP=halt_up
 
+# Sleeps <seconds> one second at a time, keeping the logs capped every second.
+# Ends early when `up` ends; a stop request ends the current second at once.
+watch_nap() { # <seconds>
+  local i
+  for ((i = 0; i < $1; i++)); do
+    kill -0 "$UP_PID" 2>/dev/null || return 0
+    sleep 1 &
+    WATCH_SLEEP=$!
+    [[ "$INTERRUPTED" -eq 0 ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null # a stop request between `sleep &` and here
+    wait "$WATCH_SLEEP" 2>/dev/null # a trapped signal ends the wait at once
+    WATCH_SLEEP=""
+    cap_logs
+    [[ "$INTERRUPTED" -eq 0 ]] || { sleep 1; return 0; }
+  done
+}
+
 WATCH_STARTED=$SECONDS
-LIVE_ORPHAN_GRACE_UNTIL=$((SECONDS + ${RUN_ORPHAN_GRACE:-30}))
+LIVE_ORPHAN_GRACE_UNTIL=$((SECONDS + ORPHAN_GRACE))
 while kill -0 "$UP_PID" 2>/dev/null; do
   live_exposure_gate || exit 1
-  if (( SECONDS - WATCH_STARTED < 600 )); then sleep "${RUN_WATCH_INTERVAL:-3}" & else sleep 30 & fi
-  WATCH_SLEEP=$!
-  [[ "$INTERRUPTED" -eq 0 ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null # a stop request between `sleep &` and here
-  wait "$WATCH_SLEEP" 2>/dev/null # a trapped signal ends the wait at once
-  WATCH_SLEEP=""
+  if ((SECONDS - WATCH_STARTED < WATCH_SLOW_AFTER)); then
+    watch_nap "$WATCH_INTERVAL"
+  else
+    watch_nap "$WATCH_SLOW_INTERVAL"
+  fi
 done
 UP_RC=0
 while :; do
@@ -174,6 +298,11 @@ while :; do
   kill -0 "$UP_PID" 2>/dev/null || break # a trapped signal ended the wait, not `up`
 done
 UP_PID=""
+cap_logs
+if [[ "$UP_RC" -ne 0 && "$INTERRUPTED" -eq 0 ]]; then
+  echo "[run] docker compose up ended with status $UP_RC; the last lines of $UP_LOG:"
+  tail -n "$UP_FAIL_TAIL_LINES" "$UP_LOG" 2>/dev/null | sed 's/^/[up] /'
+fi
 LIVE_ORPHAN_GRACE_UNTIL=0
 live_exposure_gate || exit 1
 [[ "$INTERRUPTED" -eq 0 || "$UP_RC" -ne 0 ]] || UP_RC=130

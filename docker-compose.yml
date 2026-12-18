@@ -5,8 +5,11 @@
 #   http://localhost:8080/.well-known/oauth-protected-resource → MCP PRM
 #
 # The app and MCP never expose separate public ports — Caddy fronts both.
-# Bring it up with deploy/run.sh (it provisions the signing key + client secret),
-# or set MCP_CLIENT_SECRET, OAUTH_SIGNING_KEY_PRIVATE, OAUTH_SIGNING_KEY_KID yourself.
+# Bring it up with deploy/run.sh (it provisions the signing key
+# deploy/oauth-private.pem, the refresh-token key deploy/oauth-refresh.key and the
+# client secret), or create both key files and set MCP_CLIENT_SECRET and
+# OAUTH_SIGNING_KEY_KID yourself. Keep oauth-refresh.key out of the database
+# backup: losing or changing it signs every MCP client out.
 name: liz-whiteboard-stack
 
 services:
@@ -21,6 +24,9 @@ services:
       MCP_CLIENT_SECRET: ${MCP_CLIENT_SECRET:?set MCP_CLIENT_SECRET (see deploy/run.sh)}
       OAUTH_SIGNING_KEY_FILE: /run/oauth-private.pem
       OAUTH_SIGNING_KEY_KID: ${OAUTH_SIGNING_KEY_KID:-as-key}
+      # The key that signs refresh tokens (32 random bytes, hex), mounted
+      # from deploy/oauth-refresh.key, which deploy/run.sh creates once.
+      OAUTH_REFRESH_KEY_FILE: /run/oauth-refresh.key
       # Token TTLs (seconds). Defaults: access=600 (10 min), refresh=604800 (7 days).
       OAUTH_ACCESS_TOKEN_TTL: "600"
       OAUTH_REFRESH_TOKEN_TTL: ${OAUTH_REFRESH_TOKEN_TTL:-604800}
@@ -83,6 +89,7 @@ services:
       - appdata:/app/data
       - appattachments:/app/attachments
       - ./deploy/oauth-private.pem:/run/oauth-private.pem:ro
+      - ./deploy/oauth-refresh.key:/run/oauth-refresh.key:ro
     networks:
       default:
         aliases:

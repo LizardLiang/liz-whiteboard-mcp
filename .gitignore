@@ -11,6 +11,7 @@ coverage/
 /liz-whiteboard-mcp
 /mcp
 deploy/oauth-private.pem
+deploy/oauth-refresh.key
 
 # Migrated/local SQLite data — never commit DB contents
 *.db
@@ -29,5 +30,6 @@ e2e/.auth/
 
 # Uploaded attachment blobs (host dir behind the appattachments volume)
 deploy/attachments/
-# deploy/run.sh: log, status and pid of the supervisor
+
+# deploy/run.sh: the supervisor's state (log, status, lock, resolved config)
 deploy/.run/
