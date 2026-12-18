@@ -1925,8 +1925,12 @@ echo "== R25: every secret file is made and judged by one helper [R25-S1 R25-S3 
 mv "$RUN_DIR/.env" "$RUN_DIR/env.bak"
 reset_live
 out="$(umask 000; run_sup STUB_MODE=loopback STUB_UP_SECS=4 2>&1)"; rc=$?
+if command -v openssl >/dev/null 2>&1; then
 eq "a missing .env is made by run.sh with mode 600 even under umask 000 (exit $rc)" "$(path_owner_mode "$RUN_DIR/.env" | awk '{print $2}')" 600
 eq "and holds a client secret" "$(grep -c '^MCP_CLIENT_SECRET=[0-9a-f]\{48\}$' "$RUN_DIR/.env")" 1
+else
+  echo "SKIP  a missing .env is made: openssl is not installed"
+fi
 printf 'OTHER=1\n' >"$RUN_DIR/.env"; chmod 644 "$RUN_DIR/.env"
 out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=4 2>&1)"; rc=$?
 eq "an existing .env without the secret is appended to and made 600 (mode)" "$(path_owner_mode "$RUN_DIR/.env" | awk '{print $2}')" 600
