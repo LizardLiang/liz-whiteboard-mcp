@@ -90,6 +90,12 @@ services:
       - appattachments:/app/attachments
       - ./deploy/oauth-private.pem:/run/oauth-private.pem:ro
       - ./deploy/oauth-refresh.key:/run/oauth-refresh.key:ro
+    # Where the entrypoint copies the two key files for the unprivileged user: in
+    # memory, so no copy reaches the container's disk, a docker export or an image
+    # made with docker commit. Mode 0755 and root: the default (1777) would let
+    # bun write there.
+    tmpfs:
+      - /run/liz-keys:mode=0755,uid=0,gid=0,size=64k
     networks:
       default:
         aliases:

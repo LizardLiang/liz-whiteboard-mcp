@@ -474,8 +474,12 @@ eq "and names it" "$r" names-lanproxy
 # The real script, in a copy of the repo layout (RUN_DIR), with the stub for
 # docker. The keys exist, so no openssl is needed.
 make_run_dir() {
-  RUN_DIR="$(mktemp -d)"
-  mkdir -p "$RUN_DIR/deploy"
+  RUN_ROOT="$(mktemp -d)"
+  RUN_DIR="$RUN_ROOT/liz-whiteboard-mcp"
+  # The sibling checkout the app image builds from (build.context: ../liz-whiteboard).
+  mkdir -p "$RUN_DIR/deploy" "$RUN_ROOT/liz-whiteboard"
+  printf 'stage_key_file() { :; }\n' >"$RUN_ROOT/liz-whiteboard/entrypoint.sh"
+  cp "$PWD/../docker-compose.yml" "$RUN_DIR/docker-compose.yml"
   cp "$PWD/run.sh" "$PWD/run-supervisor.sh" "$PWD/run-state.sh" "$PWD/stack-config.sh" "$PWD/edge-probe.sh" "$RUN_DIR/deploy/"
   : >"$RUN_DIR/deploy/oauth-private.pem"
   (umask 077 && printf '%064d\n' 0 >"$RUN_DIR/deploy/oauth-refresh.key")
@@ -488,7 +492,7 @@ eq "run.sh -d lanproxy exits 1" "$rc" 1
 case "$out" in *ERROR*"lanproxy 0.0.0.0:4877"*) r=refused ;; *) r="[$out]" ;; esac
 eq "with the reason" "$r" refused
 eq "and never reaches docker compose up" "$(cat "$STUB_UP_LOG")" ""
-rm -rf "$STUB_DIR" "$RUN_DIR"
+rm -rf "$STUB_DIR" "$RUN_ROOT"
 unset STUB_UP_LOG
 
 echo "== the gate reads one config, and refuses when it cannot be built"
@@ -1644,7 +1648,13 @@ if [ "$(id -u)" = 0 ]; then
   chown 65534 "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/deploy/oauth-refresh.key"
   reset_live
   run_attached loopback
-  eq "as root: a key owned by another uid is not handed to uid 1000 (owner stays 65534)" "$(path_owner_mode "$RUN_DIR/deploy/oauth-private.pem" | awk '{print $1}')$(path_owner_mode "$RUN_DIR/deploy/oauth-refresh.key" | awk '{print $1}')" 6553465534
+  eq "as root: a key owned by another uid is handed to root, never to uid 1000 (R25-S1)" "$(path_owner_mode "$RUN_DIR/deploy/oauth-private.pem" | awk '{print $1}')$(path_owner_mode "$RUN_DIR/deploy/oauth-refresh.key" | awk '{print $1}')" 00
+  case "$out" in *"oauth-private.pem was owned by uid 65534: made root-owned"*) r=says ;; *) r="[$out]" ;; esac
+  eq "and says so" "$r" says
+  printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"; chown 65534 "$RUN_DIR/.env"
+  reset_live
+  run_attached loopback
+  eq "as root: a foreign-owned .env is handed to root too" "$(path_owner_mode "$RUN_DIR/.env" | awk '{print $1}')" 0
   chown 0 "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/deploy/oauth-refresh.key"
   reset_live
   run_attached loopback
@@ -1652,6 +1662,27 @@ if [ "$(id -u)" = 0 ]; then
 else
   echo "SKIP  key owners under root: needs root to make a foreign-owned file"
 fi
+# Judged by a caller who is not root: the owner test uses a stat stand-in for the uid.
+r="$(
+  d="$(mktemp -d)"; printf 'k\n' >"$d/k"; chmod 600 "$d/k"
+  path_owner_mode() { echo "65534 600"; }
+  id() { if [ "${1:-}" = -u ]; then echo 1000; else command id "$@"; fi; }
+  secret_file_check "$d/k" 2>&1
+  echo "rc=$?"
+  rm -rf "$d"
+)"
+case "$r" in *"is owned by uid 65534, not by you (1000) or root"*"chown root:root"*"rc=1") r=refused-with-hint ;; *) r="[$r]" ;; esac
+eq "as another user: a key owned by neither the caller nor root is refused with the chown to run" "$r" refused-with-hint
+r="$(
+  d="$(mktemp -d)"; printf 'k\n' >"$d/k"; chmod 644 "$d/k"
+  path_owner_mode() { echo "0 644"; }
+  id() { if [ "${1:-}" = -u ]; then echo 1000; else command id "$@"; fi; }
+  secret_file_check "$d/k" 2>&1
+  echo "rc=$?"
+  rm -rf "$d"
+)"
+case "$r" in *"is owned by root and has mode 644"*"sudo chmod 600"*"rc=1") r=refused-with-hint ;; *) r="[$r]" ;; esac
+eq "as another user: a root-owned loose key is refused with the chmod to run (it cannot be changed)" "$r" refused-with-hint
 chmod 644 "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/deploy/oauth-refresh.key"
 reset_live
 run_attached loopback
@@ -1661,8 +1692,20 @@ printf '#!/bin/sh\nexit 0\n' >"$STUB_DIR/chmod"; chmod +x "$STUB_DIR/chmod"
 out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
 case "$out" in *"oauth-refresh.key has mode 644 and chmod 600 did not take"*"drvfs"*) r=refused ;; *) r="[$out]" ;; esac
 eq "a key whose mode chmod cannot change (drvfs) is refused with the reason (exit $rc)" "$r$rc" refused1
-rm -f "$STUB_DIR/chmod"
 /bin/chmod 600 "$RUN_DIR/deploy/oauth-refresh.key"
+# drvfs: chmod changes nothing, and a new file is made at 0777. No secret is generated
+# or written before that is known (R25-S4), and .env is judged like the keys (R25-S3).
+mv "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/key.pem.bak"; mv "$RUN_DIR/deploy/oauth-refresh.key" "$RUN_DIR/key.bak"
+mv "$RUN_DIR/.env" "$RUN_DIR/env.bak"
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+case "$out" in *"does not keep a file's mode"*"drvfs"*"Nothing was written"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a file system that ignores chmod: refused before any key is made (exit $rc)" "$r$rc" refused1
+eq "and no key file or probe is left behind" "$(ls -A "$RUN_DIR/deploy" | grep -cE 'oauth-private.pem|oauth-refresh.key|secret-probe')" 0
+mv "$RUN_DIR/key.pem.bak" "$RUN_DIR/deploy/oauth-private.pem"; mv "$RUN_DIR/key.bak" "$RUN_DIR/deploy/oauth-refresh.key"
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+eq "and .env is not created there (exit $rc)" "$([ -e "$RUN_DIR/.env" ] && echo made || echo none)" none
+mv "$RUN_DIR/env.bak" "$RUN_DIR/.env"
+rm -f "$STUB_DIR/chmod"
 mv "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/key.pem.bak"; mkdir "$RUN_DIR/deploy/oauth-private.pem"
 out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
 case "$out" in *"oauth-private.pem is a directory"*"plain docker compose up"*"rmdir"*) r=says-why ;; *) r="[$out]" ;; esac
@@ -1683,6 +1726,8 @@ echo "== R24: no signal trap of run.sh calls read, directly or through a functio
 # bash clear the nap's timeout, and the nap never ends (seen with bash 5.2): the
 # handlers of run.sh may only set variables. Names of functions the handler calls
 # are followed through run.sh and run-state.sh.
+# Only the form `trap NAME SIGNALS` is followed: a handler written inline, `trap '...' INT`, is not
+# checked, so run.sh names its handlers.
 trap_handler_reads() { # <script>: prints "<handler> -> <function>" for each offender
   local script="$1" handler fn seen="" queue line
   local -a todo=()
@@ -1875,6 +1920,67 @@ case "$out" in *"oauth-refresh.key is a directory"*) r=refused ;; *) r="[$out]" 
 eq "a directory where the key belongs (Docker makes one) is refused (exit $rc)" "$r$rc" refused1
 rmdir "$RUN_DIR/deploy/oauth-refresh.key"; mv "$RUN_DIR/key.bak" "$RUN_DIR/deploy/oauth-refresh.key"
 
+echo "== R25: every secret file is made and judged by one helper [R25-S1 R25-S3 R25-S4 R25-5]"
+# .env: created private, an old loose one tightened, a foreign-looking owner judged.
+mv "$RUN_DIR/.env" "$RUN_DIR/env.bak"
+reset_live
+out="$(umask 000; run_sup STUB_MODE=loopback STUB_UP_SECS=4 2>&1)"; rc=$?
+eq "a missing .env is made by run.sh with mode 600 even under umask 000 (exit $rc)" "$(path_owner_mode "$RUN_DIR/.env" | awk '{print $2}')" 600
+eq "and holds a client secret" "$(grep -c '^MCP_CLIENT_SECRET=[0-9a-f]\{48\}$' "$RUN_DIR/.env")" 1
+printf 'OTHER=1\n' >"$RUN_DIR/.env"; chmod 644 "$RUN_DIR/.env"
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=4 2>&1)"; rc=$?
+eq "an existing .env without the secret is appended to and made 600 (mode)" "$(path_owner_mode "$RUN_DIR/.env" | awk '{print $2}')" 600
+eq "its own lines are kept" "$(grep -c '^OTHER=1$' "$RUN_DIR/.env")" 1
+case "$out" in *".env had mode 644"*"made it 600"*) r=says ;; *) r="[$out]" ;; esac
+eq "and the run says it tightened it" "$r" says
+printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"; chmod 664 "$RUN_DIR/.env"
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=4 2>&1)"; rc=$?
+eq "an existing .env that already has the secret is tightened too (exit $rc)" "$(path_owner_mode "$RUN_DIR/.env" | awk '{print $2}')" 600
+rm -f "$RUN_DIR/.env"; ln -s "$RUN_DIR/env.bak" "$RUN_DIR/.env"
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+case "$out" in *".env is a link or not a file"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a .env that is a link is refused, not written through (exit $rc)" "$r$rc" refused1
+rm -f "$RUN_DIR/.env"; mv "$RUN_DIR/env.bak" "$RUN_DIR/.env"
+# The files are made private under any umask, and a missing openssl is said before exit.
+printf '#!/bin/sh\necho "openssl: boom" >&2\nexit 1\n' >"$STUB_DIR/openssl"; chmod +x "$STUB_DIR/openssl"
+mv "$RUN_DIR/deploy/oauth-refresh.key" "$RUN_DIR/key.bak"
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+case "$out" in *"openssl: boom"*"[run] ERROR: could not generate deploy/oauth-refresh.key"*) r=says ;; *) r="[$out]" ;; esac
+eq "a failing openssl for the refresh key prints the run.sh error line (exit $rc)" "$r$rc" says1
+eq "and leaves no key behind" "$([ -e "$RUN_DIR/deploy/oauth-refresh.key" ] && echo left || echo none)" none
+mv "$RUN_DIR/key.bak" "$RUN_DIR/deploy/oauth-refresh.key"
+mv "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/key.pem.bak"
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+case "$out" in *"[run] ERROR: could not generate deploy/oauth-private.pem"*) r=says ;; *) r="[$out]" ;; esac
+eq "and for the signing key (exit $rc)" "$r$rc" says1
+eq "which is not left behind either" "$([ -e "$RUN_DIR/deploy/oauth-private.pem" ] && echo left || echo none)" none
+mv "$RUN_DIR/key.pem.bak" "$RUN_DIR/deploy/oauth-private.pem"
+rm -f "$STUB_DIR/openssl"
+if command -v openssl >/dev/null 2>&1; then
+  mv "$RUN_DIR/deploy/oauth-private.pem" "$RUN_DIR/key.pem.bak"
+  out="$(umask 000; run_sup STUB_MODE=loopback STUB_UP_SECS=4 2>&1)"; rc=$?
+  eq "a signing key made under umask 000 is mode 600 and a PEM (exit $rc)" "$(path_owner_mode "$RUN_DIR/deploy/oauth-private.pem" | awk '{print $2}')$(grep -c 'BEGIN PRIVATE KEY' "$RUN_DIR/deploy/oauth-private.pem")" 6001
+  rm -f "$RUN_DIR/deploy/oauth-private.pem"; mv "$RUN_DIR/key.pem.bak" "$RUN_DIR/deploy/oauth-private.pem"
+fi
+# config.yml (the resolved config, with the secrets compose resolved) goes through it too.
+eq "config.yml is written by the helper, not by a path of its own" "$(grep -c 'secret_file_write "\$STATE_DIR/config.yml"' "$RUN_DIR/deploy/run.sh")" 1
+eq "and run.sh holds no other write of a secret file (no openssl -out, no >> .env, no chmod 600)" "$(grep -cE 'genpkey.* -out|>> *\.env|chmod 600' "$RUN_DIR/deploy/run.sh")" 0
+
+echo "== R25: run.sh names an app checkout that cannot stage the keys [R25-4]"
+cp "$RUN_ROOT/liz-whiteboard/entrypoint.sh" "$RUN_ROOT/entry.bak"
+printf '#!/bin/sh\nexec bun run serve\n' >"$RUN_ROOT/liz-whiteboard/entrypoint.sh"
+: >"$STUB_UP_LOG"
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+case "$out" in *"entrypoint.sh cannot stage the key files"*"older than liz-whiteboard 6bc857c"*"git pull"*) r=refused ;; *) r="[$out]" ;; esac
+eq "an older liz-whiteboard checkout is refused with the cause (exit $rc)" "$r$rc" refused1
+eq "before up runs" "$(cat "$STUB_UP_LOG")" ""
+rm -f "$RUN_ROOT/liz-whiteboard/entrypoint.sh"
+: >"$STUB_UP_LOG"
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=4 2>&1)"; rc=$?
+case "$out" in *"WARNING"*"entrypoint.sh not found"*) r=warns ;; *) r="[$out]" ;; esac
+eq "a missing checkout is a warning, not a refusal (exit $rc)" "$r$rc" warns0
+mv "$RUN_ROOT/entry.bak" "$RUN_ROOT/liz-whiteboard/entrypoint.sh"
+
 echo "-- without setsid, and without setsid or perl"
 SANDBOX="$(mktemp -d)"
 sandbox() { # <programs to leave out>: PATH holding every program but those
@@ -1971,7 +2077,7 @@ eq "stack_compose_config exits 130 on SIGTERM" "$?" 130
 eq "and leaves no temporary file" "$(ls -A "$SIG_TMP" | wc -l | tr -d ' ')" 0
 rm -rf "$SIG_TMP" "$SIG_STUB"
 PATH="$STUB_DIR:$PATH" STUB_MODE=empty stack_compose_config >/dev/null 2>&1; eq "stack_compose_config returns 1 for an empty config" "$?" 1
-rm -rf "$STUB_DIR" "$RUN_DIR"
+rm -rf "$STUB_DIR" "$RUN_ROOT"
 unset STUB_UP_LOG
 echo "== the project name and issuer are read without a pipe that can take SIGPIPE"
 parse_stack_config "$(printf 'name: first\nname: second\nservices:\n  app:\n    environment:\n      OAUTH_ISSUER: "http://a"\n      OAUTH_ISSUER: http://b\n')"

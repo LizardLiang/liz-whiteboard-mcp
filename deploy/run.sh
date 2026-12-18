@@ -75,70 +75,71 @@ refuse_key_dir() { # <path>
   fi
 }
 
-# Both keys must be readable by their owner only. A file system that ignores chmod
-# (a Windows drive mounted in WSL, drvfs) shows every file as mode 0777: keep the
-# repository on the Linux file system there. A host that cannot say a file's mode
-# is not judged.
-require_private_key() { # <path>
-  local om mode
-  chmod 600 "$1" 2>/dev/null || true
-  om="$(path_owner_mode "$1")" || return 0
-  mode="${om#* }"
-  if (( (8#$mode & 8#077) != 0 )); then
-    echo "[run] ERROR: $1 has mode $mode and chmod 600 did not take: on a Windows drive mounted in WSL (drvfs) every file looks world-readable; keep this repository on the Linux file system. Elsewhere, run: chmod 600 $1" >&2
-    exit 1
+# The app image builds from a sibling checkout of liz-whiteboard (build.context in
+# docker-compose.yml). An older checkout has no key staging in its entrypoint: the
+# app would read the root-owned key files directly as an unprivileged user, fail
+# on them and be reported unhealthy only after minutes. A missing checkout is
+# left to compose.
+require_key_staging() {
+  local ctx entry
+  ctx="$(awk '/^  app:/ { a = 1; next } a && /^  [a-z]/ { a = 0 } a && /^ +context:/ { print $2; exit }' docker-compose.yml 2>/dev/null)"
+  entry="${ctx:-../liz-whiteboard}/entrypoint.sh"
+  if [[ ! -f "$entry" ]]; then
+    echo "[run] WARNING: $entry not found: cannot check that the app image stages the key files (liz-whiteboard 6bc857c or later)" >&2
+    return 0
   fi
+  if ! grep -q 'stage_key_file' "$entry"; then
+    echo "[run] ERROR: the app image would build from ${ctx:-../liz-whiteboard}, whose entrypoint.sh cannot stage the key files (it is older than liz-whiteboard 6bc857c): the app would fail to read them and report unhealthy minutes later. Update that checkout (git pull in ${ctx:-../liz-whiteboard}), then run deploy/run.sh again" >&2
+    return 1
+  fi
+}
+require_key_staging || exit 1
+
+# The signing key and the refresh-token key (OAUTH_REFRESH_KEY_FILE in
+# docker-compose.yml: 32 random bytes, hex), and .env, hold secrets: each is made
+# and judged by secret_file_provision / secret_file_write (deploy/run-state.sh),
+# which keeps them private, and no file here is handed to any uid. The app image
+# reads the keys as root first and gives its unprivileged user its own copy
+# (liz-whiteboard's entrypoint.sh), so it works whoever owns the files, with
+# rootless Docker and Podman too. Keep the refresh key out of the database backup;
+# losing or changing either key signs every MCP client out (they authorize again).
+gen_signing_key() { openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048; }
+gen_refresh_key() {
+  local k
+  k="$(openssl rand -hex 32)" && [[ "$k" =~ ^[0-9a-f]{64}$ ]] && echo "$k"
 }
 
 KEYFILE="deploy/oauth-private.pem"
 refuse_key_dir "$KEYFILE"
-if [[ ! -e "$KEYFILE" && ! -L "$KEYFILE" ]]; then
-  echo "[run] generating persistent RS256 signing key → $KEYFILE"
-  if ! (umask 077 && openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$KEYFILE"); then
-    echo "[run] ERROR: could not write $KEYFILE (needs openssl; its message is above)" >&2
-    exit 1
-  fi
-elif [[ -L "$KEYFILE" || ! -f "$KEYFILE" ]]; then
+if [[ -L "$KEYFILE" || ( -e "$KEYFILE" && ! -f "$KEYFILE" ) ]]; then
   echo "[run] ERROR: $KEYFILE is a link or not a file: restore the key from your backup of it, or remove it to make a new one (every MCP client then signs in again)" >&2
   exit 1
 fi
-require_private_key "$KEYFILE"
+secret_file_provision "$KEYFILE" gen_signing_key || exit 1
 
-# The key the app signs refresh tokens with (OAUTH_REFRESH_KEY_FILE in
-# docker-compose.yml): 32 random bytes, hex, mode 0600, created new (never
-# through a file or link already there). Keep it out of the database backup;
-# losing or changing it signs every MCP client out (they authorize again).
 REFRESH_KEYFILE="deploy/oauth-refresh.key"
 refuse_key_dir "$REFRESH_KEYFILE"
-if [[ ! -e "$REFRESH_KEYFILE" && ! -L "$REFRESH_KEYFILE" ]]; then
-  echo "[run] generating the refresh-token key → $REFRESH_KEYFILE"
-  REFRESH_KEY="$(openssl rand -hex 32)"
-  if ! [[ "$REFRESH_KEY" =~ ^[0-9a-f]{64}$ ]] || ! (umask 077 && set -C && printf '%s\n' "$REFRESH_KEY" >"$REFRESH_KEYFILE"); then
-    echo "[run] ERROR: could not write $REFRESH_KEYFILE (needs openssl)" >&2
-    exit 1
-  fi
-  unset REFRESH_KEY
-elif [[ -L "$REFRESH_KEYFILE" || ! -f "$REFRESH_KEYFILE" ]] ||
-     [[ "$(tr -d '[:space:]' <"$REFRESH_KEYFILE" 2>/dev/null | wc -c | tr -d ' ')" -lt 32 ]]; then
+if [[ -L "$REFRESH_KEYFILE" || ( -e "$REFRESH_KEYFILE" && ! -f "$REFRESH_KEYFILE" ) ]] ||
+   { [[ -e "$REFRESH_KEYFILE" ]] && [[ "$(tr -d '[:space:]' <"$REFRESH_KEYFILE" 2>/dev/null | wc -c | tr -d ' ')" -lt 32 ]]; }; then
   # The app refuses a key shorter than 32 characters.
   echo "[run] ERROR: $REFRESH_KEYFILE is a link, not a file, or holds fewer than 32 characters: restore the key from your backup of it, or remove it to make a new one (every MCP client then signs in again)" >&2
   exit 1
 fi
-require_private_key "$REFRESH_KEYFILE"
+secret_file_provision "$REFRESH_KEYFILE" gen_refresh_key || exit 1
 
-# Both key files keep the owner and mode they have here (0600). The app image reads
-# them as root first and gives its unprivileged user its own copy (liz-whiteboard's
-# entrypoint.sh), so no host file is handed to any uid: it works whoever owns the
-# files, with rootless Docker and Podman too.
-# .env is auto-loaded by docker compose for ${VAR} interpolation.
+# .env is auto-loaded by docker compose for ${VAR} interpolation. It holds
+# MCP_CLIENT_SECRET, so an existing one is judged on every run.
+if [[ -e .env || -L .env ]]; then secret_file_check .env || exit 1; fi
 if ! grep -q '^MCP_CLIENT_SECRET=' .env 2>/dev/null; then
-  {
-    echo "MCP_CLIENT_SECRET=$(openssl rand -hex 24)"
-    echo "OAUTH_SIGNING_KEY_KID=as-key"
-  } >> .env
+  if ! CLIENT_SECRET="$(openssl rand -hex 24)" || [[ -z "$CLIENT_SECRET" ]]; then
+    echo "[run] ERROR: could not generate MCP_CLIENT_SECRET (needs openssl; its message is above)" >&2
+    exit 1
+  fi
+  secret_file_write .env "MCP_CLIENT_SECRET=$CLIENT_SECRET
+OAUTH_SIGNING_KEY_KID=as-key" append || exit 1
+  unset CLIENT_SECRET
   echo "[run] wrote MCP_CLIENT_SECRET + OAUTH_SIGNING_KEY_KID to .env"
 fi
-
 # Optional TTL overrides (set in .env to override the defaults):
 #   OAUTH_ACCESS_TOKEN_TTL=3600      # access token TTL in seconds (default 3600 = 1 hr)
 #   OAUTH_REFRESH_TOKEN_TTL=604800   # refresh token TTL in seconds (default 604800 = 7 days)
@@ -226,7 +227,7 @@ if [[ -z "$PROBE_SKIP" ]]; then
   fi
 fi
 # The supervisor judges the very config judged above: it reads it as text.
-if ! fresh_write "$STATE_DIR/config.yml" "$STACK_CONFIG"; then
+if ! secret_file_write "$STATE_DIR/config.yml" "$STACK_CONFIG" replace; then
   echo "[run] ERROR: cannot write $STATE_DIR/config.yml" >&2
   exit 1
 fi
