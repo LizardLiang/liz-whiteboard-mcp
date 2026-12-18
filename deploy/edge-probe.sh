@@ -383,21 +383,50 @@ bounded() { # <seconds> <command...>
   [ "$rc" -ne 137 ] || rc=124
   return "$rc"
 }
+
+# Sets <variable> to the numeric setting <name> (an environment variable): whole
+# seconds, digits only, clamped to <min>..<max>. Anything else (empty, inf, nan,
+# a sign, a fraction, hex) gives <default>. With `warn`, a value that was set but
+# is not used as written is said on stderr.
+knob() { # <variable> <setting name> <default> <min> <max> [warn]
+  # Names of their own: printf -v must not land on a local of this function.
+  local _knob_raw="${!2:-}" _knob_val="$3"
+  if [[ "$_knob_raw" =~ ^[0-9]{1,9}$ ]]; then
+    _knob_val=$((10#$_knob_raw))
+    ((_knob_val >= $4)) || _knob_val=$4
+    ((_knob_val <= $5)) || _knob_val=$5
+  fi
+  if [ "${6:-}" = warn ] && [ -n "$_knob_raw" ] && [ "$_knob_raw" != "$_knob_val" ]; then
+    echo "[run] WARNING: $2=$_knob_raw is not a whole number of seconds from $4 to $5: using $_knob_val" >&2
+  fi
+  printf -v "$1" '%s' "$_knob_val"
+}
+
 # Every docker call of the live check goes through here. It is bounded
-# (DOCKER_CALL_TIMEOUT seconds, default 60). The Docker CLI turns INT and TERM
-# back on even when the shell ignores them, so a call that a signal ended (exit
-# 130 or 143) is made again; those calls do not count as a try of the caller
-# (at most 20 in a row).
+# (DOCKER_CALL_TIMEOUT seconds, default 60, 1 to 600). The Docker CLI turns INT
+# and TERM back on even when the shell ignores them, so a call that a signal
+# ended (exit 130 or 143) is made again; those calls do not count as a try of the
+# caller (at most DK_SIGNAL_RETRIES in a row).
+DK_SIGNAL_RETRIES=20
 dk() { # <docker arguments>
-  local rc signals=0
+  local rc signals=0 secs
+  knob secs DOCKER_CALL_TIMEOUT 60 1 600
   while :; do
     rc=0
-    bounded "${DOCKER_CALL_TIMEOUT:-60}" docker "$@" || rc=$?
+    bounded "$secs" docker "$@" || rc=$?
     case "$rc" in
-      130|143) signals=$((signals + 1)); [ "$signals" -le 20 ] || return "$rc" ;;
+      130|143) signals=$((signals + 1)); [ "$signals" -le "$DK_SIGNAL_RETRIES" ] || return "$rc" ;;
       *) return "$rc" ;;
     esac
   done
+}
+
+# Runs dk with the longer timeout of a stop (DOCKER_STOP_TIMEOUT seconds, default
+# 120, 1 to 600): a stop waits for each container's own grace period.
+dk_stop() { # <docker arguments>
+  local DOCKER_CALL_TIMEOUT
+  knob DOCKER_CALL_TIMEOUT DOCKER_STOP_TIMEOUT 120 1 600
+  dk "$@"
 }
 
 # What `docker inspect` is asked for, one line per container:
@@ -619,7 +648,7 @@ live_stop_pass() { # <container ids>
     [ "$rc" -eq 0 ] || echo "[run] ERROR: could not unpause $id ($(failure_note "$rc" "$out"))" >&2
   done
   rc=0
-  out="$(DOCKER_CALL_TIMEOUT="${DOCKER_STOP_TIMEOUT:-120}" dk stop "$@" 2>&1 >/dev/null)" || rc=$?
+  out="$(dk_stop stop "$@" 2>&1 >/dev/null)" || rc=$?
   [ "$rc" -eq 0 ] || echo "[run] ERROR: \`docker stop\` failed for $* ($(failure_note "$rc" "$out"))" >&2
 }
 
@@ -698,12 +727,13 @@ live_exposure_gate() {
   # Compose stop skips an orphan and a service under an inactive profile it was not asked for: the offenders were stopped above.
   # Its output is captured like every other call's: the Docker CLI exits on a write error.
   rc=0
-  out="$(DOCKER_CALL_TIMEOUT="${DOCKER_STOP_TIMEOUT:-120}" dk "${stop[@]}" stop 2>&1)" || rc=$?
+  out="$(dk_stop "${stop[@]}" stop 2>&1)" || rc=$?
   [ -z "$out" ] || printf '%s\n' "$out" >&2
   [ "$rc" -eq 0 ] || echo "[run] ERROR: \`docker ${stop[*]} stop\` failed ($(failure_note "$rc" "")): stop the project by hand" >&2
   echo "[run] Fix docker-compose.yml so nothing listens beyond 127.0.0.1 and run deploy/run.sh again, or set ALLOW_LAN_PROXY=1 for a throwaway stack." >&2
   return 1
 }
+
 # 0 when <address> (normalised) and <port> are where compose publishes Caddy on
 # one specific interface address: a request there reaches Caddy without the edge.
 # A `*` pair (every interface, reachable only with ALLOW_LAN_PROXY=1) matches no
