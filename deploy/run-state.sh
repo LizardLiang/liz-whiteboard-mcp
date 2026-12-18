@@ -55,100 +55,6 @@ path_group() { # <path>
   fi
 }
 
-# The lines of the user or group database (passwd or group): getent when there is
-# one (it asks the name services too), else /etc/<db>. Status 1 when neither reads.
-account_db() { # <passwd | group>
-  if command -v getent >/dev/null 2>&1; then
-    getent "$1" 2>/dev/null
-  elif [ -r "/etc/$1" ]; then
-    cat -- "/etc/$1" 2>/dev/null
-  else
-    return 1
-  fi
-}
-
-# 0 when group <gid> is the private group of user <uid> and nobody else is in it:
-# <uid> has <gid> as its primary group (a user with no passwd entry that is the
-# caller is read from `id -g`), no other user has <gid> as its primary group, and
-# the group lists no member but <uid> itself. Anything this host cannot read is no.
-group_is_private_to() { # <gid> <uid>
-  local gid="$1" uid="$2" pw gr owner_gid="" name=""
-  pw="$(account_db passwd)" || return 1
-  read -r name owner_gid < <(awk -F: -v u="$uid" '$3 == u { print $1, $4; exit }' <<<"$pw") || true
-  if [ -z "$owner_gid" ] && [ "$uid" = "$(id -u)" ]; then owner_gid="$(id -g)"; fi
-  [ -n "$owner_gid" ] && [ "$owner_gid" = "$gid" ] || return 1
-  awk -F: -v g="$gid" -v u="$uid" '$4 == g && $3 != u { found = 1 } END { exit found }' <<<"$pw" || return 1
-  gr="$(account_db group)" || return 1
-  awk -F: -v g="$gid" -v n="$name" '
-    $3 == g { k = split($4, m, ","); for (i = 1; i <= k; i++) if (m[i] != "" && m[i] != n) bad = 1 }
-    END { exit bad }' <<<"$gr"
-}
-
-# Words for why users other than the owner of <path> can change it, or nothing
-# (returns 0): the other-write bit is set (sticky or not: a user who cannot replace a
-# tracked file can still create files beside it), or the group-write bit is set and
-# the group is not the owner's private group (group_is_private_to). A mode this host
-# cannot read counts as writable.
-shared_write_problem() { # <path>
-  local om uid mode gid
-  om="$(path_owner_mode "$1")" || { echo "has an owner and mode this host cannot read (no stat -c or stat -f)"; return 1; }
-  read -r uid mode <<<"$om"
-  if (( (8#$mode & 8#002) != 0 )); then echo "can be written by any user (mode $mode)"; return 1; fi
-  if (( (8#$mode & 8#020) != 0 )); then
-    gid="$(path_group "$1")"
-    if [ -z "$gid" ] || ! group_is_private_to "$gid" "$uid"; then
-      echo "can be written by its group (gid ${gid:-?}, mode $mode), which is not private to its owner (uid $uid): another account is in it, or this host cannot say"
-      return 1
-    fi
-  fi
-  return 0
-}
-
-# Why a user other than the owner could plant files this run reads as you (or as
-# root): the keys and .env, a compose override or COMPOSE_FILE in .env, the scripts.
-# Judges <repo dir> (physical) and <repo dir>/deploy, the scripts and compose files
-# in them, and every directory above <repo dir>. Trusted owners: you, root and the
-# owner of <repo dir>. A directory above is also refused when someone else could
-# swap it for another: writable by users other than its owner without the sticky
-# bit. Prints "<path> <why>" and returns 1, or prints nothing.
-checkout_trust_problem() { # <repo dir, physical>
-  local repo="$1" me om ruid uid mode p why f
-  me="$(id -u)"
-  om="$(path_owner_mode "$repo")" || { echo "$repo has an owner and mode this host cannot read (no stat -c or stat -f)"; return 1; }
-  ruid="${om%% *}"
-  for p in "$repo" "$repo/deploy"; do
-    if [ -L "$p" ] || [ ! -d "$p" ]; then echo "$p is a link or not a directory"; return 1; fi
-    om="$(path_owner_mode "$p")" || { echo "$p has an owner and mode this host cannot read (no stat -c or stat -f)"; return 1; }
-    read -r uid mode <<<"$om"
-    if [ "$uid" != "$me" ] && [ "$uid" != 0 ] && [ "$uid" != "$ruid" ]; then echo "$p is owned by uid $uid, not by you ($me), root or the owner of $repo (uid $ruid)"; return 1; fi
-    why="$(shared_write_problem "$p")" || { echo "$p $why"; return 1; }
-  done
-  for f in "$repo"/deploy/*.sh "$repo"/docker-compose*.yml "$repo"/docker-compose*.yaml; do
-    [ -f "$f" ] || continue
-    why="$(shared_write_problem "$f")" || { echo "$f $why"; return 1; }
-  done
-  p="$repo"
-  while [ "$p" != / ]; do
-    p="${p%/*}"
-    [ -n "$p" ] || p=/
-    om="$(path_owner_mode "$p")" || { echo "$p has an owner and mode this host cannot read (no stat -c or stat -f)"; return 1; }
-    read -r uid mode <<<"$om"
-    if [ "$uid" != "$me" ] && [ "$uid" != 0 ] && [ "$uid" != "$ruid" ]; then echo "$p is owned by uid $uid, not by you ($me), root or the owner of $repo (uid $ruid): it could swap $repo for another"; return 1; fi
-    if (( (8#$mode & 8#1000) == 0 )); then
-      why="$(shared_write_problem "$p")" || { echo "$p $why, and has no sticky bit: another user could swap $repo for another"; return 1; }
-    fi
-  done
-  return 0
-}
-
-# The refusal run.sh prints before it reads, writes or runs anything.
-checkout_trust_refusal() { # <repo dir, physical> ; returns 1 and prints when refused
-  local why
-  why="$(checkout_trust_problem "$1")" && return 0
-  echo "[run] ERROR: $why. This run reads the signing key, the refresh key, .env and the compose files from this checkout and starts docker compose with them: any other user who can create or change a file there could plant a key, an .env, or a docker-compose.override.yml (a privileged container is host root). Make it writable by its owner only: chmod go-w <that path> (a group of its own, with no other member, may keep g+w), then run deploy/run.sh again. Keep the checkout on the Linux file system: a Windows drive mounted in WSL shows every directory as writable by all." >&2
-  return 1
-}
-
 # Words for why <dir> cannot hold run state, or nothing (returns 0) when it can.
 # <dir> is a physical path (no link in it: prepare_state_dir resolves it once and
 # passes that string); it is judged as written, never resolved again, and the
@@ -158,9 +64,8 @@ checkout_trust_refusal() { # <repo dir, physical> ; returns 1 and prints when re
 # secrets); inside a directory another user could change (owned by someone else,
 # or writable by group or others without the sticky bit /tmp has). The directories
 # that hold <repo dir> are not judged here, and nor is <repo dir>/deploy (the default
-# state directory lives in it): run.sh refuses to start unless only their owner
-# (and a private group) can change them (checkout_trust_problem). A mode or owner
-# this host cannot read is refused.
+# state directory lives in it): run.sh judges them first (trust_phase1 and
+# trust_phase2). A mode or owner this host cannot read is refused.
 state_dir_problem() { # <dir, physical> <repo dir, physical>
   local dir="$1" me om uid mode p
   me="$(id -u)"
@@ -356,20 +261,52 @@ secret_rename_new() { # <tmp> <dest>
   mv -- "$1" "$2" 2>/dev/null
 }
 
+# "<pid>.<start>" of process <pid>: the part of a secret temporary file's name that
+# says which run made it (the start time is what tells a pid that was reused).
+secret_run_tag() { # <pid>
+  local start
+  start="$(proc_start "$1" 2>/dev/null | tr -c 'A-Za-z0-9' _ | tr -d '\n')"
+  echo "$1.${start:-unknown}"
+}
+
 # Removes the temporary files secret_file_write leaves when a signal ends it
-# between creating one and placing it: each holds the whole secret.
+# between creating one and placing it: each holds the whole secret. A file is
+# removed when the run that made it (the pid and start time in its name) is this
+# one, or is gone; a file of a run that still lives is another run's write in
+# progress (the lock is per state directory, not per checkout), and a name this
+# version did not make is an older run's.
 secret_tmp_sweep() { # <dir...>
-  local d
+  local d f name tag pid start now
   for d in "$@"; do
-    rm -f -- "$d"/.secret-new.* 2>/dev/null
+    for f in "$d"/.secret-new.*; do
+      [ -e "$f" ] || [ -L "$f" ] || continue
+      name="${f##*/}"
+      tag="${name#.secret-new.}"
+      pid="${tag%%.*}"
+      start="${tag#*.}"
+      start="${start%%.*}"
+      if [[ ! "$pid" =~ ^[0-9]+$ ]] || [ "$tag" = "$pid" ] || [ -z "$start" ]; then
+        rm -f -- "$f" 2>/dev/null
+        continue
+      fi
+      if [ "$pid" = "$$" ]; then
+        rm -f -- "$f" 2>/dev/null
+        continue
+      fi
+      if ! proc_alive "$pid"; then
+        rm -f -- "$f" 2>/dev/null
+        continue
+      fi
+      now="$(secret_run_tag "$pid")"
+      [ "${now#*.}" = unknown ] || [ "$now" = "$pid.$start" ] || rm -f -- "$f" 2>/dev/null
+    done
   done
   return 0
 }
-
 # Writes <text> and a line break to the secret file <path>, after the file system
 # is probed (secret_fs_probe, in <path>'s directory). The content is written whole
-# to a private temporary file in the same directory (never through an existing
-# entry), its size is checked, and it is put in place at once, so a failed write
+# to a private temporary file in the same directory (made under umask 077, named
+# for the run that writes it; never through an existing entry), its size is checked, and it is put in place at once, so a failed write
 # leaves no partial file. <how>: new (default; an existing entry is an error: the
 # file is linked in, which never follows a link and never replaces, or renamed with
 # mv -T -n on a file system with no hard links), replace (the
@@ -393,7 +330,7 @@ secret_file_write() { # <path> <text> [new | replace | append]
     fi
   fi
   secret_fs_probe "$dir" || return 1
-  if ! tmp="$(umask 077 && mktemp "$dir/.secret-new.XXXXXX" 2>/dev/null)" || [ -z "$tmp" ]; then
+  if ! tmp="$(umask 077 && mktemp "$dir/.secret-new.$(secret_run_tag "$$").XXXXXX" 2>/dev/null)" || [ -z "$tmp" ]; then
     echo "[run] ERROR: cannot create a file in $dir (is it writable by you?)" >&2
     return 1
   fi
@@ -402,9 +339,9 @@ secret_file_write() { # <path> <text> [new | replace | append]
     # A last line with no line break must not take the new line onto itself.
     if [ -s "$f" ] && [ -n "$(tail -c 1 "$f" 2>/dev/null)" ]; then nl=1; fi
     want=$(( $(wc -c <"$f" | tr -d ' ') + nl + want ))
-    { cat -- "$f"; if [ "$nl" = 1 ]; then printf '\n'; fi; printf '%s\n' "$2"; } >"$tmp" 2>/dev/null
+    (umask 077; { cat -- "$f"; if [ "$nl" = 1 ]; then printf '\n'; fi; printf '%s\n' "$2"; } >>"$tmp") 2>/dev/null
   else
-    printf '%s\n' "$2" >"$tmp" 2>/dev/null
+    (umask 077; printf '%s\n' "$2" >>"$tmp") 2>/dev/null
   fi
   if [ "$(wc -c <"$tmp" 2>/dev/null | tr -d ' ')" != "$want" ]; then
     rm -f -- "$tmp"
@@ -412,7 +349,15 @@ secret_file_write() { # <path> <text> [new | replace | append]
     return 1
   fi
   if [ "$how" = append ]; then
-    if ! mv -f -T -- "$tmp" "$f" 2>/dev/null && { [ -d "$f" ] || [ -L "$f" ] || ! mv -f -- "$tmp" "$f" 2>/dev/null; }; then
+    placed=0
+    if mv -f -T -- "$tmp" "$f" 2>/dev/null; then
+      placed=1
+    elif [ -d "$f" ] || [ -L "$f" ]; then
+      placed=0
+    elif mv -f -- "$tmp" "$f" 2>/dev/null; then
+      placed=1
+    fi
+    if [ "$placed" != 1 ]; then
       rm -f -- "$tmp"
       echo "[run] ERROR: cannot write $f: nothing was changed" >&2
       return 1

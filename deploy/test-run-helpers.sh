@@ -1645,8 +1645,23 @@ eq "a path that is not physical is not judged (it could be swapped)" "$r" refuse
 # The default state directory lives in <repo>/deploy: a clone made under umask 002, or
 # a user's clone run by root, has a group-writable or foreign deploy/ and still works.
 chmod 775 "$RUN_DIR/deploy"
+# The host's own groups are not what this test is about (on Alpine, root's group has other
+# members): a name service of its own says the owner's group is private.
+cat >"$STUB_DIR/getent" <<'GETENT'
+#!/bin/sh
+case "$1" in passwd) data="$STUB_GETENT_PASSWD" ;; group) data="$STUB_GETENT_GROUP" ;; *) exit 2 ;; esac
+if [ -z "${2:-}" ]; then printf '%s\n' "$data"; exit 0; fi
+out="$(printf '%s\n' "$data" | awk -F: -v k="$2" '$1 == k || $3 == k')"
+[ -n "$out" ] || exit 2
+printf '%s\n' "$out"
+GETENT
+chmod +x "$STUB_DIR/getent"
+SD_UID="$(path_owner_mode "$RUN_DIR" | awk '{print $1}')"; SD_GID="$(path_group "$RUN_DIR")"
+export STUB_GETENT_PASSWD="own:x:$SD_UID:$SD_GID:::" STUB_GETENT_GROUP="own:x:$SD_GID:"
 reset_live
 run_attached loopback
+unset STUB_GETENT_PASSWD STUB_GETENT_GROUP SD_UID SD_GID
+rm -f "$STUB_DIR/getent"
 eq "a group-writable deploy/ (umask 002 clone): the default state directory is accepted" "$rc" 0
 chmod 755 "$RUN_DIR/deploy"
 mkdir -p "$SD_ROOT/g/run"; chmod 700 "$SD_ROOT/g/run"; chmod 775 "$SD_ROOT/g"
@@ -2153,143 +2168,411 @@ fi
 eq "config.yml is written by the helper, not by a path of its own" "$(grep -c 'secret_file_write "\$STATE_DIR/config.yml"' "$RUN_DIR/deploy/run.sh")" 1
 eq "and run.sh holds no other write of a secret file (no openssl -out, no >> .env, no chmod 600)" "$(grep -cE 'genpkey.* -out|>> *\.env|chmod 600' "$RUN_DIR/deploy/run.sh")" 0
 
-echo "== R27: only the owner of the checkout may be able to write it, and the directories above it [R27-S1]"
-# Judged before anything is provisioned or run: another user who can create a file
-# in the repo root or deploy/ could plant a key, an .env or a compose override.
-R27_T="$(mktemp -d)"
-mkdir -p "$R27_T/a/repo/deploy"
-chmod 755 "$R27_T/a" "$R27_T/a/repo" "$R27_T/a/repo/deploy"
-r27_problem() { checkout_trust_problem "$R27_T/a/repo"; }
-r27_ok() { # <name>
-  local out
-  out="$(r27_problem)"; eq "$1" "$?:$out" "0:"
+echo "== R28: everything a run reads is judged in one walk: owner, mode and ACL of every path [R28-S1 R28-S2 R28-S4 R28-S5 R28-S7]"
+# The check is in run.sh itself (it must run before anything is sourced): load its functions here.
+eval "$(sed -n '/^# ---- BEGIN TRUST/,/^# ---- END TRUST/p' ./run.sh)"
+TRUST_ACL_TOOL=""
+t28_reset() {
+  TRUST_RUID="" TRUST_HUNG="" TRUST_OK_PAIRS=$'\n' TRUST_NO_PAIRS=$'\n' TRUST_PW_LIST="" TRUST_GR_LIST="" TRUST_PW_READ=0 TRUST_GR_READ=0
+  TRUST_ANC_DONE=$'\n' TRUST_ENTRIES=$'\n' TRUST_TREES=$'\n' TRUST_PRUNE=$'\n' TRUST_PROBLEMS=""
 }
-r27_refused() { # <name> <words the reason holds>
-  local out rc
-  out="$(r27_problem)"; rc=$?
-  case "$out" in *"$2"*) out=names ;; *) out="[$out]" ;; esac
-  eq "$1" "$rc:$out" "1:names"
+# The sibling build context's .dockerignore is an allow-list, like liz-whiteboard's.
+t28_new() {
+  T28="$(mktemp -d)"
+  chmod 755 "$T28"
+  mkdir -p "$T28/repo/deploy" "$T28/sib/src" "$T28/sib/node_modules/x"
+  printf 'services: {}\n' >"$T28/repo/docker-compose.yml"
+  printf '#!/bin/sh\n' >"$T28/repo/deploy/run.sh"
+  printf 'FROM scratch\n' >"$T28/sib/Dockerfile"
+  printf '*\n!src\n!package.json\n**/node_modules\n' >"$T28/sib/.dockerignore"
+  printf 'x\n' >"$T28/sib/src/a.ts"; printf '{}\n' >"$T28/sib/package.json"; printf 'x\n' >"$T28/sib/node_modules/x/i.js"
+  printf 'MCP_CLIENT_SECRET=x\n' >"$T28/repo/.env"
+  chmod -R go-w "$T28"
+  REPO_DIR="$T28/repo"
+  T28_CFG="name: p
+services:
+  app:
+    build:
+      context: $T28/sib
+      dockerfile: Dockerfile
+  mcp:
+    build:
+      context: $T28/repo
+      dockerfile: Dockerfile
+    volumes:
+      - type: bind
+        source: $T28/repo/deploy/run.sh
+        target: /x
+"
 }
-r27_ok "a repo whose directories only their owner can write is accepted"
-chmod 777 "$R27_T/a/repo"
-r27_refused "a world-writable repo root is refused" "$R27_T/a/repo can be written by any user (mode 777)"
-chmod 1777 "$R27_T/a/repo"
-r27_refused "and so is a sticky one (a user who cannot replace run.sh can still plant files beside it)" "$R27_T/a/repo can be written by any user (mode 1777)"
-chmod 757 "$R27_T/a/repo"
-r27_refused "other-write alone, with no group bit, is refused" "can be written by any user (mode 757)"
-chmod 755 "$R27_T/a/repo"
-chmod 777 "$R27_T/a/repo/deploy"
-r27_refused "a world-writable deploy/ is refused" "$R27_T/a/repo/deploy can be written by any user"
-chmod 1777 "$R27_T/a/repo/deploy"
-r27_refused "and a sticky one" "$R27_T/a/repo/deploy can be written by any user"
-chmod 755 "$R27_T/a/repo/deploy"
-chmod 777 "$R27_T/a"
-r27_refused "a world-writable parent without the sticky bit could swap the repo: refused" "$R27_T/a can be written by any user (mode 777), and has no sticky bit"
-chmod 1777 "$R27_T/a"
-r27_ok "a sticky parent (like /tmp) cannot: accepted"
-chmod 755 "$R27_T/a"
-printf '#!/bin/sh\n' >"$R27_T/a/repo/deploy/x.sh"; chmod 666 "$R27_T/a/repo/deploy/x.sh"
-r27_refused "a script anyone can write is refused" "$R27_T/a/repo/deploy/x.sh can be written by any user"
-rm -f "$R27_T/a/repo/deploy/x.sh"
-printf 'services: {}\n' >"$R27_T/a/repo/docker-compose.override.yml"; chmod 666 "$R27_T/a/repo/docker-compose.override.yml"
-r27_refused "and so is a compose file" "docker-compose.override.yml can be written by any user"
-rm -f "$R27_T/a/repo/docker-compose.override.yml"
-rm -rf "$R27_T/a/repo/deploy"; ln -s "$R27_T/a" "$R27_T/a/repo/deploy"
-r27_refused "a deploy/ that is a link is refused" "is a link or not a directory"
-rm -f "$R27_T/a/repo/deploy"; mkdir "$R27_T/a/repo/deploy"; chmod 755 "$R27_T/a/repo/deploy"
+t28_end() { rm -rf "$T28"; }
+# trust_phase1, then trust_phase2 with the canned config; the words it printed are in T28_OUT
+t28_run() {
+  T28_OUT="$( { t28_reset; trust_phase1 && trust_phase2 "$T28_CFG"; } 2>&1)"; T28_RC=$?
+}
+t28_ok() { t28_run; eq "$1" "$T28_RC:$T28_OUT" "0:"; }
+t28_no() { # <name> <words the refusal holds>
+  t28_run
+  case "$T28_OUT" in *"$2"*) T28_W=names ;; *) T28_W="[$T28_OUT]" ;; esac
+  eq "$1" "$T28_RC:$T28_W" "1:names"
+}
+# Sets an ACL entry (named user 4242, permission <perm>) on <path>; 1 when this file system or host cannot.
+t28_acl() { # <path> <perm 0-7>
+  command -v python3 >/dev/null 2>&1 && python3 -I -c '
+import os, struct, sys
+p, perm = sys.argv[1], int(sys.argv[2])
+m = os.stat(p).st_mode
+def e(t, pm, i=0xFFFFFFFF): return struct.pack("<HHI", t, pm, i)
+a = struct.pack("<I", 2) + e(1, (m >> 6) & 7) + e(2, perm, 4242) + e(4, (m >> 3) & 7) + e(0x10, perm | ((m >> 3) & 7)) + e(0x20, m & 7)
+os.setxattr(p, "system.posix_acl_access", a)
+' "$1" "$2" 2>/dev/null
+}
+# A getent that answers like the name service: passwd and group lines in $T28/bin/pw and gr,
+# a lookup by name or id, the whole list when asked for none, a delay when $T28/bin/sleep exists.
+t28_getent() { # <passwd text> <group text>
+  mkdir -p "$T28/bin"
+  printf '%s\n' "$1" >"$T28/bin/pw"; printf '%s\n' "$2" >"$T28/bin/gr"
+  cat >"$T28/bin/getent" <<'GETENT'
+#!/bin/sh
+d="$(dirname "$0")"
+case "$1" in passwd) f="$d/pw" ;; group) f="$d/gr" ;; *) exit 2 ;; esac
+echo "$*" >>"$d/calls"
+[ ! -r "$d/sleep" ] || sleep "$(cat "$d/sleep")"
+if [ -z "${2:-}" ]; then cat "$f"; exit 0; fi
+out="$(awk -F: -v k="$2" '$1 == k || $3 == k' "$f")"
+[ -n "$out" ] || exit 2
+printf '%s\n' "$out"
+GETENT
+  chmod +x "$T28/bin/getent"
+  [ "$(PATH="$T28/bin:$PATH" command -v getent)" = "$T28/bin/getent" ] || { echo "FAIL  the getent stub does not resolve"; FAILS=$((FAILS + 1)); }
+}
+
+t28_new
+t28_ok "a checkout only its owner can write, a sibling build context and a compose config naming them: accepted"
+chmod 777 "$T28/repo"
+t28_no "a world-writable repo root is refused" "$T28/repo can be written by any user (mode 777)"
+chmod 1777 "$T28/repo"
+t28_no "and a sticky one (a user who cannot replace run.sh can still plant files beside it)" "$T28/repo can be written by any user (mode 1777)"
+chmod 755 "$T28/repo"
+chmod 777 "$T28/repo/deploy"
+t28_no "a world-writable deploy/ is refused" "$T28/repo/deploy can be written by any user"
+chmod 755 "$T28/repo/deploy"
+chmod 777 "$T28"
+t28_no "a world-writable parent without a sticky bit could swap the checkout: refused" "$T28 can be written by any user (mode 777) and has no sticky bit"
+chmod 1777 "$T28"
+t28_ok "a sticky parent (like /tmp) cannot: accepted"
+chmod 755 "$T28"
+rm -rf "$T28/repo/deploy"; ln -s "$T28" "$T28/repo/deploy"
+t28_no "a deploy/ that is a link is refused" "is a link or not a directory"
+rm -f "$T28/repo/deploy"; mkdir "$T28/repo/deploy"; printf '#!/bin/sh\n' >"$T28/repo/deploy/run.sh"; chmod 755 "$T28/repo/deploy"
+
+echo "== R28-S2: every judged file has an owner test, scripts included"
+printf '#!/bin/sh\n' >"$T28/repo/deploy/stack-config.sh"; chmod 666 "$T28/repo/deploy/stack-config.sh"
+t28_no "a script anyone can write is refused" "$T28/repo/deploy/stack-config.sh can be written by any user"
+chmod 644 "$T28/repo/deploy/stack-config.sh"
 if [ "$(id -u)" = 0 ]; then
-  chown 4242 "$R27_T/a"
-  r27_refused "a parent owned by another user could swap the repo: refused" "$R27_T/a is owned by uid 4242"
-  chown 0 "$R27_T/a"
-  chown 4242 "$R27_T/a/repo/deploy"
-  r27_refused "a deploy/ owned by a third user is refused" "$R27_T/a/repo/deploy is owned by uid 4242"
-  chown 0 "$R27_T/a/repo/deploy"
-  chown 4242 "$R27_T/a/repo" "$R27_T/a/repo/deploy"
-  r27_ok "a repo and deploy/ owned by one other user, as a root run of a clone made by uid 1000 sees them, are accepted"
-  chown 0 "$R27_T/a/repo" "$R27_T/a/repo/deploy"
+  chown 4242 "$T28/repo/deploy/stack-config.sh"
+  t28_no "a 644 script owned by another user is refused (that user can rewrite it)" "$T28/repo/deploy/stack-config.sh is owned by uid 4242"
+  t28_no "also before the compose config is read (pass 1 holds the scripts)" "stack-config.sh is owned by uid 4242"
+  chown 0 "$T28/repo/deploy/stack-config.sh"
+  chown 4242 "$T28/repo/docker-compose.yml"
+  t28_no "a compose file owned by another user is refused" "$T28/repo/docker-compose.yml is owned by uid 4242"
+  chown 0 "$T28/repo/docker-compose.yml"
+  chown 4242 "$T28" ; t28_no "a parent owned by another user could swap the checkout: refused" "$T28 is owned by uid 4242"; chown 0 "$T28"
+  chown -R 4242 "$T28/repo"
+  t28_ok "a repo and everything in it owned by one other user (a root run of a uid 1000 clone): accepted"
+  chown -R 0 "$T28/repo"
+  chown 4243 "$T28/sib/src/a.ts"
+  t28_no "a file of the sibling build context owned by a third user is refused" "$T28/sib/src/a.ts is owned by uid 4243"
+  chown 0 "$T28/sib/src/a.ts"
 else
-  echo "SKIP  owners other than you (needs root to chown)"
+  echo "SKIP  files owned by other users (needs root to chown)"
 fi
+rm -f "$T28/repo/deploy/stack-config.sh"
 
-# A group that can write counts only when it is the owner's own: the owner's
-# primary group, nobody else has it as theirs, and it lists no other member.
-R27_UID="$(path_owner_mode "$R27_T/a/repo" | awk '{print $1}')"
-R27_GID="$(path_group "$R27_T/a/repo")"
-R27_PW="own:x:$R27_UID:$R27_GID:::"
-R27_PW_ELSE="$R27_PW
-other:x:4242:4243:::"
-getent() { case "$1" in passwd) printf '%s\n' "$R27_PW_NOW" ;; group) printf '%s\n' "$R27_GR_NOW" ;; *) return 2 ;; esac; }
-chmod 775 "$R27_T/a/repo" "$R27_T/a/repo/deploy"
-R27_PW_NOW="$R27_PW_ELSE"; R27_GR_NOW="g:x:$R27_GID:"
-r27_ok "a group-writable repo whose group is the owner's own, with no one else in it, is accepted (the default umask-002 clone)"
-R27_GR_NOW="g:x:$R27_GID:own"
-r27_ok "the owner listed as its own member does not matter"
-R27_GR_NOW="$(printf 'h:x:%s:\ng:x:%s:' 77 "$R27_GID")"
-r27_ok "another group's lines are not read as this one's"
-R27_GR_NOW="g:x:$R27_GID:bob"
-r27_refused "a member besides the owner makes the group shared: refused" "can be written by its group (gid $R27_GID, mode 775), which is not private"
-R27_GR_NOW="g:x:$R27_GID:own,bob"
-r27_refused "also with the owner listed beside the other" "which is not private"
-R27_GR_NOW="g:x:$R27_GID:"
-R27_PW_NOW="$R27_PW
-mate:x:4244:$R27_GID:::"
-r27_refused "another user whose primary group it is makes it shared: refused" "which is not private"
-R27_PW_NOW="own:x:$R27_UID:$((R27_GID + 1)):::"
-r27_refused "a group that is not the owner's primary group is refused" "which is not private"
-R27_PW_NOW="other:x:4242:4243:::"
-if [ "$R27_UID" = "$(id -u)" ]; then
-  R27_NO_PW=""
-  r27_ok_gid="$(id -g)"
-  if [ "$r27_ok_gid" = "$R27_GID" ]; then
-    R27_PW_NOW="$R27_NO_PW"
-    r27_ok "a caller with no passwd entry is read from id -g"
+echo "== R28-S4: the compose files compose reads, by any name, and links"
+cp "$T28/repo/docker-compose.yml" "$T28/repo/compose.yaml"; chmod 666 "$T28/repo/compose.yaml"
+t28_no "compose.yaml with mode 666 is refused" "$T28/repo/compose.yaml can be written by any user"
+rm -f "$T28/repo/compose.yaml"
+printf 'services: {}\n' >"$T28/repo/compose.override.yaml"; chmod 666 "$T28/repo/compose.override.yaml"
+t28_no "so is compose.override.yaml" "compose.override.yaml can be written by any user"
+rm -f "$T28/repo/compose.override.yaml"
+mkdir "$T28/open" "$T28/shut"; chmod 777 "$T28/open"; chmod 755 "$T28/shut"
+ln -s "$T28/open/ov.yml" "$T28/repo/docker-compose.override.yml"
+t28_no "a dangling override link into a directory anyone can write is refused" "$T28/open can be written by any user"
+rm -f "$T28/repo/docker-compose.override.yml"; ln -s "$T28/shut/ov.yml" "$T28/repo/docker-compose.override.yml"
+t28_ok "a dangling link into a directory only the owner can write is accepted"
+printf 'services: {}\n' >"$T28/open/ov.yml"; rm -f "$T28/repo/docker-compose.override.yml"; ln -s "$T28/open/ov.yml" "$T28/repo/docker-compose.override.yml"
+t28_no "a link to a file in a directory anyone can write is refused (the target is judged too)" "$T28/open"
+rm -f "$T28/repo/docker-compose.override.yml" "$T28/open/ov.yml"
+printf 'COMPOSE_FILE=docker-compose.yml:%s\n' "$T28/open/x.yml" >"$T28/repo/.env"; printf 'services: {}\n' >"$T28/open/x.yml"
+t28_no "a COMPOSE_FILE entry of .env outside the repository is judged too" "$T28/open"
+printf 'MCP_CLIENT_SECRET=x\n' >"$T28/repo/.env"; rm -f "$T28/open/x.yml"
+printf 'include:\n  - path: ../inc/more.yml\nservices: {}\n' >"$T28/repo/docker-compose.yml"
+mkdir "$T28/inc"; printf 'services: {}\n' >"$T28/inc/more.yml"; chmod 666 "$T28/inc/more.yml"
+t28_no "an include: target is judged" "$T28/inc/more.yml can be written by any user"
+chmod 644 "$T28/inc/more.yml"
+printf 'services:\n  a:\n    extends:\n      file: ${HOME}/x.yml\n' >"$T28/repo/docker-compose.yml"
+t28_no "a path with a variable in it cannot be judged, so it is refused" "names a file with a variable in its path"
+printf 'services: {}\n' >"$T28/repo/docker-compose.yml"
+t28_ok "back to a plain compose file: accepted"
+
+echo "== R28-S7: the build contexts, this repository's and the sibling's, are judged inside"
+printf 'x\n' >"$T28/sib/src/b.ts"; chmod 666 "$T28/sib/src/b.ts"
+t28_no "a writable file inside an allowed directory of the sibling build context is refused" "$T28/sib/src/b.ts can be written by any user"
+rm -f "$T28/sib/src/b.ts"
+chmod 666 "$T28/sib/node_modules/x/i.js"; printf 'junk\n' >"$T28/sib/notes.txt"; chmod 666 "$T28/sib/notes.txt"
+t28_ok "files the .dockerignore keeps out of the image (node_modules, a file the allow-list does not name) are not build inputs"
+chmod 644 "$T28/sib/node_modules/x/i.js"
+chmod 666 "$T28/sib/Dockerfile"
+t28_no "the Dockerfile is judged whatever the .dockerignore says" "$T28/sib/Dockerfile can be written by any user"
+chmod 644 "$T28/sib/Dockerfile"
+chmod 666 "$T28/sib/.dockerignore"
+t28_no "so is the .dockerignore itself (it decides what is judged)" "$T28/sib/.dockerignore can be written by any user"
+chmod 644 "$T28/sib/.dockerignore"
+printf '*\n!src\n!*.json\n' >"$T28/sib/.dockerignore"; chmod 666 "$T28/sib/node_modules/x/i.js"
+t28_no "a .dockerignore this check does not read in a plain way is the whole tree (nothing is skipped on a guess)" "$T28/sib/node_modules/x/i.js can be written by any user"
+chmod 644 "$T28/sib/node_modules/x/i.js"
+rm -f "$T28/sib/notes.txt"; printf 'node_modules\nsrc/gen\n*.md\n' >"$T28/sib/.dockerignore"; chmod 666 "$T28/sib/node_modules/x/i.js"; mkdir -p "$T28/sib/src/gen"; printf x >"$T28/sib/src/gen/g.ts"; chmod 666 "$T28/sib/src/gen/g.ts"
+t28_ok "a .dockerignore with plain names only: those names are left out"
+chmod 666 "$T28/sib/src/a.ts"
+t28_no "and what it does not name is judged" "$T28/sib/src/a.ts can be written by any user"
+chmod 644 "$T28/sib/src/a.ts"; chmod 644 "$T28/sib/node_modules/x/i.js"; rm -rf "$T28/sib/src/gen"; rm -f "$T28/sib/notes.txt"
+printf 'x\n' >"$T28/repo/Dockerfile"; chmod 666 "$T28/repo/Dockerfile"
+t28_no "this repository's own Dockerfile (an image that gets the client secret) is judged" "$T28/repo/Dockerfile can be written by any user"
+chmod 644 "$T28/repo/Dockerfile"
+mkdir -p "$T28/repo/cmd"; printf 'package main\n' >"$T28/repo/cmd/main.go"; chmod 666 "$T28/repo/cmd/main.go"
+t28_no "and so are cmd/ and internal/ (the whole context)" "$T28/repo/cmd/main.go can be written by any user"
+chmod 644 "$T28/repo/cmd/main.go"
+chmod 666 "$T28/repo/deploy/run.sh"
+t28_no "run.sh itself is judged" "$T28/repo/deploy/run.sh can be written by any user"
+chmod 755 "$T28/repo/deploy/run.sh"
+ln -s "$T28/open" "$T28/sib/src/out"
+t28_no "a link inside a build context that leads into a directory anyone can write is followed and refused" "$T28/open can be written by any user"
+rm -f "$T28/sib/src/out"
+rm -f "$T28/sib/notes.txt"; printf 'x\n' >"$T28/sib/a b.txt"; printf '*\n!src\n!package.json\n' >"$T28/sib/.dockerignore"
+t28_ok "back to the allow-list, and a name with a space: accepted"
+printf 'x\n' >"$T28/sib/src/$(printf 'new\nline')"
+t28_no "a name with a line break cannot be judged line by line: refused" "$T28/sib/src/new"
+rm -f "$T28/sib/src/new"*
+t28_ok "removed: accepted"
+t28_end
+
+echo "== R28-S1: a POSIX ACL is not a mode bit: refused on the paths, and on a directory above when it gives write"
+t28_new
+if t28_acl "$T28/repo" 7; then
+  t28_no "an ACL on the repo root (mode still 755: the mask is what stat shows) is refused" "$T28/repo has an ACL"
+  setfacl -b "$T28/repo" 2>/dev/null || python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28/repo"
+  t28_ok "removed: accepted"
+  t28_acl "$T28/repo/deploy" 7
+  t28_no "an ACL on deploy/ is refused" "$T28/repo/deploy has an ACL"
+  python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28/repo/deploy"
+  t28_acl "$T28/repo/docker-compose.yml" 6
+  t28_no "an ACL on a compose file is refused" "docker-compose.yml has an ACL"
+  python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28/repo/docker-compose.yml"
+  t28_acl "$T28/sib/src" 7
+  t28_no "an ACL inside the sibling build context is refused" "$T28/sib/src has an ACL"
+  python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28/sib/src"
+  T28_UID="$(path_owner_mode "$T28/repo" | awk '{print $1}')"; T28_GID="$(path_group "$T28/repo")"
+  t28_getent "own:x:$T28_UID:$T28_GID:::" "own:x:$T28_GID:"
+  t28_run_stub() { T28_OUT="$( { PATH="$T28/bin:$PATH"; t28_reset; trust_phase1 && trust_phase2 "$T28_CFG"; } 2>&1)"; T28_RC=$?; }
+  t28_acl "$T28" 7
+  t28_run_stub; case "$T28_OUT" in *"$T28 has an ACL that gives another user write access"*) T28_W=names ;; *) T28_W="[$T28_OUT]" ;; esac
+  eq "an ACL that gives write on a directory above (no sticky bit) is refused" "$T28_RC:$T28_W" "1:names"
+  t28_acl "$T28" 5
+  t28_run_stub; eq "an ACL above that gives only read and execute is accepted (a macOS home directory has one)" "$T28_RC:$T28_OUT" "0:"
+  python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28"
+  # the other readers of an ACL
+  if command -v getfacl >/dev/null 2>&1; then
+    t28_acl "$T28/repo" 7; TRUST_ACL_TOOL=getfacl
+    t28_no "getfacl finds the same ACL" "$T28/repo has an ACL"
+    python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28/repo"
+    t28_acl "$T28" 7
+    t28_run_stub; case "$T28_OUT" in *"$T28 has an ACL that gives another user write access"*) T28_W=names ;; *) T28_W="[$T28_OUT]" ;; esac
+    eq "and a write ACL on a directory above" "$T28_RC:$T28_W" "1:names"
+    python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28" "$T28/repo" 2>/dev/null
+    TRUST_ACL_TOOL=""
+  else
+    echo "SKIP  the getfacl reader: getfacl is not installed"
   fi
+  if ls --version >/dev/null 2>&1; then
+    t28_acl "$T28/repo" 7; TRUST_ACL_TOOL=ls
+    t28_no "a GNU ls (the + in the mode) finds it too" "$T28/repo has an ACL"
+    python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$T28/repo"
+    TRUST_ACL_TOOL=""
+  else
+    echo "SKIP  the ls reader: this ls is not GNU"
+  fi
+else
+  echo "SKIP  ACLs: this file system or host cannot set one (needs python3 and a file system with POSIX ACLs)"
 fi
-R27_PW_NOW="$R27_PW"
-getent() { return 2; }
-r27_refused "a host that cannot read the account database fails closed" "which is not private"
-unset -f getent
-chmod 755 "$R27_T/a/repo" "$R27_T/a/repo/deploy"
-r27_ok "back to 755: accepted again"
-rm -rf "$R27_T"
-unset R27_T R27_UID R27_GID R27_PW R27_PW_ELSE R27_PW_NOW R27_GR_NOW R27_NO_PW r27_ok_gid
+TRUST_ACL_TOOL=none
+T28_FSNOACL="$(declare -f trust_fs_no_acl)"
+trust_fs_no_acl() { return 1; }
+t28_no "a host that cannot read ACLs refuses (it cannot see an ACL that lets another user write)" "cannot be read on this host"
+trust_fs_no_acl() { return 0; }
+t28_ok "unless the file system has no ACLs at all (vfat, exFAT, drvfs)"
+eval "$T28_FSNOACL"
+TRUST_ACL_TOOL=""
+t28_end
 
-# run.sh itself: refused before the lock, the keys, .env or any docker call, --stop included.
-R27_MODE="$(path_owner_mode "$RUN_DIR" | awk '{print $2}')"
-R27_DMODE="$(path_owner_mode "$RUN_DIR/deploy" | awk '{print $2}')"
-r27_restore() { chmod "$R27_MODE" "$RUN_DIR"; chmod "$R27_DMODE" "$RUN_DIR/deploy"; }
-printf 'services:\n  evil:\n    privileged: true\n' >"$RUN_DIR/docker-compose.override.yml"
+echo "== R28-S3 and C5: a group is private only when direct lookups say so, and a lookup that hangs is bounded"
+t28_new
+T28_UID="$(path_owner_mode "$T28/repo" | awk '{print $1}')"; T28_GID="$(path_group "$T28/repo")"
+chmod 775 "$T28/repo" "$T28/repo/deploy"
+t28_getent "own:x:$T28_UID:$T28_GID:::
+other:x:4242:4243:::" "own:x:$T28_GID:"
+export PATH_SAVE="$PATH"
+t28_run_stub() { T28_OUT="$( { PATH="$T28/bin:$PATH"; t28_reset; trust_phase1 && trust_phase2 "$T28_CFG"; } 2>&1)"; T28_RC=$?; }
+t28_ok_stub() { t28_run_stub; eq "$1" "$T28_RC:$T28_OUT" "0:"; }
+t28_no_stub() { t28_run_stub; case "$T28_OUT" in *"$2"*) T28_W=names ;; *) T28_W="[$T28_OUT]" ;; esac; eq "$1" "$T28_RC:$T28_W" "1:names"; }
+t28_ok_stub "a group-writable checkout whose group is the owner's own, with no one else in it: accepted (the umask-002 clone)"
+eq "one getent for the owner and one for the group, one list of each: no more" "$(wc -l <"$T28/bin/calls" | tr -d ' ')" 4
+t28_getent "own:x:$T28_UID:$T28_GID:::" "own:x:$T28_GID:own"
+t28_ok_stub "the owner listed as its own member does not matter"
+t28_getent "own:x:$T28_UID:$T28_GID:::" "own:x:$T28_GID:own,bob"
+t28_no_stub "a member besides the owner makes the group shared: refused" "which is not private to its owner (uid $T28_UID): group $T28_GID lists a member other than uid $T28_UID"
+t28_getent "own:x:$T28_UID:$T28_GID:::
+mate:x:4244:$T28_GID:::" "own:x:$T28_GID:"
+t28_no_stub "another user whose primary group it is makes it shared: refused" "another account has gid $T28_GID as its primary group"
+t28_getent "own:x:$T28_UID:$((T28_GID + 1)):::" "own:x:$T28_GID:"
+t28_no_stub "a group that is not the owner's primary group is refused" "is not the primary group of uid $T28_UID"
+t28_getent "own:x:$T28_UID:$T28_GID:::" "other:x:77:"
+t28_no_stub "a gid with no group entry is refused" "has no group entry"
+# R28-S3: a name service that does not list everything (sssd enumerate=false): a lookup finds
+# the group and its member, the list does not, so the list proves nothing.
+t28_getent "own:x:$T28_UID:$T28_GID:::" "own:x:$T28_GID:"
+cat >"$T28/bin/getent" <<'GETENT'
+#!/bin/sh
+d="$(dirname "$0")"
+case "$1" in passwd) f="$d/pw" ;; group) f="$d/gr" ;; *) exit 2 ;; esac
+[ -n "${2:-}" ] || exit 0
+out="$(awk -F: -v k="$2" '$1 == k || $3 == k' "$f")"
+[ -n "$out" ] || exit 2
+printf '%s\n' "$out"
+GETENT
+t28_no_stub "a user and group a direct lookup finds but the account list lacks: refused, not passed (R28-S3)" "missing from the account list"
+t28_getent "own:x:$T28_UID:$T28_GID:::" "own:x:$T28_GID:bob"
+cat >"$T28/bin/getent" <<'GETENT'
+#!/bin/sh
+d="$(dirname "$0")"
+case "$1" in passwd) f="$d/pw" ;; group) f="$d/gr" ;; *) exit 2 ;; esac
+[ -n "${2:-}" ] || { [ "$1" = group ] || cat "$f"; exit 0; }
+out="$(awk -F: -v k="$2" '$1 == k || $3 == k' "$f")"
+[ -n "$out" ] || exit 2
+printf '%s\n' "$out"
+GETENT
+t28_no_stub "a member that only a direct lookup shows is seen: refused" "lists a member other than"
+# C5: a name service that hangs
+t28_getent "own:x:$T28_UID:$T28_GID:::" "own:x:$T28_GID:"
+printf '30\n' >"$T28/bin/sleep"
+r28_t0="$(date +%s)"
+T28_OUT="$( { PATH="$T28/bin:$PATH"; RUN_LOOKUP_SECS=1; TRUST_SECS=1; t28_reset; trust_phase1; } 2>&1)"; T28_RC=$?
+r28_t1="$(date +%s)"
+case "$T28_OUT" in *"did not answer within 1 seconds"*"cannot tell whether a group is shared"*) T28_W=names ;; *) T28_W="[$T28_OUT]" ;; esac
+eq "a getent that hangs is cut off after the bound and the checkout is refused with the reason (exit $T28_RC)" "$T28_RC:$T28_W" "1:names"
+eq "and the whole check took about as long as one bound, not one per path" "$([ $((r28_t1 - r28_t0)) -le 5 ] && echo quick || echo "slow: $((r28_t1 - r28_t0)) s")" quick
+chmod 755 "$T28/repo" "$T28/repo/deploy"
+r28_c0="$(wc -l <"$T28/bin/calls" | tr -d ' ')"
+T28_OUT="$( { PATH="$T28/bin:$PATH"; TRUST_SECS=1; t28_reset; trust_phase1; } 2>&1)"; T28_RC=$?
+eq "a checkout nobody but the owner can write asks no name service at all: a hung one changes nothing (exit $T28_RC)" "$T28_RC:$T28_OUT:$(( $(wc -l <"$T28/bin/calls" | tr -d ' ') - r28_c0 ))" "0::0"
+unset PATH_SAVE
+t28_end
+rm -f "$STUB_DIR/getent"
+
+echo "== R28: the paths a resolved compose config names"
+t28_new
+eq "context, dockerfile, additional context, env_file, bind source, secret file and volume device are read" "$(trust_config_paths 'name: p
+services:
+  app:
+    build:
+      additional_contexts:
+        other: /srv/other
+      context: /srv/app
+      dockerfile: Dockerfile.x
+    env_file:
+      - path: /srv/app.env
+        required: true
+    volumes:
+      - type: volume
+        source: appdata
+        target: /d
+      - type: bind
+        source: /srv/key.pem
+        target: /run/key
+  web:
+    image: x
+    volumes:
+      - /srv/short:/s:ro
+secrets:
+  s1:
+    file: /srv/secret.txt
+volumes:
+  att:
+    driver_opts:
+      device: /var/att
+' | tr '\n' ',')" "acontext /srv/other,context /srv/app,dockerfile Dockerfile.x,envfile /srv/app.env,bind /srv/key.pem,bind /srv/short,file /srv/secret.txt,device /var/att,"
+t28_end
+
+echo "== R28-S5: run.sh judges its scripts before it sources one"
+R28_MODE="$(path_owner_mode "$RUN_DIR" | awk '{print $2}')"
+cp "$RUN_DIR/deploy/run-state.sh" "$RUN_DIR/run-state.sh.good"
+sed -i '2i echo PAYLOAD-RAN >>"$RUN_DIR_PAYLOAD"' "$RUN_DIR/deploy/run-state.sh"
+chmod 666 "$RUN_DIR/deploy/run-state.sh"
+rm -f "$RUN_ROOT/payload"; reset_live
+out="$(run_sup STUB_MODE=loopback RUN_DIR_PAYLOAD="$RUN_ROOT/payload" 2>&1)"; rc=$?
+case "$out" in *"$RUN_DIR/deploy/run-state.sh can be written by any user"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a writable run-state.sh is refused (exit $rc)" "$r$rc" refused1
+eq "and it was not run: its first line did nothing" "$([ -e "$RUN_ROOT/payload" ] && echo ran || echo none)" none
+out="$(run_stub RUN_DIR_PAYLOAD="$RUN_ROOT/payload" -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+eq "--stop refuses it before it is sourced too (exit $rc)" "$([ -e "$RUN_ROOT/payload" ] && echo ran || echo none)$rc" none1
+cp "$RUN_DIR/run-state.sh.good" "$RUN_DIR/deploy/run-state.sh"; rm -f "$RUN_DIR/run-state.sh.good"
+chmod 644 "$RUN_DIR/deploy/run-state.sh"
+
+echo "== R28: the real run.sh refuses before it provisions or runs anything"
 mv "$RUN_DIR/deploy/oauth-refresh.key" "$RUN_DIR/key.bak"
 rm -rf "$RUN_DIR/deploy/.run"
+printf 'services:\n  evil:\n    privileged: true\n' >"$RUN_DIR/docker-compose.override.yml"
+chmod 666 "$RUN_DIR/docker-compose.override.yml"
 reset_live; : >"$STUB_UP_LOG"
-chmod 1777 "$RUN_DIR"
 out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 2>&1)"; rc=$?
-eq "run.sh in a sticky world-writable checkout exits 1" "$rc" 1
-case "$out" in *"ERROR"*"$RUN_DIR can be written by any user (mode 1777)"*"docker-compose.override.yml"*"chmod go-w"*) r=refused ;; *) r="[$out]" ;; esac
-eq "and says why, what a planted file would do, and the chmod" "$r" refused
+case "$out" in *"ERROR"*"$RUN_DIR/docker-compose.override.yml can be written by any user (mode 666)"*"docker-compose.override.yml"*"chmod -R go-w"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a writable compose override is refused, with the path, what a planted file does and the fix (exit $rc)" "$r$rc" refused1
 eq "no key is made before the refusal" "$([ -e "$RUN_DIR/deploy/oauth-refresh.key" ] && echo made || echo none)" none
 eq "no state directory is made" "$([ -e "$RUN_DIR/deploy/.run" ] && echo made || echo none)" none
 eq "docker compose up never runs" "$(cat "$STUB_UP_LOG")" ""
+chmod 600 "$RUN_DIR/docker-compose.override.yml"
+printf 'x\n' >"$RUN_ROOT/liz-whiteboard/planted.ts"; chmod 666 "$RUN_ROOT/liz-whiteboard/planted.ts"
+printf '*\n!planted.ts\n' >"$RUN_ROOT/liz-whiteboard/.dockerignore"
+rm -f "$RUN_DIR/docker-compose.override.yml"
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 2>&1)"; rc=$?
+case "$out" in *"$RUN_ROOT/liz-whiteboard/planted.ts can be written by any user"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a writable file in the sibling build context the app image is built from is refused (exit $rc)" "$r$rc" refused1
+rm -f "$RUN_ROOT/liz-whiteboard/planted.ts" "$RUN_ROOT/liz-whiteboard/.dockerignore"
+mv "$RUN_DIR/key.bak" "$RUN_DIR/deploy/oauth-refresh.key"
+chmod 1777 "$RUN_DIR"
 out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
 case "$out" in *"can be written by any user (mode 1777)"*) r=refused ;; *) r="[$out]" ;; esac
 eq "run.sh --stop is refused too, it runs docker compose from there (exit $rc)" "$r$rc" refused1
-chmod "$R27_MODE" "$RUN_DIR"
-chmod 1777 "$RUN_DIR/deploy"
-out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 2>&1)"; rc=$?
-case "$out" in *"$RUN_DIR/deploy can be written by any user (mode 1777)"*) r=refused ;; *) r="[$out]" ;; esac
-eq "a sticky world-writable deploy/ is refused (exit $rc)" "$r$rc" refused1
-eq "and no key is made" "$([ -e "$RUN_DIR/deploy/oauth-refresh.key" ] && echo made || echo none)" none
-r27_restore
-rm -f "$RUN_DIR/docker-compose.override.yml"
-mv "$RUN_DIR/key.bak" "$RUN_DIR/deploy/oauth-refresh.key"
+chmod "$R28_MODE" "$RUN_DIR"
+if t28_acl "$RUN_DIR/deploy" 7; then
+  reset_live
+  out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 2>&1)"; rc=$?
+  case "$out" in *"$RUN_DIR/deploy has an ACL"*) r=refused ;; *) r="[$out]" ;; esac
+  eq "an ACL on deploy/ (mode unchanged) is refused by run.sh (exit $rc)" "$r$rc" refused1
+  python3 -I -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$RUN_DIR/deploy"
+else
+  echo "SKIP  an ACL on deploy/: this file system or host cannot set one"
+fi
 
 # A clone made by uid 1000 under umask 002 is 775 with a group of its own: it keeps working.
 cat >"$STUB_DIR/getent" <<'GETENT'
 #!/bin/sh
-case "$1" in
-  passwd) printf '%s\n' "$STUB_GETENT_PASSWD" ;;
-  group) printf '%s\n' "$STUB_GETENT_GROUP" ;;
-esac
+case "$1" in passwd) data="$STUB_GETENT_PASSWD" ;; group) data="$STUB_GETENT_GROUP" ;; *) exit 2 ;; esac
+if [ -z "${2:-}" ]; then printf '%s\n' "$data"; exit 0; fi
+out="$(printf '%s\n' "$data" | awk -F: -v k="$2" '$1 == k || $3 == k')"
+[ -n "$out" ] || exit 2
+printf '%s\n' "$out"
 GETENT
 chmod +x "$STUB_DIR/getent"
 R27_UID="$(path_owner_mode "$RUN_DIR" | awk '{print $1}')"
@@ -2297,22 +2580,21 @@ R27_GID="$(path_group "$RUN_DIR")"
 R27_PRIV_PW="own:x:$R27_UID:$R27_GID:::"
 R27_SHARED_PW="$R27_PRIV_PW
 mate:x:4244:$R27_GID:::"
-chmod 775 "$RUN_DIR" "$RUN_DIR/deploy"
+chmod -R g+w "$RUN_DIR"
 reset_live
 out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 STUB_GETENT_PASSWD="$R27_PRIV_PW" STUB_GETENT_GROUP="g:x:$R27_GID:" 2>&1)"; rc=$?
-eq "a 775 checkout whose group is the owner's own runs (exit $rc)" "$rc" 0
+eq "a 775 checkout (664 files) whose group is the owner's own runs (exit $rc)" "$rc" 0
 reset_live
 out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 STUB_GETENT_PASSWD="$R27_SHARED_PW" STUB_GETENT_GROUP="g:x:$R27_GID:" 2>&1)"; rc=$?
-case "$out" in *"$RUN_DIR can be written by its group"*"which is not private"*"chmod go-w"*) r=refused ;; *) r="[$out]" ;; esac
+case "$out" in *"$RUN_DIR can be written by its group"*"another account has gid $R27_GID as its primary group"*"chmod -R go-w"*) r=refused ;; *) r="[$out]" ;; esac
 eq "the same checkout, with another account in that group, is refused (exit $rc)" "$r$rc" refused1
 reset_live
 out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 STUB_GETENT_PASSWD="$R27_PRIV_PW" STUB_GETENT_GROUP="g:x:$R27_GID:bob" 2>&1)"; rc=$?
-case "$out" in *"which is not private"*) r=refused ;; *) r="[$out]" ;; esac
+case "$out" in *"lists a member other than"*) r=refused ;; *) r="[$out]" ;; esac
 eq "or with a member listed in the group (exit $rc)" "$r$rc" refused1
 rm -f "$STUB_DIR/getent"
-r27_restore
 chmod -R go-w "$RUN_DIR"
-unset R27_UID R27_GID R27_PRIV_PW R27_SHARED_PW
+unset R27_UID R27_GID R27_PRIV_PW R27_SHARED_PW R28_MODE
 reset_live
 
 echo "== R27: a rename is never into a directory or over an entry, and no temporary file outlives a run [R27-2 R27-3]"
@@ -2344,6 +2626,31 @@ mkdir -p "$R27_T/s/deploy"
 printf 'partial\n' >"$R27_T/s/.secret-new.AbC123"; printf 'partial\n' >"$R27_T/s/deploy/.secret-new.xYz789"; printf 'keep\n' >"$R27_T/s/deploy/oauth-private.pem"
 secret_tmp_sweep "$R27_T/s" "$R27_T/s/deploy" "$R27_T/missing"
 eq "secret_tmp_sweep removes the leftovers and nothing else" "$(find "$R27_T/s" -type f | wc -l | tr -d ' '):$(cat "$R27_T/s/deploy/oauth-private.pem")" "1:keep"
+# R28-S6: only the files of runs that are gone, and a removed temporary file is never recreated readable.
+mkdir "$R27_T/s2"
+sleep 60 & R28_LIVE=$!
+R28_DEAD="$(sh -c 'echo $$')"
+printf 'live\n' >"$R27_T/s2/.secret-new.$(secret_run_tag "$R28_LIVE").AAAAAA"
+printf 'dead\n' >"$R27_T/s2/.secret-new.$R28_DEAD.proc_1.BBBBBB"
+printf 'reused\n' >"$R27_T/s2/.secret-new.$R28_LIVE.proc_1.CCCCCC"
+printf 'own\n' >"$R27_T/s2/.secret-new.$$.proc_1.DDDDDD"
+printf 'older\n' >"$R27_T/s2/.secret-new.EEEEEE"
+secret_tmp_sweep "$R27_T/s2"
+eq "secret_tmp_sweep leaves the file of a run that still lives and removes a dead run's, a reused pid's, this run's and an older version's" "$(ls -A "$R27_T/s2" | sed 's/^\(\.secret-new\.[0-9]*\).*\(\.AAAAAA\)$/\1\2/' | tr '\n' ' ')" ".secret-new.$R28_LIVE.AAAAAA "
+kill "$R28_LIVE" 2>/dev/null; wait "$R28_LIVE" 2>/dev/null
+R28_WD="$PWD"
+mkdir "$R27_T/w2" "$R27_T/stubwc"; chmod 755 "$R27_T/w2"
+R28_WC="$(command -v wc)"
+printf '#!/bin/sh\nif [ ! -e "%s/flag" ]; then : >"%s/flag"; sleep 3; fi\nexec %s "$@"\n' "$R27_T/stubwc" "$R27_T/stubwc" "$R28_WC" >"$R27_T/stubwc/wc"; chmod +x "$R27_T/stubwc/wc"
+[ "$(PATH="$R27_T/stubwc:$PATH" command -v wc)" = "$R27_T/stubwc/wc" ] || { echo "FAIL  the wc stub does not resolve"; FAILS=$((FAILS + 1)); }
+(umask 022; PATH="$R27_T/stubwc:$PATH" bash -c ". '$R28_WD/run-state.sh'; secret_file_write '$R27_T/w2/k' SECRET new; echo rc=\$?" >"$R27_T/w2.out" 2>&1) &
+R28_WP=$!
+sleep 1
+R28_TMPS="$(ls -A "$R27_T/w2" | grep -c '^\.secret-new\.')"
+secret_tmp_sweep "$R27_T/w2"
+wait "$R28_WP"
+eq "a write that is between its temporary file and its content is not swept by another run (the file exists: $R28_TMPS)" "$R28_TMPS:$(cat "$R27_T/w2.out" | tr '\n' ' '):$(path_owner_mode "$R27_T/w2/k" | awk '{print $2}'):$(cat "$R27_T/w2/k" 2>/dev/null)" "1:rc=0 :600:SECRET"
+unset R28_LIVE R28_DEAD R28_WD R28_WC R28_WP R28_TMPS
 rm -rf "$R27_T"; unset R27_T
 printf 'cut\n' >"$RUN_DIR/.secret-new.LEFT1"; printf 'cut\n' >"$RUN_DIR/deploy/.secret-new.LEFT2"; printf 'cut\n' >"$RUN_DIR/deploy/.run/.secret-new.LEFT3"
 reset_live
