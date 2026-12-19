@@ -17,7 +17,8 @@ REPO_DIR="$(pwd -P)"
 # gets this user's rights (a privileged container is host root). Two passes, one
 # rule, applied by trust_judge to a set of paths:
 #   1. before the first `source`: the repository root, deploy/, its scripts and
-#      the compose file names;
+#      the compose file names, .env and the two key files (a key another account
+#      owns is refused before any run takes it over);
 #   2. judges the saved resolved config: the compose file names, deploy/ and the
 #      host paths the config names, including build contexts, Dockerfiles,
 #      env files and bind sources. Build trees follow their .dockerignore files.
@@ -605,12 +606,12 @@ trust_config_lines() { # <resolved compose JSON>
 }
 
 trust_config_json() { # <resolved compose YAML>
-  printf '%s\n' "$1" | GIT_TERMINAL_PROMPT=0 docker compose -f - --project-directory "$REPO_DIR" config --format json --no-env-resolution
+  printf '%s\n' "$1" | GIT_TERMINAL_PROMPT=0 docker compose -f - --project-directory "$REPO_DIR" --profile '*' config --format json --no-env-resolution
 }
 
-trust_add_compose_names() {
+trust_add_input_names() {
   local f
-  for f in compose.yaml compose.yml compose.override.yaml compose.override.yml docker-compose.yaml docker-compose.yml docker-compose.override.yaml docker-compose.override.yml .env; do
+  for f in compose.yaml compose.yml compose.override.yaml compose.override.yml docker-compose.yaml docker-compose.yml docker-compose.override.yaml docker-compose.override.yml .env deploy/oauth-private.pem deploy/oauth-refresh.key; do
     trust_add_entry "$REPO_DIR/$f"
   done
 }
@@ -904,7 +905,7 @@ trust_refuse() {
   return 1
 }
 
-# Pass 1, before the first `source`: the repository root, deploy/, its scripts and compose file names.
+# Pass 1, before the first `source`: the repository root, deploy/, its scripts, the compose file names, .env and the two key files.
 trust_phase1() {
   local f
   trust_stat "$REPO_DIR" || { TRUST_PROBLEMS="$REPO_DIR $TRUST_UNREADABLE"; trust_refuse; return 1; }
@@ -918,7 +919,7 @@ trust_phase1() {
   trust_add_entry "$REPO_DIR"
   trust_add_entry "$REPO_DIR/deploy"
   for f in "$REPO_DIR"/deploy/*.sh; do trust_add_entry "$f"; done
-  trust_add_compose_names
+  trust_add_input_names
   trust_judge || { trust_refuse; return 1; }
 }
 
@@ -932,7 +933,7 @@ trust_phase2() { # <resolved compose JSON>
   trust_add_tree "$REPO_DIR/deploy"
   trust_add_prune "$REPO_DIR/deploy/.run"
   trust_add_data "$REPO_DIR/deploy/attachments"
-  trust_add_compose_names
+  trust_add_input_names
   if [ -n "${ATTACHMENTS_HOST_DIR:-}" ]; then trust_data_dir "$ATTACHMENTS_HOST_DIR"; fi
   if [ -n "$1" ]; then
     while IFS=$'\t' read -r kind a b; do
@@ -969,8 +970,13 @@ trust_phase1 || exit 1
 # shellcheck source=deploy/edge-probe.sh
 . deploy/edge-probe.sh
 
-if [[ "${DOCKER_BUILDKIT:-}" == 0 || "${DOCKER_BUILDKIT:-}" == false ]] ||
-   grep -Eq '^[[:space:]]*(export[[:space:]]+)?DOCKER_BUILDKIT=(0|false)' .env 2>/dev/null; then
+# The value compose's builder switch reads (strconv.ParseBool: 0, f, false in any case, quoted or not): the shell's, else .env's last.
+buildkit_value="${DOCKER_BUILDKIT:-}"
+if [[ -z "$buildkit_value" ]]; then
+  buildkit_value="$(sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}DOCKER_BUILDKIT=//p' .env 2>/dev/null | tail -n 1 || true)"
+fi
+buildkit_value="$(printf '%s' "$buildkit_value" | tr -d "\"' \t\r" | tr 'A-Z' 'a-z')"
+if [[ "${1:-}" != "--stop" ]] && case "$buildkit_value" in 0 | f | false) true ;; *) false ;; esac; then
   echo "[run] ERROR: DOCKER_BUILDKIT=0 selects the classic builder, which does not honour Dockerfile.dockerignore: unset it" >&2
   exit 1
 fi

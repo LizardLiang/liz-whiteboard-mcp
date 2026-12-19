@@ -459,7 +459,7 @@ case "$*" in
   "compose --profile * config --no-env-resolution")
     printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n  lanproxy:\n    profiles:\n      - lan\n    ports:\n      - mode: ingress\n        host_ip: 0.0.0.0\n        target: 8080\n        published: "4877"\n'
     ;;
-  "compose -f - --project-directory "*" config --format json --no-env-resolution") printf '{"name":"p","services":{}}\n' ;;
+  "compose -f - --project-directory "*" --profile * config --format json --no-env-resolution") printf '{"name":"p","services":{}}\n' ;;
   "compose -f "*" up"*) echo "UP-RAN" >>"$STUB_UP_LOG" ;;
 esac
 exit 0
@@ -603,7 +603,7 @@ case "$*" in
     printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n'
     ;;
   # The gate's read of the saved config (stdin) as JSON: a service that builds from STUB_APP_CTX.
-  "compose -f - --project-directory "*" config --format json --no-env-resolution")
+  "compose -f - --project-directory "*" --profile * config --format json --no-env-resolution")
     [ "$STUB_MODE" != jsonfail ] || { echo 'json read failed' >&2; exit 1; }
     # What a writer of the saved config could do between the gate and up: loosen its mode, or put a link in its place.
     [ -z "$STUB_JSON_CHMOD" ] || chmod 644 "$STUB_JSON_CHMOD"
@@ -2684,7 +2684,7 @@ eq "--stop reads the config with the stand-in secret when .env has none (it prov
 eq "and makes no secret" "$(grep -c MCP_CLIENT_SECRET "$RUN_DIR/.env")" 0
 cp "$RUN_ROOT/env.keep" "$RUN_DIR/.env"; chmod 600 "$RUN_DIR/.env"
 
-for v in 0 false; do
+for v in 0 false False F f; do
   : >"$STUB_UP_LOG"
   out="$(run_sup STUB_MODE=loopback DOCKER_BUILDKIT=$v 2>&1)"; rc=$?
   case "$out" in *"DOCKER_BUILDKIT=0 selects the classic builder"*) r=refused ;; *) r="[$out]" ;; esac
@@ -2699,6 +2699,9 @@ cp "$RUN_ROOT/env.keep" "$RUN_DIR/.env"; chmod 600 "$RUN_DIR/.env"
 reset_live; : >"$STUB_UP_LOG"
 out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 DOCKER_BUILDKIT=1 2>&1)"; rc=$?
 eq "DOCKER_BUILDKIT=1 runs (exit $rc)" "$rc" 0
+out="$(run_sup STUB_MODE=loopback DOCKER_BUILDKIT=0 -- --stop 2>&1)"; rc=$?
+case "$out" in *"classic builder"*) r=refused ;; *) r=allowed ;; esac
+eq "--stop is not refused for DOCKER_BUILDKIT=0 (it builds nothing)" "$r" allowed
 
 : >"$STUB_UP_LOG"
 out="$(run_sup STUB_MODE=jsonfail 2>&1)"; rc=$?
@@ -2732,7 +2735,8 @@ if [ "$(PATH="$STUB_DIR/slowpy:$PATH" command -v python3)" = "$STUB_DIR/slowpy/p
   r29_t0="$(date +%s)"
   out="$(run_sup STUB_MODE=loopback RUN_WALK_SECS=2 PATH="$STUB_DIR/slowpy:$STUB_DIR:$PATH" 2>&1)"; rc=$?
   r29_t1="$(date +%s)"
-  case "$out" in *"did not finish within 2 seconds"*) r=names-bound ;; *) r="[$out]" ;; esac
+  # The walk's own limit or the reader's (whichever the shell's timeout tool reaches first) ends it; both refuse.
+case "$out" in *"did not finish within 2 seconds"* | *"the ACL reader (python3) did not finish"*) r=names-bound ;; *) r="[$out]" ;; esac
   eq "an ACL reader that never answers ends the run with the time it was given (exit $rc, non-zero)" "$r$([ "$rc" -ne 0 ] && echo nz)" names-boundnz
   eq "within a few seconds of the limit" "$([ $((r29_t1 - r29_t0)) -le 15 ] && echo quick || echo "slow: $((r29_t1 - r29_t0)) s")" quick
   eq "and nothing was started" "$(cat "$STUB_UP_LOG")" ""
