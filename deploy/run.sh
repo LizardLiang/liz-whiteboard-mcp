@@ -2,7 +2,7 @@
 # Bring up the full liz-whiteboard stack behind one origin (http://localhost:8080).
 # Provisions a persistent RS256 signing key and a refresh-token key (both mounted
 # into the app) and an MCP client secret (written to .env, auto-loaded by
-# compose) if absent, judges the compose config, then hands the stack to a
+# compose) if absent, saves and judges the resolved config, then hands the stack to a
 # supervisor detached from the terminal (deploy/run-supervisor.sh) and shows its
 # log. Extra arguments go to `docker compose up` (e.g. -d). `run.sh --stop` stops
 # a run whose terminal is gone. The supervisor, the state directory, the run lock
@@ -16,11 +16,11 @@ REPO_DIR="$(pwd -P)"
 # and mounts files from the host: any other account that can change one of them
 # gets this user's rights (a privileged container is host root). Two passes, one
 # rule, applied by trust_judge to a set of paths:
-#   1. before the first `source`: the repository root, deploy/, the scripts in it;
-#   2. once the compose config is resolved (the same text the rest of run.sh uses):
-#      every compose file, env file, build context (whole tree, minus what its
-#      .dockerignore leaves out of the build), Dockerfile, bind source and the whole
-#      of deploy/, found from that config.
+#   1. before the first `source`: the repository root, deploy/, its scripts and
+#      the compose file names;
+#   2. judges the saved resolved config: the compose file names, deploy/ and the
+#      host paths the config names, including build contexts, Dockerfiles,
+#      env files and bind sources. Build trees follow their .dockerignore files.
 # A path is refused when it is writable by others, writable by a group that is not
 # its owner's private group, owned by anyone but you, root or the owner of the
 # repository root, or has a POSIX ACL (an ACL on a directory above is refused only
@@ -39,7 +39,7 @@ TRUST_PAIR_WHY=""
 TRUST_PW_LIST="" TRUST_GR_LIST="" TRUST_PW_READ=0 TRUST_GR_READ=0
 TRUST_ACL_TOOL=""
 TRUST_ANC_DONE=$'\n'
-TRUST_ENTRIES=$'\n' TRUST_TREES=$'\n' TRUST_PRUNE=$'\n'
+TRUST_ENTRIES=$'\n' TRUST_TREES=$'\n' TRUST_PRUNE=$'\n' TRUST_ANC_ONLY=$'\n'
 TRUST_PROBLEMS="" TRUST_REASON="" TRUST_HITS="" TRUST_ACL_HITS=$'\n'
 TRUST_UNREADABLE="has an owner and mode this host cannot read (no stat -c or stat -f)"
 TRUST_PY_TREE='
@@ -372,10 +372,19 @@ trust_ancestors() { # <path>
   return 0
 }
 
+trust_nearest_dir() { # <path>
+  local d="$1"
+  while [ ! -d "$d" ] && [ "$d" != / ]; do
+    d="${d%/*}"; [ -n "$d" ] || d=/
+  done
+  printf '%s\n' "$d"
+}
+
 trust_add_entry() { # <path>: a file, link or directory judged by itself
-  [ -e "$1" ] || [ -L "$1" ] || return 0
-  case "$TRUST_ENTRIES" in *$'\n'"$1"$'\n'*) return 0 ;; esac
-  TRUST_ENTRIES+="$1"$'\n'
+  local p="$1"
+  if [ ! -e "$p" ] && [ ! -L "$p" ]; then p="$(trust_nearest_dir "$p")"; fi
+  case "$TRUST_ENTRIES" in *$'\n'"$p"$'\n'*) return 0 ;; esac
+  TRUST_ENTRIES+="$p"$'\n'
 }
 trust_add_tree() { # <dir>: a directory judged with everything in it
   [ -d "$1" ] || { trust_add_entry "$1"; return 0; }
@@ -386,8 +395,7 @@ trust_add_prune() { # <path> [root]: left out of the trees (of <root> only, when
   if [ -n "${2:-}" ]; then TRUST_PRUNE+="$2"$'\t'"$1"$'\n'; else TRUST_PRUNE+="$1"$'\n'; fi
   trust_add_entry "$1"
 }
-# A data directory the containers write to: left out of every tree and not judged as an
-# entry (its owner changes when the app takes it over); the directories above it are.
+# A data directory the containers write to: pruned from the trees.
 trust_add_data() { # <path>
   TRUST_PRUNE+="$1"$'\n'
 }
@@ -401,7 +409,7 @@ trust_add_data() { # <path>
 # the whole tree.
 trust_add_context() { # <ctx> <dockerfile>
   local ctx="$1" df="${2:-Dockerfile}" ignore line n first="" neg=0 allow=1 names="" entries=""
-  [ -e "$ctx" ] || [ -L "$ctx" ] || return 0
+  [ -e "$ctx" ] || TRUST_PROBLEMS+="build context $ctx does not exist"$'\n'
   trust_add_entry "$ctx"
   case "$df" in /*) ;; *) df="$ctx/$df" ;; esac
   trust_add_entry "$df"
@@ -441,109 +449,170 @@ trust_add_context() { # <ctx> <dockerfile>
   fi
 }
 
-# The compose files, env files and variables compose reads from the repository
-# root: the default names, COMPOSE_FILE and COMPOSE_ENV_FILES (shell, else .env), and
-# every include: / extends: target of those files (a target that holds a variable
-# cannot be resolved here and is refused).
-trust_compose_inputs() {
-  local f sep list item queue="" done_f="" cur dir
-  local envf="$REPO_DIR/.env"
-  for f in compose.yaml compose.yml compose.override.yaml compose.override.yml docker-compose.yaml docker-compose.yml docker-compose.override.yaml docker-compose.override.yml; do
-    [ -e "$REPO_DIR/$f" ] || [ -L "$REPO_DIR/$f" ] || continue
-    queue+="$REPO_DIR/$f"$'\n'
-  done
-  trust_dotenv() { # <name>: the shell's value, else the last one in .env
-    if [ -n "${!1:-}" ]; then printf '%s\n' "${!1}"; return 0; fi
-    [ -f "$envf" ] || return 0
-    awk -v k="$1" '{ sub(/\r$/, "") } $0 ~ "^[ \t]*(export[ \t]+)?" k "=" { v = $0; sub("^[ \t]*(export[ \t]+)?" k "=", "", v); sub(/^["\047]/, "", v); sub(/["\047][ \t]*$/, "", v); last = v } END { print last }' "$envf"
-  }
-  sep="$(trust_dotenv COMPOSE_PATH_SEPARATOR)"
-  [ -n "$sep" ] || sep=:
-  list="$(trust_dotenv COMPOSE_FILE)"
-  if [ -n "$list" ]; then
-    while IFS= read -r item; do
-      [ -z "$item" ] || { case "$item" in /*) ;; *) item="$REPO_DIR/$item" ;; esac; queue+="$(trust_phys "$item")"$'\n'; }
-    done < <(printf '%s' "$list" | awk -v s="$sep" 'BEGIN { RS = "\n" } { n = split($0, a, s); for (i = 1; i <= n; i++) print a[i] }')
+TRUST_PY_CONFIG='
+import json, os, sys
+
+REPO, SIB = map(os.path.realpath, sys.argv[1:3])
+ATT = os.path.realpath(sys.argv[3]) if sys.argv[3] else None
+allow_net = sys.argv[4] == "1"
+facts = []
+
+def emit(*fields):
+    facts.append("\t".join(fields))
+
+def refuse(why):
+    emit("refuse", why.replace("\t", "\\t").replace("\n", "\\n"))
+
+def mapping(value):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise TypeError("expected a mapping")
+    return value
+
+def sequence(value):
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise TypeError("expected a list")
+    return value
+
+def path_text(path):
+    if not isinstance(path, str):
+        raise TypeError("expected a path string")
+    if any(c in path for c in "\t\n\0"):
+        refuse("path contains a tab, newline or NUL: " + repr(path))
+        return False
+    return True
+
+def local_path(kind, path, roots, resolved=None):
+    if not path_text(path):
+        return False
+    target = path if resolved is None else resolved
+    if not os.path.isabs(target):
+        refuse(kind + " " + path + " is not a local folder")
+        return False
+    physical = os.path.realpath(target)
+    if not any(os.path.commonpath([physical, root]) == root for root in roots if root):
+        refuse("{} {} is outside the folders this check judges ({}, {}, the attachments directory)".format(kind, path, REPO, SIB))
+        return False
+    return True
+
+def check(config):
+    for key in ("include", "models"):
+        if key in config:
+            refuse("top-level " + key + " is not allowed")
+    for service, svc in mapping(config.get("services", {})).items():
+        svc = mapping(svc)
+        def setting(name):
+            refuse("service " + service + " sets " + name)
+        if svc.get("privileged") is True:
+            setting("privileged")
+        for key in ("cap_add", "devices", "device_cgroup_rules", "gpus",
+                    "security_opt", "userns_mode", "cgroup_parent"):
+            if svc.get(key):
+                setting(key)
+        if "provider" in svc:
+            setting("provider")
+        reservations = mapping(mapping(mapping(svc.get("deploy", {})).get("resources", {})).get("reservations", {}))
+        if reservations.get("devices"):
+            setting("deploy.resources.reservations.devices")
+        for key in ("pid", "ipc", "uts", "cgroup"):
+            if svc.get(key) == "host":
+                setting(key)
+        if svc.get("network_mode") == "host" and not allow_net:
+            setting("network_mode: host")
+        if "build" in svc:
+            build = svc["build"]
+            if isinstance(build, str):
+                build = {"context": build}
+            build = mapping(build)
+            if build.get("privileged") is True:
+                setting("build.privileged")
+            if build.get("network") == "host":
+                setting("build.network: host")
+            for key in ("ssh", "entitlements", "cache_to"):
+                if build.get(key):
+                    setting("build." + key)
+            for entry in sequence(build.get("cache_from", [])):
+                if not isinstance(entry, str):
+                    raise TypeError("expected a cache_from string")
+                if "=" in entry:
+                    setting("build.cache_from: " + entry)
+            ctx = build.get("context", "")
+            df = build.get("dockerfile", "")
+            ctx_ok = local_path("build context", ctx, [REPO, SIB])
+            df_ok = path_text(df)
+            if df_ok and ctx_ok:
+                df_ok = local_path("build dockerfile", df or "Dockerfile", [REPO, SIB],
+                                   os.path.join(ctx, df or "Dockerfile"))
+            if ctx_ok and df_ok:
+                emit("context", ctx, df)
+            additional = build.get("additional_contexts", {})
+            if isinstance(additional, list):
+                additional = dict(entry.split("=", 1) for entry in additional)
+            for path in mapping(additional).values():
+                if not path_text(path):
+                    continue
+                if path.startswith("service:"):
+                    continue
+                if local_path("build context", path, [REPO, SIB]):
+                    emit("acontext", path)
+        for entry in sequence(svc.get("env_file", [])):
+            path = entry if isinstance(entry, str) else mapping(entry)["path"]
+            if local_path("envfile", path, [REPO]):
+                emit("envfile", path)
+        for entry in sequence(svc.get("volumes", [])):
+            volume = mapping(entry)
+            if volume.get("type") == "bind":
+                path = volume["source"]
+                if local_path("bind", path, [REPO, ATT]):
+                    emit("bind", path)
+    for key in ("secrets", "configs"):
+        for entry in mapping(config.get(key, {})).values():
+            entry = mapping(entry)
+            if "file" in entry:
+                path = entry["file"]
+                if local_path("file", path, [REPO]):
+                    emit("file", path)
+    for entry in mapping(config.get("volumes", {})).values():
+        opts = mapping(mapping(entry).get("driver_opts", {}))
+        if "device" in opts:
+            path = opts["device"]
+            if path_text(path) and os.path.isabs(path) and local_path("device", path, [REPO, ATT]):
+                emit("device", path)
+
+try:
+    check(mapping(json.load(sys.stdin)))
+except (TypeError, ValueError, KeyError, AttributeError) as exc:
+    refuse("invalid resolved compose config: " + str(exc))
+for fact in facts:
+    print(fact)
+'
+
+trust_config_lines() { # <resolved compose JSON>
+  local sibling="$(dirname "$REPO_DIR")/liz-whiteboard" allow_net=0 out
+  [ "${ALLOW_LAN_PROXY:-0}" != 1 ] || allow_net=1
+  if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import json' >/dev/null 2>&1; then
+    printf 'refuse\tthis check reads the resolved compose config with python3 (json module): install python3\n'
+    return 0
   fi
-  list="$(trust_dotenv COMPOSE_ENV_FILES)"
-  if [ -n "$list" ]; then
-    while IFS= read -r item; do
-      [ -z "$item" ] || { case "$item" in /*) ;; *) item="$REPO_DIR/$item" ;; esac; trust_add_entry "$(trust_phys "$item")"; }
-    done < <(printf '%s' "$list" | tr ',' '\n')
+  if out="$(printf '%s\n' "$1" | python3 -I -c "$TRUST_PY_CONFIG" "$REPO_DIR" "$sibling" "${ATTACHMENTS_HOST_DIR:-}" "$allow_net" 2>/dev/null)"; then
+    printf '%s\n' "$out"
+  else
+    printf 'refuse\tcannot read the resolved compose config with python3\n'
   fi
-  while [ -n "$queue" ]; do
-    cur="${queue%%$'\n'*}"
-    queue="${queue#*$'\n'}"
-    [ -n "$cur" ] || continue
-    case "$done_f" in *$'\n'"$cur"$'\n'*) continue ;; esac
-    done_f+=$'\n'"$cur"$'\n'
-    trust_add_entry "$cur"
-    [ -f "$cur" ] || continue
-    dir="${cur%/*}"
-    while IFS= read -r item; do
-      [ -n "$item" ] || continue
-      case "$item" in
-        *'$'*) TRUST_PROBLEMS+="$cur names a file with a variable in its path ($item): this check cannot resolve it, so it cannot judge that file"$'\n'; continue ;;
-        /*) ;;
-        *) item="$dir/$item" ;;
-      esac
-      queue+="$(trust_phys "$item")"$'\n'
-    done < <(awk '
-      { sub(/\r$/, "") }
-      /^include:/ { inc = 1; next }
-      /^[^ \t#-]/ { inc = 0 }
-      function clean(v) { sub(/^[ \t]+/, "", v); sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v); gsub(/^["\047]|["\047]$/, "", v); return v }
-      inc && /^[ \t]*-[ \t]+path:[ \t]*/ { v = $0; sub(/^[ \t]*-[ \t]+path:/, "", v); print clean(v); next }
-      inc && /^[ \t]+path:[ \t]*[^ \t\[]/ { v = $0; sub(/^[ \t]+path:/, "", v); print clean(v); next }
-      inc && /^[ \t]*-[ \t]+[^ \t:]+[ \t]*$/ { v = $0; sub(/^[ \t]*-/, "", v); print clean(v); next }
-      inc && /^[ \t]+(env_file|project_directory):[ \t]*[^ \t\[]/ { v = $0; sub(/^[ \t]+[a-z_]+:/, "", v); print clean(v); next }
-      /^[ \t]+file:[ \t]*[^ \t]/ { v = $0; sub(/^[ \t]+file:/, "", v); print clean(v) }
-    ' "$cur" 2>/dev/null)
-  done
-  unset -f trust_dotenv
-  trust_add_entry "$envf"
 }
 
-# The host paths the resolved compose config uses, one "<kind> <path>" per line:
-# context, dockerfile, acontext (additional build contexts), envfile, file (a
-# secret or config file), bind (a bind mount source) and device (the host
-# directory of a volume).
-trust_config_paths() { # <compose config text>
-  awk '
-    function lead(s) { match(s, /^ */); return RLENGTH }
-    function val(s, key) {
-      if (key == "") sub(/^ *- */, "", s); else sub("^ *(- )?" key ": *", "", s)
-      gsub(/^["\047]|["\047]$/, "", s)
-      return s
-    }
-    { sub(/\r$/, "") }
-    /^[^ #]/ { top = $0; sub(/:.*/, "", top); sub4 = ""; next }
-    /^ *$/ { next }
-    {
-      n = lead($0)
-      if (n == 2) sub4 = ""
-      if (top == "services") {
-        if (n == 4) { sub4 = $0; sub(/^ +/, "", sub4); sub(/:.*/, "", sub4); ac = 0 }
-        if (sub4 == "build") {
-          if (n == 6 && $0 ~ /^ *context:/) print "context " val($0, "context")
-          else if (n == 6 && $0 ~ /^ *dockerfile:/) print "dockerfile " val($0, "dockerfile")
-          else if (n == 6 && $0 ~ /^ *additional_contexts:/) ac = 1
-          else if (n == 6) ac = 0
-          else if (n == 8 && ac) { v = $0; sub(/^ *[^:]+: */, "", v); gsub(/^["\047]|["\047]$/, "", v); print "acontext " v }
-        } else if (sub4 == "env_file") {
-          if ($0 ~ /^ *- path:/) print "envfile " val($0, "path")
-          else if ($0 ~ /^ *- [^ :]+$/) print "envfile " val($0, "")
-        } else if (sub4 == "volumes") {
-          if ($0 ~ /^ +source: /) { v = val($0, "source"); if (v ~ /^\//) print "bind " v }
-          else if ($0 ~ /^ +- [\/.][^ ]*$/) { v = val($0, ""); sub(/:.*/, "", v); print "bind " v }
-        }
-      } else if (top == "secrets" || top == "configs") {
-        if ($0 ~ /^ +file: /) print "file " val($0, "file")
-      } else if (top == "volumes") {
-        if ($0 ~ /^ +device: /) { v = val($0, "device"); if (v ~ /^\//) print "device " v }
-      }
-    }
-  ' <<<"$1"
+trust_config_json() { # <resolved compose YAML>
+  printf '%s\n' "$1" | GIT_TERMINAL_PROMPT=0 docker compose -f - --project-directory "$REPO_DIR" config --format json --no-env-resolution
+}
+
+trust_add_compose_names() {
+  local f
+  for f in compose.yaml compose.yml compose.override.yaml compose.override.yml docker-compose.yaml docker-compose.yml docker-compose.override.yaml docker-compose.override.yml .env; do
+    trust_add_entry "$REPO_DIR/$f"
+  done
 }
 
 # The physical path of <path>: its directory resolved, the last name kept.
@@ -552,7 +621,62 @@ trust_phys() { # <path>
   if [ -d "$1" ]; then (cd -P -- "$1" 2>/dev/null && pwd -P) || echo "$1"; return 0; fi
   d="${1%/*}"; b="${1##*/}"
   [ -n "$d" ] || d=/
-  if d="$(cd -P -- "$d" 2>/dev/null && pwd -P)"; then echo "${d%/}/$b"; else echo "$1"; fi
+  if d="$(cd -P -- "$d" 2>/dev/null && pwd -P)"; then
+    echo "${d%/}/$b"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+  else
+    echo "$1"
+  fi
+}
+
+trust_data_dir() { # <path>
+  local p="$1"
+  while [ "$p" != / ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  if [ -L "$p" ]; then
+    TRUST_PROBLEMS+="$p is a link: the attachments directory must be a real directory"$'\n'
+    return 0
+  fi
+  case "$p" in
+    /*) ;;
+    *) TRUST_PROBLEMS+="$p is not an absolute path"$'\n'; return 0 ;;
+  esac
+  if ! p="$(trust_phys "$p")"; then
+    TRUST_PROBLEMS+="cannot resolve the physical data directory"$'\n'
+    return 0
+  fi
+  trust_add_data "$p"
+  if [ -d "$p" ]; then
+    TRUST_ANC_ONLY+="$p"$'\n'
+  else
+    trust_add_entry "$p"
+  fi
+}
+
+trust_attachments_dir() {
+  local p="${ATTACHMENTS_HOST_DIR:-$PWD/deploy/attachments}" parent base
+  while [ "$p" != / ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  case "$p" in
+    /*) ;;
+    *) echo "[run] ERROR: $p is not an absolute path" >&2; return 1 ;;
+  esac
+  if [ -L "$p" ]; then
+    echo "[run] ERROR: $p is a link: the attachments directory must be a real directory" >&2
+    return 1
+  fi
+  case "$p" in
+    *$'\t'* | *$'\n'*) echo "[run] ERROR: the attachments directory contains a tab or newline" >&2; return 1 ;;
+  esac
+  if ! parent="$(trust_phys "${p%/*}/")"; then
+    echo "[run] ERROR: cannot resolve the physical parent of $p" >&2
+    return 1
+  fi
+  base="${p##*/}"
+  case "$base" in
+    .) export ATTACHMENTS_HOST_DIR="$parent" ;;
+    ..) export ATTACHMENTS_HOST_DIR="${parent%/*}"; ATTACHMENTS_HOST_DIR="${ATTACHMENTS_HOST_DIR:-/}" ;;
+    *) export ATTACHMENTS_HOST_DIR="${parent%/}/$base" ;;
+  esac
 }
 
 # Makes TRUST_ENTRIES and TRUST_TREES hold the targets of every link in them: a
@@ -561,7 +685,7 @@ trust_phys() { # <path>
 # that does (where it would be made). A link whose chain cannot be resolved is
 # refused. Links inside the trees are read too (a few rounds).
 trust_follow_links() {
-  local e t d round=0 new_trees="" t2 links tf
+  local e t round=0 new_trees="" t2 links tf
   while IFS= read -r e; do
     [ -L "$e" ] || continue
     t="$(readlink -f -- "$e" 2>/dev/null)" || t=""
@@ -569,9 +693,7 @@ trust_follow_links() {
     if [ -d "$t" ]; then trust_add_tree "$t"
     elif [ -e "$t" ]; then trust_add_entry "$t"
     else
-      d="$t"
-      while [ ! -d "$d" ] && [ "$d" != / ]; do d="${d%/*}"; [ -n "$d" ] || d=/; done
-      trust_add_entry "$d"
+      trust_add_entry "$(trust_nearest_dir "$t")"
     fi
   done <<<"$TRUST_ENTRIES"
   new_trees="$TRUST_TREES"
@@ -592,9 +714,7 @@ trust_follow_links() {
       if [ -d "$t" ]; then trust_add_tree "$t"; new_trees+="$t"$'\n'
       elif [ -e "$t" ]; then trust_add_entry "$t"
       else
-        d="$t"
-        while [ ! -d "$d" ] && [ "$d" != / ]; do d="${d%/*}"; [ -n "$d" ] || d=/; done
-        trust_add_entry "$d"
+        trust_add_entry "$(trust_nearest_dir "$t")"
       fi
     done <<<"$links"
   done
@@ -722,7 +842,33 @@ trust_reason() { # <path>
 # directories above. Fills TRUST_PROBLEMS (one line per refused path, the first few
 # in full) and returns 1 when any.
 trust_judge() {
-  local l n=0 shown=0 hits anc
+  local l n=0 shown=0 hits anc me="${BASHPID:-$$}" secs="${RUN_WALK_SECS:-120}" dog sleeper
+  if ! [[ "$secs" =~ ^[0-9]+$ ]] || [ "$secs" -lt 1 ]; then secs=120; fi
+  (
+    dogpid="${BASHPID:-}"
+    sleep "$secs" &
+    sleeper=$!
+    trap 'kill "$sleeper" 2>/dev/null || true; exit 0' TERM
+    wait "$sleeper" || exit 0
+    echo "[run] ERROR: the trust check did not finish within $secs seconds (a file system or name service that does not answer?): this run is refused" >&2
+    (
+      trust_kill_tree() { # <pid>: its descendants first, then it
+        local c
+        if command -v pgrep >/dev/null 2>&1; then
+          for c in $(pgrep -P "$1" 2>/dev/null); do trust_kill_tree "$c"; done
+        fi
+        kill -KILL "$1" 2>/dev/null || true
+      }
+      if [ -n "$dogpid" ] && [ "$dogpid" != "$me" ] && command -v pgrep >/dev/null 2>&1; then
+        for c in $(pgrep -P "$me" 2>/dev/null); do
+          [ "$c" = "$dogpid" ] || trust_kill_tree "$c"
+        done
+      fi
+      kill -TERM "$me"
+    )
+    :
+  ) &
+  dog=$!
   TRUST_PROBLEMS=""
   trust_follow_links
   TRUST_HITS="" TRUST_ACL_HITS=$'\n'
@@ -736,12 +882,14 @@ trust_judge() {
   done <<<"$hits"
   [ "$n" -le "$shown" ] || TRUST_PROBLEMS+="... and $((n - shown)) more paths"$'\n'
   if [ -z "$TRUST_PROBLEMS" ]; then
-    anc="$TRUST_ENTRIES$TRUST_TREES"
+    anc="$TRUST_ENTRIES$TRUST_TREES$TRUST_ANC_ONLY"
     while IFS= read -r l; do
       [ -n "$l" ] || continue
       if ! trust_ancestors "$l"; then TRUST_PROBLEMS+="$TRUST_WHY"$'\n'; break; fi
     done <<<"$anc"
   fi
+  kill "$dog" 2>/dev/null || true
+  wait "$dog" 2>/dev/null || true
   [ -z "$TRUST_PROBLEMS" ]
 }
 
@@ -756,12 +904,12 @@ trust_refuse() {
   return 1
 }
 
-# Pass 1, before the first `source`: the repository root, deploy/, and the scripts in it.
+# Pass 1, before the first `source`: the repository root, deploy/, its scripts and compose file names.
 trust_phase1() {
   local f
   trust_stat "$REPO_DIR" || { TRUST_PROBLEMS="$REPO_DIR $TRUST_UNREADABLE"; trust_refuse; return 1; }
   TRUST_RUID="$TRUST_S_UID"
-  TRUST_ENTRIES=$'\n' TRUST_TREES=$'\n' TRUST_PRUNE=$'\n'
+  TRUST_ENTRIES=$'\n' TRUST_TREES=$'\n' TRUST_PRUNE=$'\n' TRUST_ANC_ONLY=$'\n'
   if [ -L "$REPO_DIR/deploy" ] || [ ! -d "$REPO_DIR/deploy" ]; then
     TRUST_PROBLEMS="$REPO_DIR/deploy is a link or not a directory"
     trust_refuse
@@ -770,36 +918,44 @@ trust_phase1() {
   trust_add_entry "$REPO_DIR"
   trust_add_entry "$REPO_DIR/deploy"
   for f in "$REPO_DIR"/deploy/*.sh; do trust_add_entry "$f"; done
+  trust_add_compose_names
   trust_judge || { trust_refuse; return 1; }
 }
 
-# Pass 2, once the compose config is resolved: <config text> is the one
-# stack_compose_config printed (empty when it could not be read: only the checkout
-# and the compose file names are judged then, and --stop goes on).
-trust_phase2() { # <resolved compose config>
-  local line kind v pctx="" pdf=""
-  TRUST_ENTRIES=$'\n' TRUST_TREES=$'\n' TRUST_PRUNE=$'\n'
+# Pass 2 judges the saved resolved config as JSON, or the checkout and compose
+# file names when a stop cannot read the config.
+trust_phase2() { # <resolved compose JSON>
+  local kind a b pre physical
+  TRUST_ENTRIES=$'\n' TRUST_TREES=$'\n' TRUST_PRUNE=$'\n' TRUST_ANC_ONLY=$'\n'
   TRUST_PROBLEMS=""
   trust_add_entry "$REPO_DIR"
   trust_add_tree "$REPO_DIR/deploy"
   trust_add_prune "$REPO_DIR/deploy/.run"
   trust_add_data "$REPO_DIR/deploy/attachments"
-  trust_compose_inputs
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    kind="${line%% *}"
-    v="${line#* }"
-    case "$kind" in
-      context) [ -z "$pctx" ] || trust_add_context "$pctx" "$pdf"; pctx="$v"; pdf="" ;;
-      dockerfile) pdf="$v" ;;
-      acontext) case "$v" in /*) trust_add_tree "$v" ;; esac ;;
-      envfile | file) trust_add_entry "$v" ;;
-      bind) if [ -d "$v" ]; then trust_add_tree "$v"; else trust_add_entry "$v"; fi ;;
-      device) trust_add_data "$(trust_phys "$v")" ;;
-    esac
-  done < <(trust_config_paths "$1")
-  [ -z "$pctx" ] || trust_add_context "$pctx" "$pdf"
-  local pre="$TRUST_PROBLEMS"
+  trust_add_compose_names
+  if [ -n "${ATTACHMENTS_HOST_DIR:-}" ]; then trust_data_dir "$ATTACHMENTS_HOST_DIR"; fi
+  if [ -n "$1" ]; then
+    while IFS=$'\t' read -r kind a b; do
+      case "$kind" in
+        refuse) TRUST_PROBLEMS+="$a"$'\n' ;;
+        context) trust_add_context "$a" "$b" ;;
+        acontext) trust_add_tree "$a" ;;
+        envfile | file) trust_add_entry "$a" ;;
+        bind)
+          physical="$(trust_phys "$a")" || physical="$a"
+          if [ -n "${ATTACHMENTS_HOST_DIR:-}" ] && [[ "$physical" == "$ATTACHMENTS_HOST_DIR" || "$physical" == "${ATTACHMENTS_HOST_DIR%/}/"* ]]; then
+            trust_data_dir "$a"
+          elif [ -d "$a" ]; then
+            trust_add_tree "$a"
+          else
+            trust_add_entry "$a"
+          fi
+          ;;
+        device) trust_data_dir "$a" ;;
+      esac
+    done < <(trust_config_lines "$1")
+  fi
+  pre="$TRUST_PROBLEMS"
   trust_judge && [ -z "$pre" ] || { TRUST_PROBLEMS="$pre$TRUST_PROBLEMS"; trust_refuse; return 1; }
 }
 # ---- END TRUST ----
@@ -813,13 +969,15 @@ trust_phase1 || exit 1
 # shellcheck source=deploy/edge-probe.sh
 . deploy/edge-probe.sh
 
-# The compose config is resolved here, once: the text every later step reads (the
-# network and port checks, require_key_staging, the supervisor's config.yml) and the
-# one pass 2 of the trust check judges, so nothing is resolved again between the
-# check and its use. A first run has no MCP_CLIENT_SECRET yet (compose refuses an
-# empty one): a stand-in value is given to this one read only. The attachments
-# directory is part of the config (the volume's device).
+if [[ "${DOCKER_BUILDKIT:-}" == 0 || "${DOCKER_BUILDKIT:-}" == false ]] ||
+   grep -Eq '^[[:space:]]*(export[[:space:]]+)?DOCKER_BUILDKIT=(0|false)' .env 2>/dev/null; then
+  echo "[run] ERROR: DOCKER_BUILDKIT=0 selects the classic builder, which does not honour Dockerfile.dockerignore: unset it" >&2
+  exit 1
+fi
+
 export ATTACHMENTS_HOST_DIR="${ATTACHMENTS_HOST_DIR:-$PWD/deploy/attachments}"
+# A stop resolves the config without provisioning secrets, using a stand-in
+# MCP_CLIENT_SECRET when the shell and .env have none.
 resolve_stack_config() {
   if [[ -z "${MCP_CLIENT_SECRET:-}" ]] && ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?MCP_CLIENT_SECRET=' .env 2>/dev/null; then
     ( export MCP_CLIENT_SECRET=not-made-yet; stack_compose_config )
@@ -828,16 +986,12 @@ resolve_stack_config() {
   fi
 }
 if [[ "${1:-}" == "--stop" && "$#" -eq 1 ]]; then
-  # A stop must work when the config cannot be read: the checkout and the compose
-  # file names are judged then, and the way out is said.
-  if ! STACK_CONFIG="$(resolve_stack_config 2>/dev/null)"; then
-    STACK_CONFIG=""
+  if ! STACK_CONFIG="$(resolve_stack_config 2>/dev/null)" || ! TRUST_JSON="$(trust_config_json "$STACK_CONFIG")"; then
+    TRUST_JSON=""
     echo "[run] WARNING: the compose config cannot be read: judged the checkout and the compose files by name, not what compose would build" >&2
   fi
-else
-  STACK_CONFIG="$(resolve_stack_config)" || exit 1
+  trust_phase2 "$TRUST_JSON" || exit 1
 fi
-trust_phase2 "$STACK_CONFIG" || exit 1
 
 # The supervisor's log, status and lock (README, "The supervisor").
 STATE_ARG="${RUN_STATE_DIR:-$REPO_DIR/deploy/.run}"
@@ -906,7 +1060,7 @@ refuse_key_dir() { # <path>
 # of the resolved compose config: override files, COMPOSE_FILE, quoting and ${VAR} are
 # already applied). An older checkout has no key staging in its entrypoint: the app would
 # read the root-owned key files directly as an unprivileged user, fail on them and be
-# reported unhealthy only after minutes. A missing checkout is left to compose.
+# reported unhealthy only after minutes.
 require_key_staging() { # <resolved compose config>
   local ctx entry
   ctx="$(awk '
@@ -977,6 +1131,22 @@ fi
 # Optional TTL overrides (set in .env to override the defaults):
 #   OAUTH_ACCESS_TOKEN_TTL=3600      # access token TTL in seconds (default 3600 = 1 hr)
 #   OAUTH_REFRESH_TOKEN_TTL=604800   # refresh token TTL in seconds (default 604800 = 7 days)
+
+trust_attachments_dir || exit 1
+STACK_CONFIG="$(stack_compose_config)" || exit 1
+# Save the resolved config with the real secret for the trust gate and supervisor.
+# Until the supervisor holds it, this run owns the file and removes it on exit.
+CONFIG_MINE=1
+if ! secret_file_write "$STATE_DIR/config.yml" "$STACK_CONFIG" replace; then
+  echo "[run] ERROR: cannot write $STATE_DIR/config.yml" >&2
+  exit 1
+fi
+TRUST_JSON="$(trust_config_json "$(cat -- "$STATE_DIR/config.yml")")" || exit 1
+if [ -z "$TRUST_JSON" ]; then
+  echo "[run] ERROR: compose returned an empty resolved JSON config" >&2
+  exit 1
+fi
+trust_phase2 "$TRUST_JSON" || exit 1
 
 # Attachments live in a host directory that must be a noexec mount on the host:
 # Docker does not apply mount options to a bind volume, it only inherits the
@@ -1059,16 +1229,6 @@ if [[ -z "$PROBE_SKIP" ]]; then
     PROBE_SKIP="curl is not installed"
   fi
 fi
-# The supervisor judges the very config judged above (on a first run its
-# MCP_CLIENT_SECRET is the stand-in): it reads it as text. Until a
-# supervisor holds it, this run.sh owns the file and removes it on any exit, a
-# failed write included.
-CONFIG_MINE=1
-if ! secret_file_write "$STATE_DIR/config.yml" "$STACK_CONFIG" replace; then
-  echo "[run] ERROR: cannot write $STATE_DIR/config.yml" >&2
-  exit 1
-fi
-
 echo "[run] stack → ${PUBLIC_URL:-http://localhost:$CADDY_DEFAULT_PORT}   (app at /, MCP at /mcp)"
 if [[ -z "$WANT_PROXY_IP" ]]; then
   APP_TRUSTS="${WANT_APP_TRUSTED:-nobody}"

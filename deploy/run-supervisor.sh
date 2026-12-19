@@ -5,13 +5,16 @@
 #   run-supervisor.sh recover <token> <launcher pid>
 # RUN_STATE_DIR names the state directory run.sh judged; it is judged again here.
 # Nothing is sourced from it: the settings are the arguments above, and the
-# compose config is config.yml, read as text. It takes the run lock over from its
-# launcher, or does nothing.
+# compose config is config.yml, read as text. Compose runs from that file only.
+# It takes the run lock over from its launcher, or does nothing.
 MODE="${1:-}"
 TOKEN="${2:-}"
 LAUNCHER="${3:-}"
 cd "$(dirname "$0")/.." || exit 2
 REPO_DIR="$(pwd -P)"
+# Keeps buildx from running git inside every build context.
+export BUILDX_GIT_INFO=0
+unset BUILDX_GIT_CHECK_DIRTY
 
 UP_PID=""
 UP_START=""
@@ -209,14 +212,34 @@ if ! write_status "running $TOKEN"; then
   exit 1
 fi
 
+# Checks the saved config's ownership and mode; prints the reason on failure.
+config_trusted() {
+  local om uid mode me
+  if [ -L "$CONFIG" ]; then echo "is a symbolic link"; return 1; fi
+  if [ ! -e "$CONFIG" ]; then echo "is missing"; return 1; fi
+  if [ ! -f "$CONFIG" ]; then echo "is not a regular file"; return 1; fi
+  om="$(path_owner_mode "$CONFIG")" || { echo "has an owner and mode this host cannot read"; return 1; }
+  me="$(id -u)"
+  read -r uid mode <<<"$om"
+  if [ "$uid" != "$me" ] && [ "$uid" != 0 ]; then echo "is owned by uid $uid"; return 1; fi
+  if [ "$mode" != 600 ]; then echo "has mode $mode"; return 1; fi
+  return 0
+}
+
 # The compose config run.sh judged (recovery: the one of the run it recovers;
 # when that is gone, compose is asked again).
-if [ -f "$CONFIG" ] && [ ! -L "$CONFIG" ]; then
+if [ "$MODE" = recover ] && [ ! -e "$CONFIG" ] && [ ! -L "$CONFIG" ]; then
+  if STACK_CONFIG="$(stack_compose_config)"; then
+    parse_stack_config "$STACK_CONFIG"
+  else
+    echo "[run] ERROR: the compose config of this run ($CONFIG) is missing" >&2
+    PROJECT=""
+  fi
+elif why="$(config_trusted)"; then
   parse_stack_config "$(cat -- "$CONFIG")"
-elif [ "$MODE" = recover ] && STACK_CONFIG="$(stack_compose_config)"; then
-  parse_stack_config "$STACK_CONFIG"
+  COMPOSE_FILE_ARGS=(-f "$CONFIG" --project-directory "$REPO_DIR")
 else
-  echo "[run] ERROR: the compose config of this run ($CONFIG) is missing" >&2
+  echo "[run] ERROR: the saved compose config $CONFIG is not owned by you or root with mode 600: $why" >&2
   [ "$MODE" = recover ] || exit 1
   PROJECT=""
 fi
@@ -278,8 +301,8 @@ if [ "$MODE" = recover ]; then
   LIVE_ORPHAN_GRACE_UNTIL=""
   LIVE_BEFORE_STOP=""
   live_exposure_gate || exit 1
-  stop=(compose --profile "*")
-  [ -z "${PROJECT:-}" ] || stop=(compose -p "$PROJECT" --profile "*")
+  stop=(compose ${COMPOSE_FILE_ARGS[@]+"${COMPOSE_FILE_ARGS[@]}"} --profile "*")
+  [ -z "${PROJECT:-}" ] || stop=(compose ${COMPOSE_FILE_ARGS[@]+"${COMPOSE_FILE_ARGS[@]}"} -p "$PROJECT" --profile "*")
   rc=0
   out="$(dk_stop "${stop[@]}" stop 2>&1)" || rc=$?
   [ -z "$out" ] || printf '%s\n' "$out"
@@ -314,7 +337,15 @@ fi
 # poll judges.
 fresh_file "$UP_LOG" || { echo "[run] ERROR: cannot create $UP_LOG" >&2; exit 1; }
 echo "[run] docker compose up runs; its output (build, container logs) is in $UP_LOG, and docker compose logs shows the containers'"
-UP=(docker compose up --build --remove-orphans ${RECREATE[@]+"${RECREATE[@]}"} ${UP_ARGS[@]+"${UP_ARGS[@]}"})
+if ! why="$(config_trusted)"; then
+  echo "[run] ERROR: the saved compose config $CONFIG is not owned by you or root with mode 600: $why" >&2
+  exit 1
+fi
+if [ -z "$PROJECT" ]; then
+  echo "[run] ERROR: the saved compose config has no project name" >&2
+  exit 1
+fi
+UP=(docker compose "${COMPOSE_FILE_ARGS[@]}" -p "$PROJECT" up --build --remove-orphans ${RECREATE[@]+"${RECREATE[@]}"} ${UP_ARGS[@]+"${UP_ARGS[@]}"})
 PREV_BG="${!:-}"
 exec 7> >(up_log_writer)
 UP_WRITER_PID="${!:-}" # the writer's pid where bash sets $! for it (4.4 and later)

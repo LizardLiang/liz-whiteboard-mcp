@@ -109,7 +109,7 @@ stack_compose_config() {
   saved_term="$(trap -p TERM)"
   err_file="$(mktemp)" || { echo "[run] ERROR: cannot create a temporary file to read the compose config" >&2; return 1; }
   trap 'rm -f "$err_file"; exit 130' INT TERM
-  if out="$(docker compose --profile '*' config --no-env-resolution 2>"$err_file")" && grep -q '^services:' <<<"$out"; then
+  if out="$(GIT_TERMINAL_PROMPT=0 docker compose --profile '*' config --no-env-resolution 2>"$err_file")" && grep -q '^services:' <<<"$out"; then
     rm -f "$err_file"
     eval "${saved_int:-trap - INT}"; eval "${saved_term:-trap - TERM}"
     printf '%s\n' "$out"

@@ -14,6 +14,8 @@
 # parse_stack_config (deploy/stack-config.sh) sets CADDY_PUBLISHED_PAIRS, one
 # "host port" line per published port (* for every interface).
 
+[ -n "${COMPOSE_FILE_ARGS+x}" ] || COMPOSE_FILE_ARGS=()
+
 # Prints the response body of a GET and exits with curl's status. run.sh uses
 # curl; the tests replace it to ask from inside a container. A 2xx is an answer.
 # A 5xx is an edge in front of a stack that is not up yet: nothing answered for
@@ -716,7 +718,7 @@ live_stop_offenders() { # <container ids>
 # ALLOW_LAN_PROXY=1 prints the same findings as one warning and lets the stack
 # run; a warning is printed again only when the findings change.
 live_exposure_gate() {
-  local bad ids rc stop=(compose --profile "*") out looks=0 find_rc
+  local bad ids rc stop=(compose ${COMPOSE_FILE_ARGS[@]+"${COMPOSE_FILE_ARGS[@]}"} --profile "*") out looks=0 find_rc
   # A look a signal cut (a status, no usable output) is made again, three times.
   while :; do
     find_rc=0
@@ -746,7 +748,7 @@ live_exposure_gate() {
   echo "[run] ERROR: after start, the project listens beyond loopback, can start listening again, or could not be judged:" >&2
   sed 's/^[^ ]* /[run]   /' <<<"$bad" >&2
   echo "[run] $LAN_RISK Stopping the project (containers kept, volumes kept; the offenders get restart policy no)." >&2
-  [ -z "${PROJECT:-}" ] || stop=(compose -p "$PROJECT" --profile "*")
+  [ -z "${PROJECT:-}" ] || stop=(compose ${COMPOSE_FILE_ARGS[@]+"${COMPOSE_FILE_ARGS[@]}"} -p "$PROJECT" --profile "*")
   # `up` may still be starting containers: end it first, or it starts one again after the stop.
   [ -z "${LIVE_BEFORE_STOP:-}" ] || "$LIVE_BEFORE_STOP"
   ids="$(awk '$1 != "-" {print $1}' <<<"$bad" | sort -u)"

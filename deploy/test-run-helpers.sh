@@ -459,7 +459,8 @@ case "$*" in
   "compose --profile * config --no-env-resolution")
     printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n  lanproxy:\n    profiles:\n      - lan\n    ports:\n      - mode: ingress\n        host_ip: 0.0.0.0\n        target: 8080\n        published: "4877"\n'
     ;;
-  "compose up"*) echo "UP-RAN" >>"$STUB_UP_LOG" ;;
+  "compose -f - --project-directory "*" config --format json --no-env-resolution") printf '{"name":"p","services":{}}\n' ;;
+  "compose -f "*" up"*) echo "UP-RAN" >>"$STUB_UP_LOG" ;;
 esac
 exit 0
 STUB
@@ -484,6 +485,10 @@ make_run_dir() {
   printf '%s\n' '-----BEGIN PRIVATE KEY-----' 'dGVzdA==' '-----END PRIVATE KEY-----' >"$RUN_DIR/deploy/oauth-private.pem"
   (umask 077 && printf '%064d\n' 0 >"$RUN_DIR/deploy/oauth-refresh.key")
   printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"
+  # What docker-compose.yml names as a build context or a bind source exists (a missing one is refused).
+  mkdir -p "$RUN_DIR/deploy/renderer"
+  printf 'FROM scratch\n' >"$RUN_DIR/deploy/renderer/Dockerfile"
+  : >"$RUN_DIR/deploy/Caddyfile"
   # run.sh refuses a checkout another account could write: whatever the umask or the host's groups.
   chmod -R go-w "$RUN_DIR"
 }
@@ -570,11 +575,13 @@ setfield() { # <id> <field number> <value>
 }
 case "$*" in
   "compose --profile * config --no-env-resolution")
+    echo "env=${MCP_CLIENT_SECRET-unset} dotenv=$(grep -h '^MCP_CLIENT_SECRET=' .env 2>/dev/null | head -c 30)" >>"$D/config.calls"
     case "$STUB_MODE" in
       lanproxy) printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n  lanproxy:\n    profiles:\n      - lan\n    ports:\n      - mode: ingress\n        target: 8080\n        published: "4945"\n  prof:\n    profiles:\n      - other\n    image: x\n' ;;
       loopback|probe|pinned|macvlan|routed|natok|folded|foldedok) ymlcat <"$D/$STUB_MODE.yml" ;;
       badproxy) sed 's|TRUSTED_PROXY_IPS: 10.89.0.254|TRUSTED_PROXY_IPS: 10.99.0.5|' "$D/loopback.yml" | ymlcat ;;
       stray-*) sed "s|TRUSTED_PROXY_IPS: 10.89.0.254|TRUSTED_PROXY_IPS: ${STUB_MODE#stray-}|" "$D/loopback.yml" | ymlcat ;;
+      jsonfail) ymlcat <"$D/loopback.yml" ;;
       noproxy) grep -v TRUSTED_PROXY_IPS "$D/loopback.yml" | ymlcat ;;
       hostnet) printf 'name: p\nservices:\n  web:\n    network_mode: host\n    image: x\n' ;;
       containernet) printf 'name: p\nservices:\n  web:\n    network_mode: "container:other"\n    image: x\n' ;;
@@ -595,11 +602,20 @@ case "$*" in
   "compose config")
     printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n'
     ;;
-  "compose up"*)
+  # The gate's read of the saved config (stdin) as JSON: a service that builds from STUB_APP_CTX.
+  "compose -f - --project-directory "*" config --format json --no-env-resolution")
+    [ "$STUB_MODE" != jsonfail ] || { echo 'json read failed' >&2; exit 1; }
+    # What a writer of the saved config could do between the gate and up: loosen its mode, or put a link in its place.
+    [ -z "$STUB_JSON_CHMOD" ] || chmod 644 "$STUB_JSON_CHMOD"
+    [ -z "$STUB_JSON_LINK" ] || { rm -f "$STUB_JSON_LINK"; ln -s "$D/victim" "$STUB_JSON_LINK"; }
+    printf '{"name":"p","services":{"app":{"build":{"context":"%s","dockerfile":"Dockerfile"}}}}\n' "$(printf '%s' "${STUB_APP_CTX:-/nonexistent}" | tr -d '"\047\r')"
+    ;;
+  "compose -f "*" up"*)
     # An `up` that ignores SIGTERM ignores it from its first statement; the tests that use it
     # make the offender appear (STUB_UP_LATE) only after this line, so no TERM can come sooner.
     [ -z "$STUB_UP_IGNORES_TERM" ] || trap '' TERM
     echo "UP-RAN $*" >>"$STUB_UP_LOG"
+    echo "git_info=${BUILDX_GIT_INFO-unset} dirty=${BUILDX_GIT_CHECK_DIRTY-unset}" >"$D/up.env"
     echo $$ >"$D/up.pid"
     echo "stub: compose up is running"
     # The web container moves to 0.0.0.0 STUB_UP_LATE seconds after up starts (only the poll can see it in time).
@@ -647,7 +663,7 @@ case "$*" in
       *) exec sleep "${STUB_UP_SECS:-20}" ;;
     esac
     ;;
-  "compose -p p --profile * stop") echo "STOPPED" >>"$STUB_UP_LOG" ;;
+  "compose -f "*" -p p --profile * stop" | "compose -p p --profile * stop") echo "$*" >"$D/stop.args"; echo "STOPPED" >>"$STUB_UP_LOG" ;;
   "ps -a -q --filter label=com.docker.compose.project=p")
     [ "$STUB_FAIL" != list ] || exit 1
     [ "$STUB_FAIL" != list_after_stop ] || [ ! -e "$D/stopped" ] || exit 1
@@ -1573,6 +1589,8 @@ eq "--stop after the supervisor was killed: a recovery runs (exit $rc)" "$r$rc" 
 alive=gone; proc_alive "$up_pid" && alive=alive
 eq "and the orphaned up is ended" "$alive" gone
 eq "and the project stopped" "$(log_count '^STOPPED$')" 1
+case "$(cat "$STUB_DIR/stop.args")" in "compose -f "*"/config.yml --project-directory "*" -p p --profile * stop") r=saved-file ;; *) r="[$(cat "$STUB_DIR/stop.args" 2>&1)]" ;; esac
+eq "and the recovery stops it from the saved config" "$r" saved-file
 echo "-- the recovery signals only the up it recorded"
 sleep 1000 &
 stranger=$!
@@ -1870,28 +1888,28 @@ for line in 'export MCP_CLIENT_SECRET=mine' '  MCP_CLIENT_SECRET=mine' 'export  
 done
 printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"; chmod 600 "$RUN_DIR/.env"
 # R26-2: the app checkout comes from the resolved config (override files, COMPOSE_FILE, quoting, CRLF).
-mkdir -p "$RUN_ROOT/old"
-printf '#!/bin/sh\nexec bun run serve\n' >"$RUN_ROOT/old/entrypoint.sh"
+cp "$RUN_ROOT/liz-whiteboard/entrypoint.sh" "$RUN_ROOT/entrypoint.keep"   # the sibling holds the old checkout while these cases run
+printf '#!/bin/sh\nexec bun run serve\n' >"$RUN_ROOT/liz-whiteboard/entrypoint.sh"
 for variant in plain quoted single crlf; do
   case "$variant" in
-    plain) ctx="$RUN_ROOT/old" ;;
-    quoted) ctx="\"$RUN_ROOT/old\"" ;;
-    single) ctx="'$RUN_ROOT/old'" ;;
-    crlf) ctx="$RUN_ROOT/old"$'\r' ;;
+    plain) ctx="$RUN_ROOT/liz-whiteboard" ;;
+    quoted) ctx="\"$RUN_ROOT/liz-whiteboard\"" ;;
+    single) ctx="'$RUN_ROOT/liz-whiteboard'" ;;
+    crlf) ctx="$RUN_ROOT/liz-whiteboard"$'\r' ;;
   esac
   : >"$STUB_UP_LOG"
   out="$(run_sup STUB_MODE=loopback STUB_APP_CTX="$ctx" 2>&1)"; rc=$?
-  case "$out" in *"would build from $RUN_ROOT/old"*"cannot stage the key files"*) r=refused ;; *) r="[$out]" ;; esac
+  case "$out" in *"would build from $RUN_ROOT/liz-whiteboard"*"cannot stage the key files"*) r=refused ;; *) r="[$out]" ;; esac
   eq "the app context named by the resolved config ($variant) is the one judged: an old checkout there is refused (exit $rc)" "$r$rc" refused1
   eq "before up runs ($variant)" "$(cat "$STUB_UP_LOG")" ""
 done
-printf '# stage_key_file() was here\nexec bun run serve\n' >"$RUN_ROOT/old/entrypoint.sh"
-out="$(run_sup STUB_MODE=loopback STUB_APP_CTX="$RUN_ROOT/old" 2>&1)"; rc=$?
+printf '# stage_key_file() was here\nexec bun run serve\n' >"$RUN_ROOT/liz-whiteboard/entrypoint.sh"
+out="$(run_sup STUB_MODE=loopback STUB_APP_CTX="$RUN_ROOT/liz-whiteboard" 2>&1)"; rc=$?
 eq "stage_key_file in a comment is not the function (exit $rc)" "$rc" 1
-printf 'stage_key_file() {\n  :\n}\n' >"$RUN_ROOT/old/entrypoint.sh"
-out="$(run_sup STUB_MODE=loopback STUB_APP_CTX="$RUN_ROOT/old" STUB_UP_SECS=2 2>&1)"; rc=$?
+printf 'stage_key_file() {\n  :\n}\n' >"$RUN_ROOT/liz-whiteboard/entrypoint.sh"
+out="$(run_sup STUB_MODE=loopback STUB_APP_CTX="$RUN_ROOT/liz-whiteboard" STUB_UP_SECS=2 2>&1)"; rc=$?
 eq "and the function at the start of a line is (exit $rc)" "$rc" 0
-rm -rf "$RUN_ROOT/old"
+cp "$RUN_ROOT/entrypoint.keep" "$RUN_ROOT/liz-whiteboard/entrypoint.sh"; rm -f "$RUN_ROOT/entrypoint.keep"
 # R26-P2: a config.yml that cannot be written is not left, and no temporary file is.
 # A file system with no hard links: ln fails everywhere, and the write still lands (by rename).
 r="$(
@@ -2182,30 +2200,16 @@ t28_reset() {
 t28_new() {
   T28="$(mktemp -d)"
   chmod 755 "$T28"
-  mkdir -p "$T28/repo/deploy" "$T28/sib/src" "$T28/sib/node_modules/x"
+  mkdir -p "$T28/repo/deploy" "$T28/liz-whiteboard/src" "$T28/liz-whiteboard/node_modules/x"
   printf 'services: {}\n' >"$T28/repo/docker-compose.yml"
   printf '#!/bin/sh\n' >"$T28/repo/deploy/run.sh"
-  printf 'FROM scratch\n' >"$T28/sib/Dockerfile"
-  printf '*\n!src\n!package.json\n**/node_modules\n' >"$T28/sib/.dockerignore"
-  printf 'x\n' >"$T28/sib/src/a.ts"; printf '{}\n' >"$T28/sib/package.json"; printf 'x\n' >"$T28/sib/node_modules/x/i.js"
+  printf 'FROM scratch\n' >"$T28/liz-whiteboard/Dockerfile"
+  printf '*\n!src\n!package.json\n**/node_modules\n' >"$T28/liz-whiteboard/.dockerignore"
+  printf 'x\n' >"$T28/liz-whiteboard/src/a.ts"; printf '{}\n' >"$T28/liz-whiteboard/package.json"; printf 'x\n' >"$T28/liz-whiteboard/node_modules/x/i.js"
   printf 'MCP_CLIENT_SECRET=x\n' >"$T28/repo/.env"
   chmod -R go-w "$T28"
   REPO_DIR="$T28/repo"
-  T28_CFG="name: p
-services:
-  app:
-    build:
-      context: $T28/sib
-      dockerfile: Dockerfile
-  mcp:
-    build:
-      context: $T28/repo
-      dockerfile: Dockerfile
-    volumes:
-      - type: bind
-        source: $T28/repo/deploy/run.sh
-        target: /x
-"
+  T28_CFG='{"name":"p","services":{"app":{"build":{"context":"'"$T28"'/liz-whiteboard","dockerfile":"Dockerfile"}},"mcp":{"build":{"context":"'"$T28"'/repo","dockerfile":"Dockerfile"},"volumes":[{"type":"bind","source":"'"$T28"'/repo/deploy/run.sh","target":"/x"}]}}}'
 }
 t28_end() { rm -rf "$T28"; }
 # trust_phase1, then trust_phase2 with the canned config; the words it printed are in T28_OUT
@@ -2292,9 +2296,9 @@ if [ "$(id -u)" = 0 ]; then
   chown -R 4242 "$T28/repo"
   t28_ok "a repo and everything in it owned by one other user (a root run of a uid 1000 clone): accepted"
   chown -R 0 "$T28/repo"
-  chown 4243 "$T28/sib/src/a.ts"
-  t28_no "a file of the sibling build context owned by a third user is refused" "$T28/sib/src/a.ts is owned by uid 4243"
-  chown 0 "$T28/sib/src/a.ts"
+  chown 4243 "$T28/liz-whiteboard/src/a.ts"
+  t28_no "a file of the sibling build context owned by a third user is refused" "$T28/liz-whiteboard/src/a.ts is owned by uid 4243"
+  chown 0 "$T28/liz-whiteboard/src/a.ts"
 else
   echo "SKIP  files owned by other users (needs root to chown)"
 fi
@@ -2315,39 +2319,28 @@ t28_ok "a dangling link into a directory only the owner can write is accepted"
 printf 'services: {}\n' >"$T28/open/ov.yml"; rm -f "$T28/repo/docker-compose.override.yml"; ln -s "$T28/open/ov.yml" "$T28/repo/docker-compose.override.yml"
 t28_no "a link to a file in a directory anyone can write is refused (the target is judged too)" "$T28/open"
 rm -f "$T28/repo/docker-compose.override.yml" "$T28/open/ov.yml"
-printf 'COMPOSE_FILE=docker-compose.yml:%s\n' "$T28/open/x.yml" >"$T28/repo/.env"; printf 'services: {}\n' >"$T28/open/x.yml"
-t28_no "a COMPOSE_FILE entry of .env outside the repository is judged too" "$T28/open"
-printf 'MCP_CLIENT_SECRET=x\n' >"$T28/repo/.env"; rm -f "$T28/open/x.yml"
-printf 'include:\n  - path: ../inc/more.yml\nservices: {}\n' >"$T28/repo/docker-compose.yml"
-mkdir "$T28/inc"; printf 'services: {}\n' >"$T28/inc/more.yml"; chmod 666 "$T28/inc/more.yml"
-t28_no "an include: target is judged" "$T28/inc/more.yml can be written by any user"
-chmod 644 "$T28/inc/more.yml"
-printf 'services:\n  a:\n    extends:\n      file: ${HOME}/x.yml\n' >"$T28/repo/docker-compose.yml"
-t28_no "a path with a variable in it cannot be judged, so it is refused" "names a file with a variable in its path"
-printf 'services: {}\n' >"$T28/repo/docker-compose.yml"
-t28_ok "back to a plain compose file: accepted"
 
 echo "== R28-S7: the build contexts, this repository's and the sibling's, are judged inside"
-printf 'x\n' >"$T28/sib/src/b.ts"; chmod 666 "$T28/sib/src/b.ts"
-t28_no "a writable file inside an allowed directory of the sibling build context is refused" "$T28/sib/src/b.ts can be written by any user"
-rm -f "$T28/sib/src/b.ts"
-chmod 666 "$T28/sib/node_modules/x/i.js"; printf 'junk\n' >"$T28/sib/notes.txt"; chmod 666 "$T28/sib/notes.txt"
+printf 'x\n' >"$T28/liz-whiteboard/src/b.ts"; chmod 666 "$T28/liz-whiteboard/src/b.ts"
+t28_no "a writable file inside an allowed directory of the sibling build context is refused" "$T28/liz-whiteboard/src/b.ts can be written by any user"
+rm -f "$T28/liz-whiteboard/src/b.ts"
+chmod 666 "$T28/liz-whiteboard/node_modules/x/i.js"; printf 'junk\n' >"$T28/liz-whiteboard/notes.txt"; chmod 666 "$T28/liz-whiteboard/notes.txt"
 t28_ok "files the .dockerignore keeps out of the image (node_modules, a file the allow-list does not name) are not build inputs"
-chmod 644 "$T28/sib/node_modules/x/i.js"
-chmod 666 "$T28/sib/Dockerfile"
-t28_no "the Dockerfile is judged whatever the .dockerignore says" "$T28/sib/Dockerfile can be written by any user"
-chmod 644 "$T28/sib/Dockerfile"
-chmod 666 "$T28/sib/.dockerignore"
-t28_no "so is the .dockerignore itself (it decides what is judged)" "$T28/sib/.dockerignore can be written by any user"
-chmod 644 "$T28/sib/.dockerignore"
-printf '*\n!src\n!*.json\n' >"$T28/sib/.dockerignore"; chmod 666 "$T28/sib/node_modules/x/i.js"
-t28_no "a .dockerignore this check does not read in a plain way is the whole tree (nothing is skipped on a guess)" "$T28/sib/node_modules/x/i.js can be written by any user"
-chmod 644 "$T28/sib/node_modules/x/i.js"
-rm -f "$T28/sib/notes.txt"; printf 'node_modules\nsrc/gen\n*.md\n' >"$T28/sib/.dockerignore"; chmod 666 "$T28/sib/node_modules/x/i.js"; mkdir -p "$T28/sib/src/gen"; printf x >"$T28/sib/src/gen/g.ts"; chmod 666 "$T28/sib/src/gen/g.ts"
+chmod 644 "$T28/liz-whiteboard/node_modules/x/i.js"
+chmod 666 "$T28/liz-whiteboard/Dockerfile"
+t28_no "the Dockerfile is judged whatever the .dockerignore says" "$T28/liz-whiteboard/Dockerfile can be written by any user"
+chmod 644 "$T28/liz-whiteboard/Dockerfile"
+chmod 666 "$T28/liz-whiteboard/.dockerignore"
+t28_no "so is the .dockerignore itself (it decides what is judged)" "$T28/liz-whiteboard/.dockerignore can be written by any user"
+chmod 644 "$T28/liz-whiteboard/.dockerignore"
+printf '*\n!src\n!*.json\n' >"$T28/liz-whiteboard/.dockerignore"; chmod 666 "$T28/liz-whiteboard/node_modules/x/i.js"
+t28_no "a .dockerignore this check does not read in a plain way is the whole tree (nothing is skipped on a guess)" "$T28/liz-whiteboard/node_modules/x/i.js can be written by any user"
+chmod 644 "$T28/liz-whiteboard/node_modules/x/i.js"
+rm -f "$T28/liz-whiteboard/notes.txt"; printf 'node_modules\nsrc/gen\n*.md\n' >"$T28/liz-whiteboard/.dockerignore"; chmod 666 "$T28/liz-whiteboard/node_modules/x/i.js"; mkdir -p "$T28/liz-whiteboard/src/gen"; printf x >"$T28/liz-whiteboard/src/gen/g.ts"; chmod 666 "$T28/liz-whiteboard/src/gen/g.ts"
 t28_ok "a .dockerignore with plain names only: those names are left out"
-chmod 666 "$T28/sib/src/a.ts"
-t28_no "and what it does not name is judged" "$T28/sib/src/a.ts can be written by any user"
-chmod 644 "$T28/sib/src/a.ts"; chmod 644 "$T28/sib/node_modules/x/i.js"; rm -rf "$T28/sib/src/gen"; rm -f "$T28/sib/notes.txt"
+chmod 666 "$T28/liz-whiteboard/src/a.ts"
+t28_no "and what it does not name is judged" "$T28/liz-whiteboard/src/a.ts can be written by any user"
+chmod 644 "$T28/liz-whiteboard/src/a.ts"; chmod 644 "$T28/liz-whiteboard/node_modules/x/i.js"; rm -rf "$T28/liz-whiteboard/src/gen"; rm -f "$T28/liz-whiteboard/notes.txt"
 printf 'x\n' >"$T28/repo/Dockerfile"; chmod 666 "$T28/repo/Dockerfile"
 t28_no "this repository's own Dockerfile (an image that gets the client secret) is judged" "$T28/repo/Dockerfile can be written by any user"
 chmod 644 "$T28/repo/Dockerfile"
@@ -2357,14 +2350,14 @@ chmod 644 "$T28/repo/cmd/main.go"
 chmod 666 "$T28/repo/deploy/run.sh"
 t28_no "run.sh itself is judged" "$T28/repo/deploy/run.sh can be written by any user"
 chmod 755 "$T28/repo/deploy/run.sh"
-ln -s "$T28/open" "$T28/sib/src/out"
+ln -s "$T28/open" "$T28/liz-whiteboard/src/out"
 t28_no "a link inside a build context that leads into a directory anyone can write is followed and refused" "$T28/open can be written by any user"
-rm -f "$T28/sib/src/out"
-rm -f "$T28/sib/notes.txt"; printf 'x\n' >"$T28/sib/a b.txt"; printf '*\n!src\n!package.json\n' >"$T28/sib/.dockerignore"
+rm -f "$T28/liz-whiteboard/src/out"
+rm -f "$T28/liz-whiteboard/notes.txt"; printf 'x\n' >"$T28/liz-whiteboard/a b.txt"; printf '*\n!src\n!package.json\n' >"$T28/liz-whiteboard/.dockerignore"
 t28_ok "back to the allow-list, and a name with a space: accepted"
-printf 'x\n' >"$T28/sib/src/$(printf 'new\nline')"
-t28_no "a name with a line break cannot be judged line by line: refused" "$T28/sib/src/new"
-rm -f "$T28/sib/src/new"*
+printf 'x\n' >"$T28/liz-whiteboard/src/$(printf 'new\nline')"
+t28_no "a name with a line break cannot be judged line by line: refused" "$T28/liz-whiteboard/src/new"
+rm -f "$T28/liz-whiteboard/src/new"*
 t28_ok "removed: accepted"
 t28_end
 
@@ -2380,9 +2373,9 @@ if t28_acl "$T28/repo" 7; then
   t28_acl "$T28/repo/docker-compose.yml" 6
   t28_no "an ACL on a compose file is refused" "docker-compose.yml has an ACL"
   t28_noacl "$T28/repo/docker-compose.yml"
-  t28_acl "$T28/sib/src" 7
-  t28_no "an ACL inside the sibling build context is refused" "$T28/sib/src has an ACL"
-  t28_noacl "$T28/sib/src"
+  t28_acl "$T28/liz-whiteboard/src" 7
+  t28_no "an ACL inside the sibling build context is refused" "$T28/liz-whiteboard/src has an ACL"
+  t28_noacl "$T28/liz-whiteboard/src"
   T28_UID="$(path_owner_mode "$T28/repo" | awk '{print $1}')"; T28_GID="$(path_group "$T28/repo")"
   t28_getent "own:x:$T28_UID:$T28_GID:::" "own:x:$T28_GID:"
   t28_run_stub() { T28_OUT="$( { PATH="$T28/bin:$PATH"; t28_reset; trust_phase1 && trust_phase2 "$T28_CFG"; } 2>&1)"; T28_RC=$?; }
@@ -2492,36 +2485,134 @@ rm -f "$STUB_DIR/getent"
 
 echo "== R28: the paths a resolved compose config names"
 t28_new
-eq "context, dockerfile, additional context, env_file, bind source, secret file and volume device are read" "$(trust_config_paths 'name: p
-services:
-  app:
-    build:
-      additional_contexts:
-        other: /srv/other
-      context: /srv/app
-      dockerfile: Dockerfile.x
-    env_file:
-      - path: /srv/app.env
-        required: true
-    volumes:
-      - type: volume
-        source: appdata
-        target: /d
-      - type: bind
-        source: /srv/key.pem
-        target: /run/key
-  web:
-    image: x
-    volumes:
-      - /srv/short:/s:ro
-secrets:
-  s1:
-    file: /srv/secret.txt
-volumes:
-  att:
-    driver_opts:
-      device: /var/att
-' | tr '\n' ',')" "acontext /srv/other,context /srv/app,dockerfile Dockerfile.x,envfile /srv/app.env,bind /srv/key.pem,bind /srv/short,file /srv/secret.txt,device /var/att,"
+eq "context, dockerfile, additional context, env_file, bind source, secret file and volume device are read" "$(trust_config_lines '{"name":"p","services":{"app":{"build":{"context":"'"$T28"'/repo/deploy","dockerfile":"Dockerfile.x","additional_contexts":{"other":"'"$T28"'/liz-whiteboard"}},"env_file":[{"path":"'"$T28"'/repo/a.env","required":true},"'"$T28"'/repo/b.env"],"volumes":[{"type":"volume","source":"appdata","target":"/d"},{"type":"bind","source":"'"$T28"'/repo/key.pem","target":"/run/key"}]}},"secrets":{"s1":{"file":"'"$T28"'/repo/secret.txt"}},"volumes":{"att":{"driver_opts":{"device":"'"$T28"'/repo/deploy/attachments"}}}}' | sed "s|$T28|T|g" | tr '\t\n' ' ,')" "context T/repo/deploy Dockerfile.x,acontext T/liz-whiteboard,envfile T/repo/a.env,envfile T/repo/b.env,bind T/repo/key.pem,file T/repo/secret.txt,device T/repo/deploy/attachments,"
+t28_end
+
+echo "== R29: the resolved config is gated; what a planted include or override can ask for is refused [R29-S3]"
+t28_new
+mkdir "$T28/outside"; ln -s "$T28/outside" "$T28/repo/lnk"
+t28_svc() { # <service fields, @R@ = the repo, @S@ = the sibling, @O@ = a directory outside both>
+  local f="$1"
+  f="${f//@R@/$T28/repo}"; f="${f//@S@/$T28/liz-whiteboard}"; f="${f//@O@/$T28/outside}"
+  T28_CFG='{"name":"p","services":{"s":{'"$f"'}}}'
+}
+t28_svc '"image":"x","volumes":[{"type":"bind","source":"@R@/deploy/Caddyfile","target":"/c"}],"build":{"context":"@S@","dockerfile":"Dockerfile","additional_contexts":{"a":"service:app"}}'
+t28_ok "a clean config (a build in the sibling, a bind inside the repository, a service: context) is accepted"
+while IFS='|' read -r r29_frag r29_want; do
+  [ -n "$r29_frag" ] || continue
+  r29_want="${r29_want//@O@/$T28/outside}"
+  t28_svc "$r29_frag"
+  t28_no "the gate refuses: $r29_want" "service s sets $r29_want"
+done <<'LIST'
+"privileged":true|privileged
+"cap_add":["SYS_ADMIN"]|cap_add
+"devices":[{"source":"/dev/null","target":"/dev/x"}]|devices
+"device_cgroup_rules":["c 1:3 mr"]|device_cgroup_rules
+"gpus":[{"count":1}]|gpus
+"deploy":{"resources":{"reservations":{"devices":[{"capabilities":["gpu"]}]}}}|deploy.resources.reservations.devices
+"security_opt":["seccomp=unconfined"]|security_opt
+"userns_mode":"host"|userns_mode
+"cgroup_parent":"x"|cgroup_parent
+"provider":{"type":"x"}|provider
+"pid":"host"|pid
+"ipc":"host"|ipc
+"uts":"host"|uts
+"cgroup":"host"|cgroup
+"network_mode":"host"|network_mode: host
+"build":{"context":"@S@","privileged":true}|build.privileged
+"build":{"context":"@S@","network":"host"}|build.network: host
+"build":{"context":"@S@","ssh":["default"]}|build.ssh
+"build":{"context":"@S@","entitlements":["security.insecure"]}|build.entitlements
+"build":{"context":"@S@","cache_to":["type=local,dest=@R@/c"]}|build.cache_to
+"build":{"context":"@S@","cache_from":["type=local,src=@O@"]}|build.cache_from: type=local,src=@O@
+LIST
+t28_svc '"network_mode":"host"'
+ALLOW_LAN_PROXY=1 t28_ok "network_mode: host is accepted when ALLOW_LAN_PROXY=1 (the LAN gate's own opt-in)"
+for r29_ctx in 'https://example.test/x.git' 'git@example.test:a/b.git' 'github.com/a/b' 'docker-image://x' 'relative/dir'; do
+  t28_svc '"build":{"context":"'"$r29_ctx"'"}'
+  t28_no "a build context that is not a local folder is refused ($r29_ctx)" "build context $r29_ctx is not a local folder"
+done
+t28_svc '"build":{"context":"@S@","additional_contexts":{"a":"docker-image://alpine"}}'
+t28_no "an additional context that is an image or a URL is refused" "docker-image://alpine is not a local folder"
+t28_svc '"build":{"context":"@O@"}'
+t28_no "a build context outside the repository and the sibling is refused" "outside the folders this check judges"
+t28_svc '"build":{"context":"@S@","dockerfile":"../../outside/Dockerfile"}'
+t28_no "a Dockerfile that leaves the context is refused" "build dockerfile ../../outside/Dockerfile is outside"
+t28_svc '"volumes":[{"type":"bind","source":"@O@","target":"/o"}]'
+t28_no "a bind source outside the repository is refused" "bind $T28/outside is outside the folders this check judges"
+t28_svc '"volumes":[{"type":"bind","source":"@R@/lnk","target":"/o"}]'
+t28_no "a bind source inside the repository that is a link out of it is refused (judged by its physical path)" "bind $T28/repo/lnk is outside"
+t28_svc '"env_file":[{"path":"@O@/a.env","required":false}]'
+t28_no "an env_file outside the repository is refused" "envfile $T28/outside/a.env is outside"
+t28_svc '"volumes":[{"type":"bind","source":"@R@/a'$'\\t''b","target":"/o"}]'
+t28_no "a path with a tab is refused" "path contains a tab"
+T28_CFG='{"name":"p","services":{},"secrets":{"k":{"file":"'"$T28"'/outside/k"}}}'
+t28_no "a secret file outside the repository is refused" "file $T28/outside/k is outside"
+T28_CFG='{"name":"p","services":{},"volumes":{"v":{"driver_opts":{"device":"'"$T28"'/outside"}}}}'
+t28_no "a volume device outside the repository and the attachments directory is refused" "device $T28/outside is outside"
+T28_CFG='{"name":"p","services":{},"include":[{"path":"x.yml"}]}'
+t28_no "an include left in the resolved config is refused" "top-level include is not allowed"
+T28_CFG='not json'
+t28_no "text that is not JSON is refused, with no traceback" "invalid resolved compose config"
+T28_CFG='[]'
+t28_no "a JSON list instead of a mapping is refused, with no traceback" "invalid resolved compose config"
+T28_CFG='{"name":"p","services":{"s":{"image":"x","volumes":null,"deploy":null,"env_file":null}},"secrets":null,"volumes":{"v":null}}'
+t28_ok "null where compose may print one does not crash the gate"
+mkdir "$T28/nopy"; printf '#!/bin/sh\nexit 127\n' >"$T28/nopy/python3"; chmod +x "$T28/nopy/python3"
+t28_svc '"image":"x"'
+r29_got="$(PATH="$T28/nopy:$PATH" command -v python3)"
+eq "the python3 stub resolves first" "$r29_got" "$T28/nopy/python3"
+T28_OUT="$( { PATH="$T28/nopy:$PATH"; t28_reset; trust_phase1 && trust_phase2 "$T28_CFG"; } 2>&1)"; T28_RC=$?
+case "$T28_OUT" in *"reads the resolved compose config with python3"*) T28_W=names ;; *) T28_W="[$T28_OUT]" ;; esac
+eq "a host whose python3 cannot read JSON refuses (the gate fails closed)" "$T28_RC:$T28_W" "1:names"
+t28_end
+
+echo "== R29-S4: a path that does not exist yet is judged by the directory it would be made in"
+t28_new
+mkdir "$T28/repo/open" "$T28/repo/shut"; chmod 777 "$T28/repo/open"; chmod 755 "$T28/repo/shut"
+t28_svc '"env_file":[{"path":"@R@/open/missing.env","required":false}]'
+t28_no "an optional env_file in a directory anyone can write is refused" "$T28/repo/open can be written by any user"
+t28_svc '"volumes":[{"type":"bind","source":"@R@/open/nosuch","target":"/o"}]'
+t28_no "so is a bind source that does not exist there" "$T28/repo/open can be written by any user"
+t28_svc '"env_file":[{"path":"@R@/shut/missing.env","required":false}]'
+t28_ok "the same in a directory only the owner can write is accepted"
+t28_svc '"volumes":[{"type":"bind","source":"@R@/shut/nosuch","target":"/o"}]'
+t28_ok "and a bind source that does not exist there is accepted"
+t28_svc '"image":"x"'
+chmod 1777 "$T28/repo/open"
+t28_svc '"env_file":[{"path":"@R@/open/missing.env","required":false}]'
+t28_no "a sticky bit does not help: anyone can still create the file" "$T28/repo/open can be written by any user (mode 1777)"
+mv "$T28/liz-whiteboard" "$T28/sib.keep"
+t28_svc '"build":{"context":"@S@","dockerfile":"Dockerfile"}'
+chmod 1777 "$T28"
+t28_no "a missing sibling build context under a 1777 parent is refused (anyone could create it before up)" "$T28 can be written by any user (mode 1777)"
+chmod 755 "$T28"
+t28_no "a missing build context is refused outright" "build context $T28/liz-whiteboard does not exist"
+mv "$T28/sib.keep" "$T28/liz-whiteboard"
+t28_end
+
+echo "== R29-S2: the attachments directory is judged: a link is refused and so is a writable directory above it"
+t28_new
+mkdir "$T28/real-att" "$T28/open" "$T28/shut" "$T28/sticky"; chmod 777 "$T28/open"; chmod 755 "$T28/shut"; chmod 1777 "$T28/sticky"
+ln -s "$T28/real-att" "$T28/att-link"
+t28_svc '"image":"x"'
+ATTACHMENTS_HOST_DIR="$T28/att-link" t28_no "an attachments directory that is a link is refused" "$T28/att-link is a link"
+mkdir "$T28/open/att"
+ATTACHMENTS_HOST_DIR="$T28/open/att" t28_no "one under a directory anyone can write is refused (nothing above it was judged before)" "$T28/open can be written by any user"
+mkdir "$T28/shut/att"
+ATTACHMENTS_HOST_DIR="$T28/shut/att" t28_ok "one under a directory only the owner can write is accepted"
+ATTACHMENTS_HOST_DIR="$T28/shut/new-att" t28_ok "one that does not exist yet, under such a directory, is accepted"
+ATTACHMENTS_HOST_DIR="$T28/sticky/new-att" t28_no "one that does not exist yet under a 1777 directory is refused (the directory it is made in is judged strictly)" "$T28/sticky can be written by any user (mode 1777)"
+ATTACHMENTS_HOST_DIR="rel/att" t28_no "a relative path is refused" "rel/att is not an absolute path"
+t28_svc '"volumes":[{"type":"bind","source":"'"$T28"'/shut/att/x","target":"/o"}]'
+ATTACHMENTS_HOST_DIR="$T28/shut/att" t28_ok "a bind source inside the attachments directory is judged like the directory (ancestors only)"
+t28_svc '"image":"x"'
+ln -s "$T28/shut" "$T28/shut-link"
+r29_got="$( { ATTACHMENTS_HOST_DIR="$T28/shut-link/att2"; trust_attachments_dir && echo "$ATTACHMENTS_HOST_DIR"; } 2>&1)"
+eq "trust_attachments_dir exports the physical path when a directory above the attachments directory is a link" "$r29_got" "$(cd -P "$T28/shut" && pwd -P)/att2"
+r29_got="$( { ATTACHMENTS_HOST_DIR="$T28/att-link"; trust_attachments_dir; echo "rc=$?"; } 2>&1)"
+case "$r29_got" in *"is a link"*"rc=1") r=refused ;; *) r="[$r29_got]" ;; esac
+eq "and refuses a link itself, before the config is resolved" "$r" refused
 t28_end
 
 echo "== R28-S5: run.sh judges its scripts before it sources one"
@@ -2574,6 +2665,84 @@ if t28_acl "$RUN_DIR/deploy" 7; then
 else
   echo "SKIP  an ACL on deploy/: this file system or host cannot set one"
 fi
+
+echo "== R29: run.sh resolves the config once with the real secret, gates the saved text, and the supervisor runs compose from the saved file [R29-S1 R29-S3 R29-S5 O1]"
+cp "$RUN_DIR/.env" "$RUN_ROOT/env.keep"
+: >"$RUN_DIR/.env"; chmod 600 "$RUN_DIR/.env"
+reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/config.calls" "$STUB_DIR/up.env" "$STUB_DIR/stop.args"
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 BUILDX_GIT_CHECK_DIRTY=1 2>&1)"; rc=$?
+eq "a first run (an .env with no secret) starts (exit $rc)" "$rc" 0
+eq "the config is resolved once" "$(wc -l <"$STUB_DIR/config.calls" | tr -d ' ')" 1
+case "$(cat "$STUB_DIR/config.calls")" in "env=unset dotenv=MCP_CLIENT_SECRET="?*) r=real-secret ;; *) r="[$(cat "$STUB_DIR/config.calls")]" ;; esac
+eq "with the real secret already in .env and no stand-in in the environment" "$r" real-secret
+case "$(cat "$STUB_UP_LOG")" in *"compose -f $RUN_DIR/deploy/.run/config.yml --project-directory $RUN_DIR -p p up --build --remove-orphans"*) r=saved-file ;; *) r="[$(cat "$STUB_UP_LOG")]" ;; esac
+eq "up runs from the saved config, in the checkout, with the project name" "$r" saved-file
+eq "buildx runs no git in the build contexts, whatever the caller exported" "$(cat "$STUB_DIR/up.env")" "git_info=0 dirty=unset"
+: >"$RUN_DIR/.env"; chmod 600 "$RUN_DIR/.env"; rm -f "$STUB_DIR/config.calls"
+out="$(run_sup STUB_MODE=loopback -- --stop 2>&1)"; rc=$?
+eq "--stop reads the config with the stand-in secret when .env has none (it provisions nothing)" "$(cut -d' ' -f1 "$STUB_DIR/config.calls")" "env=not-made-yet"
+eq "and makes no secret" "$(grep -c MCP_CLIENT_SECRET "$RUN_DIR/.env")" 0
+cp "$RUN_ROOT/env.keep" "$RUN_DIR/.env"; chmod 600 "$RUN_DIR/.env"
+
+for v in 0 false; do
+  : >"$STUB_UP_LOG"
+  out="$(run_sup STUB_MODE=loopback DOCKER_BUILDKIT=$v 2>&1)"; rc=$?
+  case "$out" in *"DOCKER_BUILDKIT=0 selects the classic builder"*) r=refused ;; *) r="[$out]" ;; esac
+  eq "DOCKER_BUILDKIT=$v is refused (exit $rc)" "$r$rc" refused1
+  eq "before compose up (DOCKER_BUILDKIT=$v)" "$(cat "$STUB_UP_LOG")" ""
+done
+printf 'DOCKER_BUILDKIT=0\n' >>"$RUN_DIR/.env"
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+case "$out" in *"DOCKER_BUILDKIT=0 selects the classic builder"*) r=refused ;; *) r="[$out]" ;; esac
+eq "DOCKER_BUILDKIT=0 in .env is refused too (exit $rc)" "$r$rc" refused1
+cp "$RUN_ROOT/env.keep" "$RUN_DIR/.env"; chmod 600 "$RUN_DIR/.env"
+reset_live; : >"$STUB_UP_LOG"
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 DOCKER_BUILDKIT=1 2>&1)"; rc=$?
+eq "DOCKER_BUILDKIT=1 runs (exit $rc)" "$rc" 0
+
+: >"$STUB_UP_LOG"
+out="$(run_sup STUB_MODE=jsonfail 2>&1)"; rc=$?
+case "$out" in *"json read failed"*) r=shows-compose-error ;; *) r="[$out]" ;; esac
+eq "a config that compose cannot print as JSON stops the run, with compose's error (exit $rc)" "$r$rc" shows-compose-error1
+eq "before compose up" "$(cat "$STUB_UP_LOG")" ""
+out="$(run_sup STUB_MODE=loopback STUB_APP_CTX="$RUN_ROOT" 2>&1)"; rc=$?
+case "$out" in *"build context $RUN_ROOT is outside the folders this check judges"*) r=refused ;; *) r="[$out]" ;; esac
+eq "a build context outside the checkout and the sibling is refused by the real run.sh (exit $rc)" "$r$rc" refused1
+eq "before compose up (outside context)" "$(cat "$STUB_UP_LOG")" ""
+
+printf 'victim\n' >"$STUB_DIR/victim"
+for tamper in CHMOD LINK; do
+  reset_live; : >"$STUB_UP_LOG"
+  out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 STUB_JSON_$tamper="$RUN_DIR/deploy/.run/config.yml" 2>&1)"; rc=$?
+  case "$out" in *"not owned by you or root with mode 600"*) r=refused ;; *) r="[$out]" ;; esac
+  eq "a saved config changed between the gate and up ($tamper) is refused by the supervisor" "$r" refused
+  eq "and compose up never runs ($tamper)" "$(cat "$STUB_UP_LOG")" ""
+done
+rm -f "$STUB_DIR/victim"
+
+mkdir -p "$STUB_DIR/slowpy"
+cat >"$STUB_DIR/slowpy/python3" <<'PY'
+#!/bin/sh
+case "$*" in *"os.listxattr"*) exit 0 ;; esac
+exec sleep 31337
+PY
+chmod +x "$STUB_DIR/slowpy/python3"
+if [ "$(PATH="$STUB_DIR/slowpy:$PATH" command -v python3)" = "$STUB_DIR/slowpy/python3" ]; then
+  reset_live; : >"$STUB_UP_LOG"
+  r29_t0="$(date +%s)"
+  out="$(run_sup STUB_MODE=loopback RUN_WALK_SECS=2 PATH="$STUB_DIR/slowpy:$STUB_DIR:$PATH" 2>&1)"; rc=$?
+  r29_t1="$(date +%s)"
+  case "$out" in *"did not finish within 2 seconds"*) r=names-bound ;; *) r="[$out]" ;; esac
+  eq "an ACL reader that never answers ends the run with the time it was given (exit $rc, non-zero)" "$r$([ "$rc" -ne 0 ] && echo nz)" names-boundnz
+  eq "within a few seconds of the limit" "$([ $((r29_t1 - r29_t0)) -le 15 ] && echo quick || echo "slow: $((r29_t1 - r29_t0)) s")" quick
+  eq "and nothing was started" "$(cat "$STUB_UP_LOG")" ""
+  eq "and the reader it was waiting on is gone" "$(pgrep -fc 'sleep 31337' || true)" 0
+  pkill -f 'sleep 31337' 2>/dev/null || true
+else
+  echo "FAIL  the slow python3 stub does not resolve"; FAILS=$((FAILS + 1))
+fi
+rm -rf "$STUB_DIR/slowpy" "$RUN_ROOT/env.keep"
+reset_live; rm -rf "$RUN_DIR/deploy/.run" # the next cases make the state directory themselves
 
 # A clone made by uid 1000 under umask 002 is 775 with a group of its own: it keeps working.
 cat >"$STUB_DIR/getent" <<'GETENT'
