@@ -15,9 +15,9 @@
 # the same edit; deploy/test-run-helpers.sh resolves the shipped file and runs it
 # through this gate, so a mismatch fails the test.
 #   SERVICES            the service names, and per service the setting names it may have
-#   service_*()         the value each setting may take (one function per setting kind)
+#   service_*(), check_service()  the value each setting may take
 #   ENV                 the environment variable names and the kind of value each may hold
-#   TOP_VOLUMES / top_networks()  the named volumes and networks
+#   top_volumes() / top_networks()  the named volumes and networks
 #
 # Parameters that legitimately vary come in as arguments or the environment:
 #   REPO, SIBLING   the checkout and the sibling liz-whiteboard (the build contexts)
@@ -50,15 +50,20 @@ BAD = []
 
 
 def bad(why):
-    # A refusal is printed to the terminal and the log: it never carries a secret.
+    # A refusal is printed to the terminal and the log: it carries no secret of 4 characters or more.
+    BAD.append(redact(why).replace("\t", "\\t").replace("\n", "\\n"))
+
+
+def redact(text):
     for secret in SECRETS.values():
         if isinstance(secret, str) and len(secret) >= 4:
-            why = why.replace(secret, "<secret>")
-    BAD.append(why.replace("\t", "\\t").replace("\n", "\\n"))
+            text = text.replace(secret, "<secret>").replace(json.dumps(secret)[1:-1], "<secret>")
+    return text
 
 
 def short(value):
-    text = json.dumps(value, sort_keys=True) if not isinstance(value, str) else value
+    # Redacted before it is cut, so a cut cannot leave the front of a secret.
+    text = redact(json.dumps(value, sort_keys=True) if not isinstance(value, str) else value)
     return text if len(text) <= 80 else text[:77] + "..."
 
 
@@ -94,8 +99,8 @@ def sequence(where, value):
 
 
 def only_keys(where, value, allowed, nulls_ok=False):
-    # A null setting is a setting too (`networks: {other: null}` joins a network), except where compose
-    # prints one for an unset value: command and entrypoint of a service.
+    # A null setting is a setting too (`networks: {other: null}` joins a network), except at a service,
+    # where compose prints a null for every setting that is unset (command, entrypoint, ...).
     for key, item in value.items():
         if key not in allowed and not (nulls_ok and item is None):
             bad("{} has the setting {}, which the allow-list does not name (deploy/trust-config.py)".format(where, key))

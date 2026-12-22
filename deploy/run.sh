@@ -8,7 +8,7 @@
 # a run whose terminal is gone. The supervisor, the state directory, the run lock
 # and the recovery of a killed supervisor: README, "The supervisor".
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." && cd -P .
 REPO_DIR="$(pwd -P)"
 # ---- BEGIN TRUST: judged before anything else is sourced, read as a secret or run ----
 # Who can write what this run reads. A root (or any) run sources deploy/*.sh, reads
@@ -731,7 +731,7 @@ trust_reason() { # <path>
   fi
 }
 # Ends the run when its judgement overruns <seconds>: started in the background by trust_judge.
-# It polls, so it ends at once when the run is gone (a TERM or Ctrl-C). The run is stopped first (a
+# It polls, so it ends within a second when the run is gone (a TERM or Ctrl-C). The run is stopped first (a
 # run left going would start the next find), its children are killed (their own children first),
 # then the run is told to end and resumed to act on it.
 trust_watchdog() { # <pid of the run> <seconds>

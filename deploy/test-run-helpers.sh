@@ -1612,7 +1612,8 @@ eq "and does not say the project was judged and stopped" "$r" honest
 alive=gone; proc_alive "$up_pid" && alive=alive
 eq "the orphaned up is still ended" "$alive" gone
 eq "and compose stopped nothing" "$(log_count '^STOPPED$')" 0
-chmod 600 "$STATE/config.yml"; run_stub -- bash deploy/run.sh --stop >/dev/null 2>&1; reset_live; : >"$STUB_UP_LOG"echo "-- the recovery signals only the up it recorded"
+chmod 600 "$STATE/config.yml"; run_stub -- bash deploy/run.sh --stop >/dev/null 2>&1; reset_live; : >"$STUB_UP_LOG"
+echo "-- the recovery signals only the up it recorded"
 sleep 1000 &
 stranger=$!
 reset_live; : >"$STUB_UP_LOG"
