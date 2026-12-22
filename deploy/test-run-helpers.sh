@@ -13,6 +13,8 @@ cd "$(dirname "$0")"
 . ./run-state.sh
 
 FAILS=0
+export STUB_FIXTURE="$PWD/test-fixtures/resolved-config.json" STUB_FIXTURE_SH="$PWD/test-fixtures/stub-config.sh"
+unset COMPOSE_PROJECT_NAME COMPOSE_FILE ALLOW_LAN_PROXY
 eq() { # <name> <got> <want>
   if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1: got [$2], want [$3]"; FAILS=$((FAILS + 1)); fi
 }
@@ -28,7 +30,7 @@ run_stub() { # [VAR=value ...] -- <command...>
   [ "${BASHPID:-$$}" != "$$" ] || { echo "run_stub must run in a subshell" >&2; return 2; }
   while [ "$#" -gt 0 ] && [ "$1" != -- ]; do assignments+=("$1"); shift; done
   shift
-  cd "$RUN_DIR" && exec env PATH="$STUB_DIR:$PATH" ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" STUB_APP_CTX="${RUN_ROOT:-/nonexistent}/liz-whiteboard" ${assignments[@]+"${assignments[@]}"} "$@"
+  cd "$RUN_DIR" && exec env PATH="$STUB_DIR:$PATH" COMPOSE_PROJECT_NAME=p ALLOW_EXEC_ATTACHMENTS=1 ATTACHMENTS_HOST_DIR="$RUN_DIR/att" STUB_APP_CTX="${RUN_ROOT:-/nonexistent}/liz-whiteboard" ${assignments[@]+"${assignments[@]}"} "$@"
 }
 
 # run.sh through run_stub, polling every second (the words before `--` are
@@ -459,7 +461,8 @@ case "$*" in
   "compose --profile * config --no-env-resolution")
     printf 'name: p\nservices:\n  proxy:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "8080"\n  lanproxy:\n    profiles:\n      - lan\n    ports:\n      - mode: ingress\n        host_ip: 0.0.0.0\n        target: 8080\n        published: "4877"\n'
     ;;
-  "compose -f - --project-directory "*" --profile * config --format json --no-env-resolution") printf '{"name":"p","services":{}}\n' ;;
+  "compose -f - --project-directory "*" config --format json") sh "$STUB_FIXTURE_SH" probe ;;
+  "compose -f - --project-directory "*" --profile * config --format json --no-env-resolution") sh "$STUB_FIXTURE_SH" ;;
   "compose -f "*" up"*) echo "UP-RAN" >>"$STUB_UP_LOG" ;;
 esac
 exit 0
@@ -481,7 +484,7 @@ make_run_dir() {
   mkdir -p "$RUN_DIR/deploy" "$RUN_ROOT/liz-whiteboard"
   printf 'stage_key_file() { :; }\n' >"$RUN_ROOT/liz-whiteboard/entrypoint.sh"
   cp "$PWD/../docker-compose.yml" "$RUN_DIR/docker-compose.yml"
-  cp "$PWD/run.sh" "$PWD/run-supervisor.sh" "$PWD/run-state.sh" "$PWD/stack-config.sh" "$PWD/edge-probe.sh" "$RUN_DIR/deploy/"
+  cp "$PWD/run.sh" "$PWD/run-supervisor.sh" "$PWD/run-state.sh" "$PWD/stack-config.sh" "$PWD/edge-probe.sh" "$PWD/trust-config.py" "$RUN_DIR/deploy/"
   printf '%s\n' '-----BEGIN PRIVATE KEY-----' 'dGVzdA==' '-----END PRIVATE KEY-----' >"$RUN_DIR/deploy/oauth-private.pem"
   (umask 077 && printf '%064d\n' 0 >"$RUN_DIR/deploy/oauth-refresh.key")
   printf 'MCP_CLIENT_SECRET=x\n' >"$RUN_DIR/.env"
@@ -602,13 +605,14 @@ case "$*" in
   "compose config")
     printf 'name: p\nservices:\n  web:\n    ports:\n      - mode: ingress\n        host_ip: 127.0.0.1\n        target: 8080\n        published: "4944"\n'
     ;;
-  # The gate's read of the saved config (stdin) as JSON: a service that builds from STUB_APP_CTX.
+  # The secrets probe of run.sh, and the gate's read of the saved config (stdin) as JSON: the shipped stack, built from STUB_APP_CTX.
+  "compose -f - --project-directory "*" config --format json") sh "$STUB_FIXTURE_SH" probe ;;
   "compose -f - --project-directory "*" --profile * config --format json --no-env-resolution")
     [ "$STUB_MODE" != jsonfail ] || { echo 'json read failed' >&2; exit 1; }
     # What a writer of the saved config could do between the gate and up: loosen its mode, or put a link in its place.
     [ -z "$STUB_JSON_CHMOD" ] || chmod 644 "$STUB_JSON_CHMOD"
     [ -z "$STUB_JSON_LINK" ] || { rm -f "$STUB_JSON_LINK"; ln -s "$D/victim" "$STUB_JSON_LINK"; }
-    printf '{"name":"p","services":{"app":{"build":{"context":"%s","dockerfile":"Dockerfile"}}}}\n' "$(printf '%s' "${STUB_APP_CTX:-/nonexistent}" | tr -d '"\047\r')"
+    sh "$STUB_FIXTURE_SH"
     ;;
   "compose -f "*" up"*)
     # An `up` that ignores SIGTERM ignores it from its first statement; the tests that use it
@@ -1591,7 +1595,24 @@ eq "and the orphaned up is ended" "$alive" gone
 eq "and the project stopped" "$(log_count '^STOPPED$')" 1
 case "$(cat "$STUB_DIR/stop.args")" in "compose -f "*"/config.yml --project-directory "*" -p p --profile * stop") r=saved-file ;; *) r="[$(cat "$STUB_DIR/stop.args" 2>&1)]" ;; esac
 eq "and the recovery stops it from the saved config" "$r" saved-file
-echo "-- the recovery signals only the up it recorded"
+echo "-- a killed supervisor whose saved config is not trusted: the recovery refuses, asks compose nothing and names the stop command [R30-O1]"
+reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid" "$STUB_DIR/stop.args"
+run_sup STUB_MODE=loopback STUB_UP_SECS=60 >"$STUB_DIR/sig.out" 2>&1 &
+sig_pid=$!
+wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1
+sup_pid="$(lock_sup_pid)"; up_pid="$(cat "$STUB_DIR/up.pid")"
+kill -KILL "$sig_pid" "$sup_pid"; wait "$sig_pid" 2>/dev/null
+chmod 644 "$STATE/config.yml"
+out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+case "$out" in *"not owned by you or root with mode 600"*"recovery refuses to judge or stop the project"*"docker compose -p p stop"*) r=refused ;; *) r="[$out]" ;; esac
+eq "--stop after the supervisor was killed, with a config.yml of mode 644: the recovery refuses and names the command with -p" "$r" refused
+eq "and exits non-zero (exit $rc)" "$([ "$rc" -ne 0 ] && echo nz)" nz
+case "$out" in *"judged and stopped"*) r="[said it stopped]" ;; *) r=honest ;; esac
+eq "and does not say the project was judged and stopped" "$r" honest
+alive=gone; proc_alive "$up_pid" && alive=alive
+eq "the orphaned up is still ended" "$alive" gone
+eq "and compose stopped nothing" "$(log_count '^STOPPED$')" 0
+chmod 600 "$STATE/config.yml"; run_stub -- bash deploy/run.sh --stop >/dev/null 2>&1; reset_live; : >"$STUB_UP_LOG"echo "-- the recovery signals only the up it recorded"
 sleep 1000 &
 stranger=$!
 reset_live; : >"$STUB_UP_LOG"
@@ -2192,6 +2213,10 @@ echo "== R28: everything a run reads is judged in one walk: owner, mode and ACL 
 # The check is in run.sh itself (it must run before anything is sourced): load its functions here.
 eval "$(sed -n '/^# ---- BEGIN TRUST/,/^# ---- END TRUST/p' ./run.sh)"
 TRUST_ACL_TOOL=""
+# The secrets are read from compose in production: the unit tests answer for it (R30 reads the real function).
+r30_save="$(declare -f trust_secrets_json)"
+TRUST_SECRETS_STUB='{"MCP_CLIENT_SECRET":"stubsecret","RESEND_API_KEY":"","TURNSTILE_SECRET_KEY":""}'
+trust_secrets_json() { printf '%s\n' "$TRUST_SECRETS_STUB"; }
 t28_reset() {
   TRUST_RUID="" TRUST_HUNG="" TRUST_OK_PAIRS=$'\n' TRUST_NO_PAIRS=$'\n' TRUST_PW_LIST="" TRUST_GR_LIST="" TRUST_PW_READ=0 TRUST_GR_READ=0
   TRUST_ANC_DONE=$'\n' TRUST_ENTRIES=$'\n' TRUST_TREES=$'\n' TRUST_PRUNE=$'\n' TRUST_PROBLEMS=""
@@ -2200,21 +2225,39 @@ t28_reset() {
 t28_new() {
   T28="$(mktemp -d)"
   chmod 755 "$T28"
-  mkdir -p "$T28/repo/deploy" "$T28/liz-whiteboard/src" "$T28/liz-whiteboard/node_modules/x"
+  mkdir -p "$T28/repo/deploy/renderer" "$T28/liz-whiteboard/src" "$T28/liz-whiteboard/node_modules/x" "$T28/outside"
   printf 'services: {}\n' >"$T28/repo/docker-compose.yml"
   printf '#!/bin/sh\n' >"$T28/repo/deploy/run.sh"
+  cp "$PWD/trust-config.py" "$T28/repo/deploy/trust-config.py"
+  printf 'FROM scratch\n' >"$T28/repo/deploy/renderer/Dockerfile"
+  : >"$T28/repo/deploy/Caddyfile"
   printf 'FROM scratch\n' >"$T28/liz-whiteboard/Dockerfile"
   printf '*\n!src\n!package.json\n**/node_modules\n' >"$T28/liz-whiteboard/.dockerignore"
   printf 'x\n' >"$T28/liz-whiteboard/src/a.ts"; printf '{}\n' >"$T28/liz-whiteboard/package.json"; printf 'x\n' >"$T28/liz-whiteboard/node_modules/x/i.js"
   printf 'MCP_CLIENT_SECRET=x\n' >"$T28/repo/.env"
   chmod -R go-w "$T28"
   REPO_DIR="$T28/repo"
-  T28_CFG='{"name":"p","services":{"app":{"build":{"context":"'"$T28"'/liz-whiteboard","dockerfile":"Dockerfile"}},"mcp":{"build":{"context":"'"$T28"'/repo","dockerfile":"Dockerfile"},"volumes":[{"type":"bind","source":"'"$T28"'/repo/deploy/run.sh","target":"/x"}]}}}'
+  T28_CFG="$(t28_fixture)"
+}
+# The shipped stack as compose resolves it (deploy/test-fixtures/resolved-config.json) for $T28; @ATT@ is filled in by t28_run.
+t28_fixture() {
+  sed -e "s|@REPO@|$T28/repo|g" -e "s|@SIB@|$T28/liz-whiteboard|g" -e "s|@SECRET@|stubsecret|g" "$STUB_FIXTURE"
+}
+# T28_CFG = the shipped stack changed by <python statements on c (the config) and s (c["services"])>;
+# @R@ is the repository, @S@ the sibling and @O@ a directory outside both.
+t28_mut() { # <python>
+  local m="$1"
+  m="${m//@R@/$T28/repo}"; m="${m//@S@/$T28/liz-whiteboard}"; m="${m//@O@/$T28/outside}"
+  T28_CFG="$(t28_fixture | python3 -I -c 'import json, sys
+c = json.load(sys.stdin)
+s = c["services"]
+exec(sys.argv[1])
+print(json.dumps(c))' "$m")"
 }
 t28_end() { rm -rf "$T28"; }
 # trust_phase1, then trust_phase2 with the canned config; the words it printed are in T28_OUT
 t28_run() {
-  T28_OUT="$( { t28_reset; trust_phase1 && trust_phase2 "$T28_CFG"; } 2>&1)"; T28_RC=$?
+  T28_OUT="$( { ATTACHMENTS_HOST_DIR="${ATTACHMENTS_HOST_DIR:-$T28/repo/deploy/attachments}"; t28_reset; trust_phase1 && trust_phase2 "${T28_CFG//@ATT@/$ATTACHMENTS_HOST_DIR}"; } 2>&1)"; T28_RC=$?
 }
 t28_ok() { t28_run; eq "$1" "$T28_RC:$T28_OUT" "0:"; }
 t28_no() { # <name> <words the refusal holds>
@@ -2278,7 +2321,7 @@ t28_ok "a sticky parent (like /tmp) cannot: accepted"
 chmod 755 "$T28"
 rm -rf "$T28/repo/deploy"; ln -s "$T28" "$T28/repo/deploy"
 t28_no "a deploy/ that is a link is refused" "is a link or not a directory"
-rm -f "$T28/repo/deploy"; mkdir "$T28/repo/deploy"; printf '#!/bin/sh\n' >"$T28/repo/deploy/run.sh"; chmod 755 "$T28/repo/deploy"
+rm -f "$T28/repo/deploy"; mkdir -p "$T28/repo/deploy/renderer"; printf '#!/bin/sh\n' >"$T28/repo/deploy/run.sh"; cp "$PWD/trust-config.py" "$T28/repo/deploy/trust-config.py"; printf 'FROM scratch\n' >"$T28/repo/deploy/renderer/Dockerfile"; : >"$T28/repo/deploy/Caddyfile"; chmod -R go-w "$T28/repo/deploy"; chmod 755 "$T28/repo/deploy"
 
 echo "== R28-S2: every judged file has an owner test, scripts included"
 printf '#!/bin/sh\n' >"$T28/repo/deploy/stack-config.sh"; chmod 666 "$T28/repo/deploy/stack-config.sh"
@@ -2378,7 +2421,7 @@ if t28_acl "$T28/repo" 7; then
   t28_noacl "$T28/liz-whiteboard/src"
   T28_UID="$(path_owner_mode "$T28/repo" | awk '{print $1}')"; T28_GID="$(path_group "$T28/repo")"
   t28_getent "own:x:$T28_UID:$T28_GID:::" "own:x:$T28_GID:"
-  t28_run_stub() { T28_OUT="$( { PATH="$T28/bin:$PATH"; t28_reset; trust_phase1 && trust_phase2 "$T28_CFG"; } 2>&1)"; T28_RC=$?; }
+  t28_run_stub() { T28_OUT="$( { PATH="$T28/bin:$PATH"; ATTACHMENTS_HOST_DIR="${ATTACHMENTS_HOST_DIR:-$T28/repo/deploy/attachments}"; t28_reset; trust_phase1 && trust_phase2 "${T28_CFG//@ATT@/$ATTACHMENTS_HOST_DIR}"; } 2>&1)"; T28_RC=$?; }
   t28_acl "$T28" 7
   t28_run_stub; case "$T28_OUT" in *"$T28 has an ACL that gives another user write access"*) T28_W=names ;; *) T28_W="[$T28_OUT]" ;; esac
   eq "an ACL that gives write on a directory above (no sticky bit) is refused" "$T28_RC:$T28_W" "1:names"
@@ -2426,7 +2469,7 @@ chmod 775 "$T28/repo" "$T28/repo/deploy"
 t28_getent "own:x:$T28_UID:$T28_GID:::
 other:x:4242:4243:::" "own:x:$T28_GID:"
 export PATH_SAVE="$PATH"
-t28_run_stub() { T28_OUT="$( { PATH="$T28/bin:$PATH"; t28_reset; trust_phase1 && trust_phase2 "$T28_CFG"; } 2>&1)"; T28_RC=$?; }
+t28_run_stub() { T28_OUT="$( { PATH="$T28/bin:$PATH"; ATTACHMENTS_HOST_DIR="${ATTACHMENTS_HOST_DIR:-$T28/repo/deploy/attachments}"; t28_reset; trust_phase1 && trust_phase2 "${T28_CFG//@ATT@/$ATTACHMENTS_HOST_DIR}"; } 2>&1)"; T28_RC=$?; }
 t28_ok_stub() { t28_run_stub; eq "$1" "$T28_RC:$T28_OUT" "0:"; }
 t28_no_stub() { t28_run_stub; case "$T28_OUT" in *"$2"*) T28_W=names ;; *) T28_W="[$T28_OUT]" ;; esac; eq "$1" "$T28_RC:$T28_W" "1:names"; }
 t28_ok_stub "a group-writable checkout whose group is the owner's own, with no one else in it: accepted (the umask-002 clone)"
@@ -2483,107 +2526,230 @@ unset PATH_SAVE
 t28_end
 rm -f "$STUB_DIR/getent"
 
-echo "== R28: the paths a resolved compose config names"
+echo "== R30: the content gate is an allow-list over the resolved config: the shipped stack passes, everything else refuses [R30-S1 R30-S2 R30-S3 R30-S4 R30-S5 R30-S6]"
 t28_new
-eq "context, dockerfile, additional context, env_file, bind source, secret file and volume device are read" "$(trust_config_lines '{"name":"p","services":{"app":{"build":{"context":"'"$T28"'/repo/deploy","dockerfile":"Dockerfile.x","additional_contexts":{"other":"'"$T28"'/liz-whiteboard"}},"env_file":[{"path":"'"$T28"'/repo/a.env","required":true},"'"$T28"'/repo/b.env"],"volumes":[{"type":"volume","source":"appdata","target":"/d"},{"type":"bind","source":"'"$T28"'/repo/key.pem","target":"/run/key"}]}},"secrets":{"s1":{"file":"'"$T28"'/repo/secret.txt"}},"volumes":{"att":{"driver_opts":{"device":"'"$T28"'/repo/deploy/attachments"}}}}' | sed "s|$T28|T|g" | tr '\t\n' ' ,')" "context T/repo/deploy Dockerfile.x,acontext T/liz-whiteboard,envfile T/repo/a.env,envfile T/repo/b.env,bind T/repo/key.pem,file T/repo/secret.txt,device T/repo/deploy/attachments,"
-t28_end
-
-echo "== R29: the resolved config is gated; what a planted include or override can ask for is refused [R29-S3]"
-t28_new
-mkdir "$T28/outside"; ln -s "$T28/outside" "$T28/repo/lnk"
-t28_svc() { # <service fields, @R@ = the repo, @S@ = the sibling, @O@ = a directory outside both>
-  local f="$1"
-  f="${f//@R@/$T28/repo}"; f="${f//@S@/$T28/liz-whiteboard}"; f="${f//@O@/$T28/outside}"
-  T28_CFG='{"name":"p","services":{"s":{'"$f"'}}}'
-}
-t28_svc '"image":"x","volumes":[{"type":"bind","source":"@R@/deploy/Caddyfile","target":"/c"}],"build":{"context":"@S@","dockerfile":"Dockerfile","additional_contexts":{"a":"service:app"}}'
-t28_ok "a clean config (a build in the sibling, a bind inside the repository, a service: context) is accepted"
-while IFS='|' read -r r29_frag r29_want; do
-  [ -n "$r29_frag" ] || continue
-  r29_want="${r29_want//@O@/$T28/outside}"
-  t28_svc "$r29_frag"
-  t28_no "the gate refuses: $r29_want" "service s sets $r29_want"
+eq "the shipped config yields the paths the walk judges: three builds, the key files and the Caddyfile, the attachments directory" "$(ATTACHMENTS_HOST_DIR="$T28/repo/deploy/attachments" trust_config_lines "${T28_CFG//@ATT@/$T28/repo/deploy/attachments}" | sed "s|$T28|T|g" | tr '\t\n' ' ,')" "context T/liz-whiteboard Dockerfile,bind T/repo/deploy/oauth-private.pem,bind T/repo/deploy/oauth-refresh.key,context T/repo Dockerfile,bind T/repo/deploy/Caddyfile,context T/repo/deploy/renderer Dockerfile,device T/repo/deploy/attachments,"
+t28_ok "the shipped stack, resolved by compose (deploy/test-fixtures/resolved-config.json), is accepted"
+# Each line: python on the shipped config c (s = c["services"]) | words the refusal holds. @R@ = the repo, @S@ = the sibling, @O@ = a directory outside both.
+while IFS='|' read -r r30_mut r30_want; do
+  [ -n "$r30_mut" ] || continue
+  t28_mut "$r30_mut"
+  r30_want="${r30_want//@O@/$T28/outside}"; r30_want="${r30_want//@R@/$T28/repo}"; r30_want="${r30_want//@S@/$T28/liz-whiteboard}"
+  t28_no "refused: $r30_mut" "$r30_want"
 done <<'LIST'
-"privileged":true|privileged
-"cap_add":["SYS_ADMIN"]|cap_add
-"devices":[{"source":"/dev/null","target":"/dev/x"}]|devices
-"device_cgroup_rules":["c 1:3 mr"]|device_cgroup_rules
-"gpus":[{"count":1}]|gpus
-"deploy":{"resources":{"reservations":{"devices":[{"capabilities":["gpu"]}]}}}|deploy.resources.reservations.devices
-"security_opt":["seccomp=unconfined"]|security_opt
-"userns_mode":"host"|userns_mode
-"cgroup_parent":"x"|cgroup_parent
-"provider":{"type":"x"}|provider
-"pid":"host"|pid
-"ipc":"host"|ipc
-"uts":"host"|uts
-"cgroup":"host"|cgroup
-"network_mode":"host"|network_mode: host
-"build":{"context":"@S@","privileged":true}|build.privileged
-"build":{"context":"@S@","network":"host"}|build.network: host
-"build":{"context":"@S@","ssh":["default"]}|build.ssh
-"build":{"context":"@S@","entitlements":["security.insecure"]}|build.entitlements
-"build":{"context":"@S@","cache_to":["type=local,dest=@R@/c"]}|build.cache_to
-"build":{"context":"@S@","cache_from":["type=local,src=@O@"]}|build.cache_from: type=local,src=@O@
+s["app"]["volumes_from"]=["container:victim"]|services.app has the setting volumes_from
+s["leech"]={"image":"alpine","volumes_from":["container:victim"]}|service leech is not one of the shipped services
+s["app"]["post_start"]=[{"command":["sh","-c","id"],"privileged":True}]|services.app has the setting post_start
+s["mcp"]["pre_stop"]=[{"command":["sh","-c","id"]}]|services.mcp has the setting pre_stop
+c["volumes"]["appattachments"]["driver_opts"]={"type":"none","o":"rbind,ro","device":"../../../../etc"}|volumes.appattachments.driver_opts is
+c["volumes"]["appattachments"]["driver_opts"]={"type":"overlay","device":"overlay","o":"lowerdir=/etc"}|volumes.appattachments.driver_opts is
+c["volumes"]["appattachments"]["driver_opts"]["device"]="@O@"|volumes.appattachments.driver_opts is
+c["volumes"]["appattachments"]["driver_opts"]["o"]="rbind"|volumes.appattachments.driver_opts is
+c["volumes"]["appattachments"]["driver"]="nfs"|volumes.appattachments.driver is nfs
+c["volumes"]["appdata"]["driver_opts"]={"type":"none","o":"bind","device":"@O@"}|volumes.appdata has the setting driver_opts
+c["volumes"]["appdata"]["external"]=True|volumes.appdata has the setting external
+c["volumes"]["extra"]={}|volumes has the setting extra
+c["volumes"]["appdata"]["name"]="other_appdata"|volumes.appdata.name is other_appdata
+s["mcp"]["volumes"].append({"type":"bind","source":"@R@/deploy","target":"/d"})|services.mcp.volumes[1] is
+s["mcp"]["volumes"].append({"type":"bind","source":"@R@","target":"/d","read_only":True})|services.mcp.volumes[1] is
+s["app"]["volumes"][2]["read_only"]=False|services.app.volumes[2] is
+s["app"]["volumes"][2]["source"]="@R@/deploy/run.sh"|services.app.volumes[2] is
+s["mcp"]["volumes"].append(dict(s["app"]["volumes"][2]))|services.mcp.volumes[1] is
+s["proxy"]["volumes"].append({"type":"bind","source":"/var/run/docker.sock","target":"/s"})|services.proxy.volumes[1] is
+s["renderer"]["environment"]={"X":"stubsecret"}|services.renderer has the setting environment
+s["leech"]={"image":"x","environment":{"X":"stubsecret"}}|service leech is not one of the shipped services
+s["proxy"]["environment"]["CADDY_LOG_LEVEL"]="stubsecret"|the value of MCP_CLIENT_SECRET appears in services.proxy.environment.CADDY_LOG_LEVEL
+s["app"]["environment"]["APP_BASE_URL"]="http://stubsecret.example.test"|the value of MCP_CLIENT_SECRET appears in services.app.environment.APP_BASE_URL
+s["app"]["environment"]["RESEND_API_KEY"]="stubsecret"|services.app.environment.RESEND_API_KEY is not the value compose resolves
+s["app"]["environment"]["MCP_CLIENT_SECRET"]="other"|services.app.environment.MCP_CLIENT_SECRET is not the value compose resolves
+s["app"]["environment"]["EVIL"]="1"|services.app.environment has the setting EVIL
+s["app"]["environment"]["OAUTH_ISSUER"]="http://h.example.test/path"|not an origin
+s["app"]["environment"]["COLLAB_RESOURCE_URI"]="http://other.example.test"|services.app.environment.COLLAB_RESOURCE_URI is
+s["mcp"]["environment"]["OAUTH_JWKS_URL"]="http://evil.example.test/jwks"|services.mcp.environment.OAUTH_JWKS_URL is
+s["proxy"]["image"]="evil:1"|services.proxy.image is evil:1
+s["proxy"]["command"]=["sh"]|services.proxy has the setting command
+s["app"]["entrypoint"]=["sh"]|services.app has the setting entrypoint
+s["app"]["pid"]="container:victim"|services.app has the setting pid
+s["app"]["ipc"]="container:victim"|services.app has the setting ipc
+s["app"]["network_mode"]="container:victim"|services.app has the setting network_mode
+s["app"]["network_mode"]="service:mcp"|services.app has the setting network_mode
+s["app"]["network_mode"]="host"|services.app has the setting network_mode
+s["app"]["pid"]="host"|services.app has the setting pid
+s["app"]["privileged"]=True|services.app has the setting privileged
+s["app"]["cap_add"]=["SYS_ADMIN"]|services.app has the setting cap_add
+s["app"]["devices"]=[{"source":"/dev/null","target":"/dev/x"}]|services.app has the setting devices
+s["app"]["security_opt"]=["seccomp=unconfined"]|services.app has the setting security_opt
+s["app"]["user"]="root"|services.app has the setting user
+s["app"]["labels"]={"a":"b"}|services.app has the setting labels
+s["app"]["env_file"]=["@O@/a.env"]|services.app has the setting env_file
+s["app"]["extra_hosts"]=["x:1.2.3.4"]|services.app has the setting extra_hosts
+s["app"]["x-note"]="x"|services.app has the setting x-note
+s["app"]["provider"]={"type":"x"}|services.app has the setting provider
+s["app"]["profiles"]=["x"]|services.app has the setting profiles
+s["app"]["deploy"]={"resources":{"reservations":{"devices":[{"capabilities":["gpu"]}]}}}|services.app has the setting deploy
+s["app"]["restart"]="always"|services.app.restart is always
+s["app"]["expose"]=["22"]|services.app.expose is
+s["app"]["tmpfs"]=["/x"]|services.app.tmpfs is
+del s["app"]["tmpfs"]|services.app.tmpfs is missing
+s["app"]["tmpfs"]=None|services.app.tmpfs is missing
+del s["mcp"]["environment"]["OAUTH_JWKS_URL"]|services.mcp.environment.OAUTH_JWKS_URL is missing
+del s["app"]["environment"]["OAUTH_ACCESS_TOKEN_TTL"]|services.app.environment.OAUTH_ACCESS_TOKEN_TTL is missing
+del s["app"]["environment"]["REQUIRE_NOEXEC_ATTACHMENTS"]|services.app.environment.REQUIRE_NOEXEC_ATTACHMENTS is missing
+s["mcp"]["depends_on"]={"app":{"condition":"service_started","required":True}}|services.mcp.depends_on is
+s["app"]["healthcheck"]["test"]=["CMD","sh"]|services.app.healthcheck.test is
+s["renderer"]["shm_size"]="64m"|services.renderer.shm_size is
+s["renderer"]["networks"]={"default":None,"other":None}|services.renderer.networks has the setting other
+s["app"]["networks"]["default"]["aliases"]=["app"]|services.app.networks.default is
+s["app"]["build"]["args"]={"X":"y"}|services.app.build has the setting args
+s["app"]["build"]["context"]="@O@"|services.app.build.context is @O@
+s["app"]["build"]["dockerfile"]="../../outside/Dockerfile"|services.app.build.dockerfile is
+s["app"]["build"]["additional_contexts"]={"a":"docker-image://alpine"}|services.app.build has the setting additional_contexts
+s["app"]["build"]["ssh"]=["default"]|services.app.build has the setting ssh
+s["app"]["build"]["privileged"]=True|services.app.build has the setting privileged
+s["app"]["build"]["cache_to"]=["type=local,dest=@R@/c"]|services.app.build has the setting cache_to
+s["mcp"]["build"]="https://example.test/x.git"|services.mcp.build.context is
+s["proxy"]["build"]={"context":"@S@"}|services.proxy has the setting build
+s["proxy"]["ports"][0]["target"]=22|services.proxy.ports[0].target is 22
+s["proxy"]["ports"][0]["host_ip"]="0.0.0.0"|services.proxy.ports[0].host_ip is 0.0.0.0
+s["proxy"]["ports"][0].pop("host_ip")|services.proxy.ports[0].host_ip is null
+s["proxy"]["ports"][0]["host_ip"]="192.168.1.5"|only a loopback address is allowed
+s["proxy"]["ports"][0]["published"]="http"|not a port number
+s["proxy"]["ports"].append({"mode":"ingress","host_ip":"127.0.0.1","target":8080,"published":"99","protocol":"udp"})|services.proxy.ports[1].protocol is udp
+s["proxy"]["ports"][0]["x"]=1|services.proxy.ports[0] has the setting x
+s["proxy"]["networks"]["default"]["ipv4_address"]="not-an-ip"|not an IPv4 address
+s["mcp"]["ports"]=[{"mode":"ingress","host_ip":"127.0.0.1","target":3011,"published":"3011","protocol":"tcp"}]|services.mcp has the setting ports
+c["networks"]["evil"]={"name":"evil","external":True}|networks has the setting evil
+c["networks"]["default"]["external"]=True|networks.default has the setting external
+c["networks"]["default"]["driver_opts"]={"com.docker.network.bridge.gateway_mode_ipv4":"routed"}|networks.default has the setting driver_opts
+c["networks"]["default"]["name"]="host"|networks.default.name is host
+c["networks"]["default"]["ipam"]["config"][0]["gateway"]="192.168.1.1"|gateway is outside its subnet
+c["x-evil"]={"a":1}|the config has the setting x-evil
+c["include"]=[{"path":"x.yml"}]|the config has the setting include
+c["models"]={"m":{"model":"x"}}|the config has the setting models
+c["secrets"]={"k":{"file":"@O@/k"}}|the config has the setting secrets
+c["configs"]={"k":{"file":"@O@/k"}}|the config has the setting configs
+c["name"]="other"|the project name is other
+del s["proxy"]|the shipped service proxy is missing
 LIST
-t28_svc '"network_mode":"host"'
-ALLOW_LAN_PROXY=1 t28_ok "network_mode: host is accepted when ALLOW_LAN_PROXY=1 (the LAN gate's own opt-in)"
-for r29_ctx in 'https://example.test/x.git' 'git@example.test:a/b.git' 'github.com/a/b' 'docker-image://x' 'relative/dir'; do
-  t28_svc '"build":{"context":"'"$r29_ctx"'"}'
-  t28_no "a build context that is not a local folder is refused ($r29_ctx)" "build context $r29_ctx is not a local folder"
-done
-t28_svc '"build":{"context":"@S@","additional_contexts":{"a":"docker-image://alpine"}}'
-t28_no "an additional context that is an image or a URL is refused" "docker-image://alpine is not a local folder"
-t28_svc '"build":{"context":"@O@"}'
-t28_no "a build context outside the repository and the sibling is refused" "outside the folders this check judges"
-t28_svc '"build":{"context":"@S@","dockerfile":"../../outside/Dockerfile"}'
-t28_no "a Dockerfile that leaves the context is refused" "build dockerfile ../../outside/Dockerfile is outside"
-t28_svc '"volumes":[{"type":"bind","source":"@O@","target":"/o"}]'
-t28_no "a bind source outside the repository is refused" "bind $T28/outside is outside the folders this check judges"
-t28_svc '"volumes":[{"type":"bind","source":"@R@/lnk","target":"/o"}]'
-t28_no "a bind source inside the repository that is a link out of it is refused (judged by its physical path)" "bind $T28/repo/lnk is outside"
-t28_svc '"env_file":[{"path":"@O@/a.env","required":false}]'
-t28_no "an env_file outside the repository is refused" "envfile $T28/outside/a.env is outside"
-t28_svc '"volumes":[{"type":"bind","source":"@R@/a'$'\\t''b","target":"/o"}]'
-t28_no "a path with a tab is refused" "path contains a tab"
-T28_CFG='{"name":"p","services":{},"secrets":{"k":{"file":"'"$T28"'/outside/k"}}}'
-t28_no "a secret file outside the repository is refused" "file $T28/outside/k is outside"
-T28_CFG='{"name":"p","services":{},"volumes":{"v":{"driver_opts":{"device":"'"$T28"'/outside"}}}}'
-t28_no "a volume device outside the repository and the attachments directory is refused" "device $T28/outside is outside"
-T28_CFG='{"name":"p","services":{},"include":[{"path":"x.yml"}]}'
-t28_no "an include left in the resolved config is refused" "top-level include is not allowed"
+t28_mut 'pass'
+t28_ok "a change that changes nothing is accepted (the mutation helper is not what refuses)"
+t28_mut 's["app"]["command"]=None; s["mcp"]["entrypoint"]=None; s["app"]["restart"]="unless-stopped"; s["app"]["expose"]=[3000]; s["proxy"]["ports"][0]["published"]=8080; s["renderer"]["shm_size"]=1073741824'
+t28_ok "null settings and numbers where compose may print text (or the reverse) are accepted"
+t28_mut 's["proxy"]["ports"][0]["published"]="4801"; s["proxy"]["ports"][0]["host_ip"]="::1"; s["proxy"]["networks"]["default"]["ipv4_address"]="10.93.0.254"; s["app"]["environment"]["TRUSTED_PROXY_IPS"]="10.93.0.254"; s["app"]["environment"]["STACK_GATEWAY"]="10.93.0.1"; c["networks"]["default"]["ipam"]["config"][0]={"subnet":"10.93.0.0/24","gateway":"10.93.0.1"}'
+t28_ok "another port, a loopback IPv6 address and another subnet are parameters: accepted"
+t28_mut 's["proxy"]["ports"][0]["host_ip"]="0.0.0.0"'
+ALLOW_LAN_PROXY=1 t28_ok "any host address is accepted when ALLOW_LAN_PROXY=1 (the LAN gate's own opt-in)"
+t28_mut 's["proxy"]["network_mode"]="host"; del s["proxy"]["networks"]'
+ALLOW_LAN_PROXY=1 t28_ok "network_mode: host is accepted when ALLOW_LAN_PROXY=1"
+t28_mut 's["proxy"]["network_mode"]="container:victim"; del s["proxy"]["networks"]'
+ALLOW_LAN_PROXY=1 t28_no "but a container: join is not, even then" "services.proxy.network_mode is container:victim"
+t28_mut 's["app"]["pid"]="host"'
+ALLOW_LAN_PROXY=1 t28_no "ALLOW_LAN_PROXY=1 lifts nothing but the published addresses and network_mode: host" "services.app has the setting pid"
+t28_mut 'c["name"]="other"'
+COMPOSE_PROJECT_NAME=other t28_no "the project name is the one pinned: a config that sets another is refused (its volumes are named after it)" "volumes.appdata.name is liz-whiteboard-stack_appdata, the stack ships other_appdata"
+t28_mut 'c["name"]="other"; c["networks"]["default"]["name"]="other_default"; c["volumes"]["appdata"]["name"]="other_appdata"; c["volumes"]["appattachments"]["name"]="other_appattachments"'
+COMPOSE_PROJECT_NAME=other t28_ok "COMPOSE_PROJECT_NAME pins another name: accepted when the config agrees"
 T28_CFG='not json'
 t28_no "text that is not JSON is refused, with no traceback" "invalid resolved compose config"
 T28_CFG='[]'
-t28_no "a JSON list instead of a mapping is refused, with no traceback" "invalid resolved compose config"
-T28_CFG='{"name":"p","services":{"s":{"image":"x","volumes":null,"deploy":null,"env_file":null}},"secrets":null,"volumes":{"v":null}}'
-t28_ok "null where compose may print one does not crash the gate"
+t28_no "a JSON list instead of a mapping is refused, with no traceback" "the config is not a mapping"
+t28_mut 'c["services"]=[]'
+t28_no "services that is a list is refused" "services is not a mapping"
+t28_mut 's["app"]["volumes"]="x"'
+t28_no "volumes that is text is refused" "services.app.volumes is not a list"
+t28_mut 's["app"]["volumes"][0]["source"]="@R@/a'$'\t''b"'
+t28_no "a path with a tab is refused (the fact lines are tab separated)" "services.app.volumes[0] is"
+trust_secrets_json() { return 1; }
+t28_mut 'pass'
+t28_no "a host where compose cannot read the secrets refuses (the gate fails closed)" "cannot read the secrets as compose resolves them"
+trust_secrets_json() { printf '%s\n' "$TRUST_SECRETS_STUB"; }
 mkdir "$T28/nopy"; printf '#!/bin/sh\nexit 127\n' >"$T28/nopy/python3"; chmod +x "$T28/nopy/python3"
-t28_svc '"image":"x"'
 r29_got="$(PATH="$T28/nopy:$PATH" command -v python3)"
 eq "the python3 stub resolves first" "$r29_got" "$T28/nopy/python3"
-T28_OUT="$( { PATH="$T28/nopy:$PATH"; t28_reset; trust_phase1 && trust_phase2 "$T28_CFG"; } 2>&1)"; T28_RC=$?
+# Pass 2 alone: with no python3 the ACL reader fails too, and a host without getfacl would refuse in pass 1 for that reason (R30-O4).
+T28_OUT="$( { PATH="$T28/nopy:$PATH"; ATTACHMENTS_HOST_DIR="$T28/repo/deploy/attachments"; t28_reset; TRUST_RUID="$(id -u)"; trust_phase2 "${T28_CFG//@ATT@/$ATTACHMENTS_HOST_DIR}"; } 2>&1)"; T28_RC=$?
 case "$T28_OUT" in *"reads the resolved compose config with python3"*) T28_W=names ;; *) T28_W="[$T28_OUT]" ;; esac
 eq "a host whose python3 cannot read JSON refuses (the gate fails closed)" "$T28_RC:$T28_W" "1:names"
+rm -f "$T28/repo/deploy/trust-config.py"
+t28_mut 'pass'
+t28_no "a checkout without deploy/trust-config.py refuses" "cannot read the resolved compose config with deploy/trust-config.py"
 t28_end
+
+echo "== R30: deploy/trust-config.py compiles (it is python, not a string inside bash)"
+eq "it parses" "$(python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read()); print("ok")' "$PWD/trust-config.py" 2>&1)" ok
+
+echo "== R30: the secrets are read as compose resolves them, in a run of their own"
+t28_new
+mkdir -p "$T28/bin"
+cat >"$T28/bin/docker" <<'DOCKER'
+#!/bin/sh
+case "$*" in
+  "compose -f - --project-directory "*" config --format json")
+    [ -z "$DOCKER_FAIL" ] || exit 1
+    printf '{"name":"x","services":{"s":{"image":"x","environment":{"MCP_CLIENT_SECRET":"%s","RESEND_API_KEY":"%s","TURNSTILE_SECRET_KEY":""}}}}\n' "${MCP_CLIENT_SECRET:-}" "${RESEND_API_KEY:-}"
+    ;;
+  *) exit 99 ;;
+esac
+DOCKER
+chmod +x "$T28/bin/docker"
+eval "$(printf '%s\n' "$r30_save" | sed '1s/trust_secrets_json/trust_secrets_json_real/')"
+r30_secrets() { ( PATH="$T28/bin:$PATH"; [ "$(command -v docker)" = "$T28/bin/docker" ] || { echo "stub-not-first"; exit 0; }; "$@" ) 2>&1; }
+rm -f "$T28/repo/.env"
+r30_got="$( cd "$T28/repo" && unset MCP_CLIENT_SECRET RESEND_API_KEY; r30_secrets trust_secrets_json_real )"
+eq "no secret in the shell or .env: the stand-in the stop uses" "$r30_got" '{"MCP_CLIENT_SECRET": "not-made-yet", "RESEND_API_KEY": "", "TURNSTILE_SECRET_KEY": ""}'
+r30_got="$( cd "$T28/repo" && MCP_CLIENT_SECRET=real-one RESEND_API_KEY=re_key; export MCP_CLIENT_SECRET RESEND_API_KEY; r30_secrets trust_secrets_json_real )"
+eq "the shell's values are what compose resolves" "$r30_got" '{"MCP_CLIENT_SECRET": "real-one", "RESEND_API_KEY": "re_key", "TURNSTILE_SECRET_KEY": ""}'
+r30_got="$( cd "$T28/repo" && unset MCP_CLIENT_SECRET; export DOCKER_FAIL=1; r30_secrets trust_secrets_json_real )"
+eq "a compose that fails gives nothing (the caller refuses)" "$r30_got" ""
+t28_end
+
+echo "== R30-O2/O3: the walk's watchdog ends with the run, and ends an overrunning run in the right order"
+r30_log="$(mktemp)"
+sleep 300 &
+r30_run=$!
+trust_watchdog "$r30_run" 30 >"$r30_log" 2>&1 &
+r30_dog=$!
+sleep 1
+kill "$r30_run"; wait "$r30_run" 2>/dev/null
+for ((r30_i = 0; r30_i < 30; r30_i++)); do kill -0 "$r30_dog" 2>/dev/null || break; sleep 0.2; done
+eq "when the run is gone (a TERM, Ctrl-C) the watchdog ends within a few seconds, and does not wait out its limit" "$(kill -0 "$r30_dog" 2>/dev/null && echo alive || echo gone)" gone
+eq "and says nothing" "$(cat "$r30_log")" ""
+kill "$r30_dog" 2>/dev/null; wait "$r30_dog" 2>/dev/null
+bash -c 'while :; do sleep 4711.31; done' &
+r30_run=$!
+: >"$r30_log"
+trust_watchdog "$r30_run" 2 >"$r30_log" 2>&1 &
+r30_dog=$!
+wait "$r30_run" 2>/dev/null; r30_rc=$?
+wait "$r30_dog" 2>/dev/null
+eq "a run that overruns is ended with TERM (exit 143)" "$r30_rc" 143
+eq "its child is gone and no new one was started after the run was stopped" "$(pgrep -fc 'sleep 4711.31' || true)" 0
+case "$(cat "$r30_log")" in *"did not finish within 2 seconds"*) r=says-why ;; *) r="[$(cat "$r30_log")]" ;; esac
+eq "and the refusal says why" "$r" says-why
+rm -f "$r30_log"
+echo "== R30: deploy/test-fixtures/resolved-config.json is what compose resolves from docker-compose.yml today, and the gate accepts it"
+if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+  r30_d="$(mktemp -d)"; mkdir -p "$r30_d/repo/deploy/renderer" "$r30_d/liz-whiteboard"
+  cp "$PWD/../docker-compose.yml" "$r30_d/repo/docker-compose.yml"
+  r30_att=/var/lib/liz-whiteboard-test-att
+  r30_yml="$(cd "$r30_d/repo" && env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME MCP_CLIENT_SECRET=stubsecret ATTACHMENTS_HOST_DIR="$r30_att" docker compose --profile '*' config --no-env-resolution 2>&1)"
+  r30_raw="$(printf '%s\n' "$r30_yml" | env -u COMPOSE_FILE docker compose -f - --project-directory "$r30_d/repo" --profile '*' config --format json --no-env-resolution 2>&1)"
+  r30_cmp="$(R30_RAW="$r30_raw" python3 -I -c '
+import json, os, sys
+raw = os.environ["R30_RAW"].replace(sys.argv[2] + "/repo", "@REPO@").replace(sys.argv[2] + "/liz-whiteboard", "@SIB@").replace(sys.argv[3], "@ATT@").replace("stubsecret", "@SECRET@")
+print("same" if json.loads(raw) == json.load(open(sys.argv[1])) else "differs")' "$STUB_FIXTURE" "$r30_d" "$r30_att" 2>&1)"
+  eq "the shipped docker-compose.yml resolves to the fixture (when it changes, regenerate the fixture and extend deploy/trust-config.py together)" "$r30_cmp" same
+  r30_gate="$(printf '%s\n' "$r30_raw" | TRUST_SECRETS='{"MCP_CLIENT_SECRET":"stubsecret"}' python3 -I "$PWD/trust-config.py" "$r30_d/repo" "$r30_d/liz-whiteboard" "$r30_att" 0 liz-whiteboard-stack 2>&1)"
+  case "$r30_gate" in *refuse*) r30_v="[$r30_gate]" ;; *) r30_v=accepted ;; esac
+  eq "and deploy/trust-config.py accepts what compose resolves today" "$r30_v" accepted
+  rm -rf "$r30_d"
+else
+  echo "SKIP  the fixture drift check: no docker compose here"
+fi
 
 echo "== R29-S4: a path that does not exist yet is judged by the directory it would be made in"
 t28_new
-mkdir "$T28/repo/open" "$T28/repo/shut"; chmod 777 "$T28/repo/open"; chmod 755 "$T28/repo/shut"
-t28_svc '"env_file":[{"path":"@R@/open/missing.env","required":false}]'
-t28_no "an optional env_file in a directory anyone can write is refused" "$T28/repo/open can be written by any user"
-t28_svc '"volumes":[{"type":"bind","source":"@R@/open/nosuch","target":"/o"}]'
-t28_no "so is a bind source that does not exist there" "$T28/repo/open can be written by any user"
-t28_svc '"env_file":[{"path":"@R@/shut/missing.env","required":false}]'
-t28_ok "the same in a directory only the owner can write is accepted"
-t28_svc '"volumes":[{"type":"bind","source":"@R@/shut/nosuch","target":"/o"}]'
-t28_ok "and a bind source that does not exist there is accepted"
-t28_svc '"image":"x"'
-chmod 1777 "$T28/repo/open"
-t28_svc '"env_file":[{"path":"@R@/open/missing.env","required":false}]'
-t28_no "a sticky bit does not help: anyone can still create the file" "$T28/repo/open can be written by any user (mode 1777)"
 mv "$T28/liz-whiteboard" "$T28/sib.keep"
-t28_svc '"build":{"context":"@S@","dockerfile":"Dockerfile"}'
 chmod 1777 "$T28"
 t28_no "a missing sibling build context under a 1777 parent is refused (anyone could create it before up)" "$T28 can be written by any user (mode 1777)"
 chmod 755 "$T28"
@@ -2595,7 +2761,6 @@ echo "== R29-S2: the attachments directory is judged: a link is refused and so i
 t28_new
 mkdir "$T28/real-att" "$T28/open" "$T28/shut" "$T28/sticky"; chmod 777 "$T28/open"; chmod 755 "$T28/shut"; chmod 1777 "$T28/sticky"
 ln -s "$T28/real-att" "$T28/att-link"
-t28_svc '"image":"x"'
 ATTACHMENTS_HOST_DIR="$T28/att-link" t28_no "an attachments directory that is a link is refused" "$T28/att-link is a link"
 mkdir "$T28/open/att"
 ATTACHMENTS_HOST_DIR="$T28/open/att" t28_no "one under a directory anyone can write is refused (nothing above it was judged before)" "$T28/open can be written by any user"
@@ -2604,9 +2769,11 @@ ATTACHMENTS_HOST_DIR="$T28/shut/att" t28_ok "one under a directory only the owne
 ATTACHMENTS_HOST_DIR="$T28/shut/new-att" t28_ok "one that does not exist yet, under such a directory, is accepted"
 ATTACHMENTS_HOST_DIR="$T28/sticky/new-att" t28_no "one that does not exist yet under a 1777 directory is refused (the directory it is made in is judged strictly)" "$T28/sticky can be written by any user (mode 1777)"
 ATTACHMENTS_HOST_DIR="rel/att" t28_no "a relative path is refused" "rel/att is not an absolute path"
-t28_svc '"volumes":[{"type":"bind","source":"'"$T28"'/shut/att/x","target":"/o"}]'
-ATTACHMENTS_HOST_DIR="$T28/shut/att" t28_ok "a bind source inside the attachments directory is judged like the directory (ancestors only)"
-t28_svc '"image":"x"'
+T28_CFG="$(t28_fixture | python3 -I -c 'import json, sys
+c = json.load(sys.stdin)
+c["volumes"]["appattachments"]["driver_opts"]["device"] = sys.argv[1]
+print(json.dumps(c))' "$T28/shut/att")"
+ATTACHMENTS_HOST_DIR="$T28/shut/att2" t28_no "a volume device that is not the attachments directory the run judged is refused" "volumes.appattachments.driver_opts is"
 ln -s "$T28/shut" "$T28/shut-link"
 r29_got="$( { ATTACHMENTS_HOST_DIR="$T28/shut-link/att2"; trust_attachments_dir && echo "$ATTACHMENTS_HOST_DIR"; } 2>&1)"
 eq "trust_attachments_dir exports the physical path when a directory above the attachments directory is a link" "$r29_got" "$(cd -P "$T28/shut" && pwd -P)/att2"
@@ -2705,14 +2872,21 @@ eq "--stop is not refused for DOCKER_BUILDKIT=0 (it builds nothing)" "$r" allowe
 
 : >"$STUB_UP_LOG"
 out="$(run_sup STUB_MODE=jsonfail 2>&1)"; rc=$?
-case "$out" in *"json read failed"*) r=shows-compose-error ;; *) r="[$out]" ;; esac
+case "$out" in *"json read failed"*"cannot read the saved config as JSON"*) r=shows-compose-error ;; *) r="[$out]" ;; esac
 eq "a config that compose cannot print as JSON stops the run, with compose's error (exit $rc)" "$r$rc" shows-compose-error1
 eq "before compose up" "$(cat "$STUB_UP_LOG")" ""
 out="$(run_sup STUB_MODE=loopback STUB_APP_CTX="$RUN_ROOT" 2>&1)"; rc=$?
-case "$out" in *"build context $RUN_ROOT is outside the folders this check judges"*) r=refused ;; *) r="[$out]" ;; esac
+case "$out" in *"services.app.build.context is $RUN_ROOT, the stack builds $RUN_ROOT/liz-whiteboard"*) r=refused ;; *) r="[$out]" ;; esac
 eq "a build context outside the checkout and the sibling is refused by the real run.sh (exit $rc)" "$r$rc" refused1
 eq "before compose up (outside context)" "$(cat "$STUB_UP_LOG")" ""
-
+for r30_case in 's["leech"]={"image":"x","volumes_from":["container:v"]}|service leech is not one of the shipped services' 's["app"]["post_start"]=[{"command":["id"],"privileged":True}]|services.app has the setting post_start' 'c["volumes"]["appattachments"]["driver_opts"]["device"]="../../../../etc"|volumes.appattachments.driver_opts is' 's["mcp"]["volumes"].append({"type":"bind","source":"/proc/self/cwd/deploy","target":"/d"})|services.mcp.volumes[1] is' 's["proxy"]["environment"]["CADDY_LOG_LEVEL"]="stubsecret"|the value of MCP_CLIENT_SECRET appears in services.proxy.environment.CADDY_LOG_LEVEL' 's["app"]["pid"]="container:v"|services.app has the setting pid'; do
+  : >"$STUB_UP_LOG"
+  out="$(run_sup STUB_MODE=loopback STUB_MUTATE="${r30_case%%|*}" 2>&1)"; rc=$?
+  case "$out" in *"the compose config holds settings the allow-list does not name"*"${r30_case#*|}"*"deploy/trust-config.py"*) r=refused ;; *) r="[$out]" ;; esac
+  eq "an include's text is refused by the real run.sh under its own heading, with the fix: ${r30_case%%|*} (exit $rc)" "$r$rc" refused1
+  eq "before compose up" "$(cat "$STUB_UP_LOG")" ""
+  eq "and no state directory or config.yml is left" "$(ls "$RUN_DIR/deploy/.run" 2>/dev/null | grep -c config.yml)" 0
+done
 printf 'victim\n' >"$STUB_DIR/victim"
 for tamper in CHMOD LINK; do
   reset_live; : >"$STUB_UP_LOG"

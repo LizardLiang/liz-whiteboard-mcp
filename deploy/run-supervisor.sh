@@ -5,7 +5,10 @@
 #   run-supervisor.sh recover <token> <launcher pid>
 # RUN_STATE_DIR names the state directory run.sh judged; it is judged again here.
 # Nothing is sourced from it: the settings are the arguments above, and the
-# compose config is config.yml, read as text. Compose runs from that file only.
+# compose config is config.yml, read as text. Compose runs from that file only;
+# the exception is a recovery whose config.yml is gone, which reads the checkout's
+# compose files to stop the project (a config.yml that is present but untrusted
+# refuses the recovery instead, exit 1).
 # It takes the run lock over from its launcher, or does nothing.
 MODE="${1:-}"
 TOKEN="${2:-}"
@@ -226,14 +229,20 @@ config_trusted() {
   return 0
 }
 
-# The compose config run.sh judged (recovery: the one of the run it recovers;
-# when that is gone, compose is asked again).
+# The project name the stack is pinned to (docker-compose.yml `name:`, or COMPOSE_PROJECT_NAME).
+PINNED_PROJECT="${COMPOSE_PROJECT_NAME:-liz-whiteboard-stack}"
+CONFIG_UNTRUSTED=0
+# The compose config run.sh judged (recovery: the one of the run it recovers). Recovery
+# with that file gone reads the checkout's compose files again (read and stop only, under
+# the pinned project name). Recovery with that file present but not owned by you or root
+# with mode 600 does not read anything: the last run's `up` is ended, nothing is stopped
+# through compose, and the run exits non-zero naming the command to stop the project.
 if [ "$MODE" = recover ] && [ ! -e "$CONFIG" ] && [ ! -L "$CONFIG" ]; then
   if STACK_CONFIG="$(stack_compose_config)"; then
     parse_stack_config "$STACK_CONFIG"
   else
     echo "[run] ERROR: the compose config of this run ($CONFIG) is missing" >&2
-    PROJECT=""
+    PROJECT="$PINNED_PROJECT"
   fi
 elif why="$(config_trusted)"; then
   parse_stack_config "$(cat -- "$CONFIG")"
@@ -241,7 +250,8 @@ elif why="$(config_trusted)"; then
 else
   echo "[run] ERROR: the saved compose config $CONFIG is not owned by you or root with mode 600: $why" >&2
   [ "$MODE" = recover ] || exit 1
-  PROJECT=""
+  CONFIG_UNTRUSTED=1
+  PROJECT="$PINNED_PROJECT"
 fi
 
 # 0 when <pid> is the `up` that up.pid recorded: the same start time, and (where
@@ -297,6 +307,10 @@ if [ "$MODE" = recover ]; then
         kill -KILL "$p" 2>/dev/null
       fi
     done
+  fi
+  if [ "$CONFIG_UNTRUSTED" -eq 1 ]; then
+    echo "[run] ERROR: recovery refuses to judge or stop the project: its saved config is untrusted and compose is not asked again (another config could name other files). The docker compose up of the last run was ended. Stop the project by hand, then run deploy/run.sh: docker compose -p $PROJECT stop" >&2
+    exit 1
   fi
   LIVE_ORPHAN_GRACE_UNTIL=""
   LIVE_BEFORE_STOP=""

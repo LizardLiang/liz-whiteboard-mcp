@@ -19,9 +19,13 @@ REPO_DIR="$(pwd -P)"
 #   1. before the first `source`: the repository root, deploy/, its scripts and
 #      the compose file names, .env and the two key files (a key another account
 #      owns is refused before any run takes it over);
-#   2. judges the saved resolved config: the compose file names, deploy/ and the
-#      host paths the config names, including build contexts, Dockerfiles,
-#      env files and bind sources. Build trees follow their .dockerignore files.
+#   2. judges the saved resolved config. First the content gate (deploy/trust-config.py,
+#      an allow-list: the shipped services, the settings each may carry and their
+#      values; anything else refuses), then the walk of the compose file names, deploy/
+#      and the host paths the gate lets through: build contexts, key files, the
+#      Caddyfile and the attachments directory. Build trees follow their .dockerignore
+#      files. RUN_WALK_SECS (default 120) bounds the walk; a missing path is judged by
+#      its nearest directory.
 # A path is refused when it is writable by others, writable by a group that is not
 # its owner's private group, owned by anyone but you, root or the owner of the
 # repository root, or has a POSIX ACL (an ACL on a directory above is refused only
@@ -450,158 +454,45 @@ trust_add_context() { # <ctx> <dockerfile>
   fi
 }
 
-TRUST_PY_CONFIG='
-import json, os, sys
+# The content gate is an allow-list over the resolved config, in deploy/trust-config.py (judged in
+# pass 1 like the scripts): the shipped services and, for each, the settings and values it may
+# carry. Anything else refuses. The README, "The content gate", says how to extend it.
 
-REPO, SIB = map(os.path.realpath, sys.argv[1:3])
-ATT = os.path.realpath(sys.argv[3]) if sys.argv[3] else None
-allow_net = sys.argv[4] == "1"
-facts = []
-
-def emit(*fields):
-    facts.append("\t".join(fields))
-
-def refuse(why):
-    emit("refuse", why.replace("\t", "\\t").replace("\n", "\\n"))
-
-def mapping(value):
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise TypeError("expected a mapping")
-    return value
-
-def sequence(value):
-    if value is None:
-        return []
-    if not isinstance(value, list):
-        raise TypeError("expected a list")
-    return value
-
-def path_text(path):
-    if not isinstance(path, str):
-        raise TypeError("expected a path string")
-    if any(c in path for c in "\t\n\0"):
-        refuse("path contains a tab, newline or NUL: " + repr(path))
-        return False
-    return True
-
-def local_path(kind, path, roots, resolved=None):
-    if not path_text(path):
-        return False
-    target = path if resolved is None else resolved
-    if not os.path.isabs(target):
-        refuse(kind + " " + path + " is not a local folder")
-        return False
-    physical = os.path.realpath(target)
-    if not any(os.path.commonpath([physical, root]) == root for root in roots if root):
-        refuse("{} {} is outside the folders this check judges ({}, {}, the attachments directory)".format(kind, path, REPO, SIB))
-        return False
-    return True
-
-def check(config):
-    for key in ("include", "models"):
-        if key in config:
-            refuse("top-level " + key + " is not allowed")
-    for service, svc in mapping(config.get("services", {})).items():
-        svc = mapping(svc)
-        def setting(name):
-            refuse("service " + service + " sets " + name)
-        if svc.get("privileged") is True:
-            setting("privileged")
-        for key in ("cap_add", "devices", "device_cgroup_rules", "gpus",
-                    "security_opt", "userns_mode", "cgroup_parent"):
-            if svc.get(key):
-                setting(key)
-        if "provider" in svc:
-            setting("provider")
-        reservations = mapping(mapping(mapping(svc.get("deploy", {})).get("resources", {})).get("reservations", {}))
-        if reservations.get("devices"):
-            setting("deploy.resources.reservations.devices")
-        for key in ("pid", "ipc", "uts", "cgroup"):
-            if svc.get(key) == "host":
-                setting(key)
-        if svc.get("network_mode") == "host" and not allow_net:
-            setting("network_mode: host")
-        if "build" in svc:
-            build = svc["build"]
-            if isinstance(build, str):
-                build = {"context": build}
-            build = mapping(build)
-            if build.get("privileged") is True:
-                setting("build.privileged")
-            if build.get("network") == "host":
-                setting("build.network: host")
-            for key in ("ssh", "entitlements", "cache_to"):
-                if build.get(key):
-                    setting("build." + key)
-            for entry in sequence(build.get("cache_from", [])):
-                if not isinstance(entry, str):
-                    raise TypeError("expected a cache_from string")
-                if "=" in entry:
-                    setting("build.cache_from: " + entry)
-            ctx = build.get("context", "")
-            df = build.get("dockerfile", "")
-            ctx_ok = local_path("build context", ctx, [REPO, SIB])
-            df_ok = path_text(df)
-            if df_ok and ctx_ok:
-                df_ok = local_path("build dockerfile", df or "Dockerfile", [REPO, SIB],
-                                   os.path.join(ctx, df or "Dockerfile"))
-            if ctx_ok and df_ok:
-                emit("context", ctx, df)
-            additional = build.get("additional_contexts", {})
-            if isinstance(additional, list):
-                additional = dict(entry.split("=", 1) for entry in additional)
-            for path in mapping(additional).values():
-                if not path_text(path):
-                    continue
-                if path.startswith("service:"):
-                    continue
-                if local_path("build context", path, [REPO, SIB]):
-                    emit("acontext", path)
-        for entry in sequence(svc.get("env_file", [])):
-            path = entry if isinstance(entry, str) else mapping(entry)["path"]
-            if local_path("envfile", path, [REPO]):
-                emit("envfile", path)
-        for entry in sequence(svc.get("volumes", [])):
-            volume = mapping(entry)
-            if volume.get("type") == "bind":
-                path = volume["source"]
-                if local_path("bind", path, [REPO, ATT]):
-                    emit("bind", path)
-    for key in ("secrets", "configs"):
-        for entry in mapping(config.get(key, {})).values():
-            entry = mapping(entry)
-            if "file" in entry:
-                path = entry["file"]
-                if local_path("file", path, [REPO]):
-                    emit("file", path)
-    for entry in mapping(config.get("volumes", {})).values():
-        opts = mapping(mapping(entry).get("driver_opts", {}))
-        if "device" in opts:
-            path = opts["device"]
-            if path_text(path) and os.path.isabs(path) and local_path("device", path, [REPO, ATT]):
-                emit("device", path)
-
-try:
-    check(mapping(json.load(sys.stdin)))
-except (TypeError, ValueError, KeyError, AttributeError) as exc:
-    refuse("invalid resolved compose config: " + str(exc))
-for fact in facts:
-    print(fact)
+# The secrets as compose resolves them from the shell and .env, read in a compose run of their own
+# (the config being judged cannot change what this reads): JSON {NAME: value}. A stop that has none
+# yet uses the same stand-in as resolve_stack_config.
+trust_secrets_json() {
+  local probe='services:
+  s:
+    image: x
+    environment:
+      MCP_CLIENT_SECRET: ${MCP_CLIENT_SECRET:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
 '
+  if [[ -z "${MCP_CLIENT_SECRET:-}" ]] && ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?MCP_CLIENT_SECRET=' "$REPO_DIR/.env" 2>/dev/null; then
+    export MCP_CLIENT_SECRET=not-made-yet
+  fi
+  # A here-string, not a pipe from printf: compose may end before it reads, and a SIGPIPE would fail the pipeline.
+  GIT_TERMINAL_PROMPT=0 docker compose -f - --project-directory "$REPO_DIR" config --format json 2>/dev/null <<<"$probe" |
+    python3 -I -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["services"]["s"]["environment"]))' 2>/dev/null
+}
 
 trust_config_lines() { # <resolved compose JSON>
-  local sibling="$(dirname "$REPO_DIR")/liz-whiteboard" allow_net=0 out
+  local sibling="$(dirname "$REPO_DIR")/liz-whiteboard" allow_net=0 out secrets
   [ "${ALLOW_LAN_PROXY:-0}" != 1 ] || allow_net=1
-  if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import json' >/dev/null 2>&1; then
-    printf 'refuse\tthis check reads the resolved compose config with python3 (json module): install python3\n'
+  if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import json, ipaddress' >/dev/null 2>&1; then
+    printf 'refuse\tthis check reads the resolved compose config with python3 (json and ipaddress modules): install python3\n'
     return 0
   fi
-  if out="$(printf '%s\n' "$1" | python3 -I -c "$TRUST_PY_CONFIG" "$REPO_DIR" "$sibling" "${ATTACHMENTS_HOST_DIR:-}" "$allow_net" 2>/dev/null)"; then
+  if ! secrets="$( (trust_secrets_json) )" || [ -z "$secrets" ]; then
+    printf 'refuse\tcannot read the secrets as compose resolves them (docker compose config on a probe failed)\n'
+    return 0
+  fi
+  if out="$(printf '%s\n' "$1" | TRUST_SECRETS="$secrets" python3 -I "$REPO_DIR/deploy/trust-config.py" "$REPO_DIR" "$sibling" "${ATTACHMENTS_HOST_DIR:-}" "$allow_net" "${COMPOSE_PROJECT_NAME:-liz-whiteboard-stack}" 2>/dev/null)"; then
     printf '%s\n' "$out"
   else
-    printf 'refuse\tcannot read the resolved compose config with python3\n'
+    printf 'refuse\tcannot read the resolved compose config with deploy/trust-config.py\n'
   fi
 }
 
@@ -839,36 +730,46 @@ trust_reason() { # <path>
     fi
   fi
 }
+# Ends the run when its judgement overruns <seconds>: started in the background by trust_judge.
+# It polls, so it ends at once when the run is gone (a TERM or Ctrl-C). The run is stopped first (a
+# run left going would start the next find), its children are killed (their own children first),
+# then the run is told to end and resumed to act on it.
+trust_watchdog() { # <pid of the run> <seconds>
+  local me="$1" left="$2" total="$2" dogpid="${BASHPID:-}" sleeper c
+  trust_kill_tree() { # <pid>
+    local k
+    if command -v pgrep >/dev/null 2>&1; then
+      for k in $(pgrep -P "$1" 2>/dev/null); do trust_kill_tree "$k"; done
+    fi
+    kill -KILL "$1" 2>/dev/null || true
+  }
+  trap 'kill "$sleeper" 2>/dev/null || true; exit 0' TERM
+  while [ "$left" -gt 0 ]; do
+    kill -0 "$me" 2>/dev/null || exit 0
+    sleep 1 &
+    sleeper=$!
+    wait "$sleeper" || exit 0
+    left=$((left - 1))
+  done
+  kill -0 "$me" 2>/dev/null || exit 0
+  echo "[run] ERROR: the trust check did not finish within $total seconds (a file system or name service that does not answer?): this run is refused" >&2
+  kill -STOP "$me" 2>/dev/null || exit 0
+  if [ -n "$dogpid" ] && [ "$dogpid" != "$me" ] && command -v pgrep >/dev/null 2>&1; then
+    for c in $(pgrep -P "$me" 2>/dev/null); do
+      [ "$c" = "$dogpid" ] || trust_kill_tree "$c"
+    done
+  fi
+  kill -TERM "$me" 2>/dev/null || true
+  kill -CONT "$me" 2>/dev/null || true
+}
+
 # Judges TRUST_ENTRIES and TRUST_TREES: links followed, the finds, the ACLs, the
 # directories above. Fills TRUST_PROBLEMS (one line per refused path, the first few
 # in full) and returns 1 when any.
 trust_judge() {
-  local l n=0 shown=0 hits anc me="${BASHPID:-$$}" secs="${RUN_WALK_SECS:-120}" dog sleeper
+  local l n=0 shown=0 hits anc me="${BASHPID:-$$}" secs="${RUN_WALK_SECS:-120}" dog
   if ! [[ "$secs" =~ ^[0-9]+$ ]] || [ "$secs" -lt 1 ]; then secs=120; fi
-  (
-    dogpid="${BASHPID:-}"
-    sleep "$secs" &
-    sleeper=$!
-    trap 'kill "$sleeper" 2>/dev/null || true; exit 0' TERM
-    wait "$sleeper" || exit 0
-    echo "[run] ERROR: the trust check did not finish within $secs seconds (a file system or name service that does not answer?): this run is refused" >&2
-    (
-      trust_kill_tree() { # <pid>: its descendants first, then it
-        local c
-        if command -v pgrep >/dev/null 2>&1; then
-          for c in $(pgrep -P "$1" 2>/dev/null); do trust_kill_tree "$c"; done
-        fi
-        kill -KILL "$1" 2>/dev/null || true
-      }
-      if [ -n "$dogpid" ] && [ "$dogpid" != "$me" ] && command -v pgrep >/dev/null 2>&1; then
-        for c in $(pgrep -P "$me" 2>/dev/null); do
-          [ "$c" = "$dogpid" ] || trust_kill_tree "$c"
-        done
-      fi
-      kill -TERM "$me"
-    )
-    :
-  ) &
+  trust_watchdog "$me" "$secs" &
   dog=$!
   TRUST_PROBLEMS=""
   trust_follow_links
@@ -905,6 +806,13 @@ trust_refuse() {
   return 1
 }
 
+# The refusal of the content gate: what the allow-list does not name, and how to go on.
+trust_refuse_gate() { # <one reason per line>
+  echo "[run] ERROR: the compose config holds settings the allow-list does not name, so it is not run:" >&2
+  printf '%s' "$1" | sed 's/^/[run]   /' >&2
+  echo "[run] This run builds and starts what the resolved config says with this user's rights, and the config may include text another account can write (an include, an extends or COMPOSE_FILE target), so only the shipped stack is accepted: its services, their settings and their values (README, \"The content gate\"). Remove the setting from the compose file, override or include that adds it. To run it on purpose, add exactly that key and value to deploy/trust-config.py." >&2
+}
+
 # Pass 1, before the first `source`: the repository root, deploy/, its scripts, the compose file names, .env and the two key files.
 trust_phase1() {
   local f
@@ -918,7 +826,7 @@ trust_phase1() {
   fi
   trust_add_entry "$REPO_DIR"
   trust_add_entry "$REPO_DIR/deploy"
-  for f in "$REPO_DIR"/deploy/*.sh; do trust_add_entry "$f"; done
+  for f in "$REPO_DIR"/deploy/*.sh "$REPO_DIR"/deploy/trust-config.py; do trust_add_entry "$f"; done
   trust_add_input_names
   trust_judge || { trust_refuse; return 1; }
 }
@@ -926,7 +834,7 @@ trust_phase1() {
 # Pass 2 judges the saved resolved config as JSON, or the checkout and compose
 # file names when a stop cannot read the config.
 trust_phase2() { # <resolved compose JSON>
-  local kind a b pre physical
+  local kind a b pre gate="" ok=1
   TRUST_ENTRIES=$'\n' TRUST_TREES=$'\n' TRUST_PRUNE=$'\n' TRUST_ANC_ONLY=$'\n'
   TRUST_PROBLEMS=""
   trust_add_entry "$REPO_DIR"
@@ -938,26 +846,18 @@ trust_phase2() { # <resolved compose JSON>
   if [ -n "$1" ]; then
     while IFS=$'\t' read -r kind a b; do
       case "$kind" in
-        refuse) TRUST_PROBLEMS+="$a"$'\n' ;;
+        refuse) gate+="$a"$'\n' ;;
         context) trust_add_context "$a" "$b" ;;
-        acontext) trust_add_tree "$a" ;;
-        envfile | file) trust_add_entry "$a" ;;
-        bind)
-          physical="$(trust_phys "$a")" || physical="$a"
-          if [ -n "${ATTACHMENTS_HOST_DIR:-}" ] && [[ "$physical" == "$ATTACHMENTS_HOST_DIR" || "$physical" == "${ATTACHMENTS_HOST_DIR%/}/"* ]]; then
-            trust_data_dir "$a"
-          elif [ -d "$a" ]; then
-            trust_add_tree "$a"
-          else
-            trust_add_entry "$a"
-          fi
-          ;;
+        bind) trust_add_entry "$a" ;;
         device) trust_data_dir "$a" ;;
       esac
     done < <(trust_config_lines "$1")
   fi
   pre="$TRUST_PROBLEMS"
-  trust_judge && [ -z "$pre" ] || { TRUST_PROBLEMS="$pre$TRUST_PROBLEMS"; trust_refuse; return 1; }
+  trust_judge && [ -z "$pre" ] || { TRUST_PROBLEMS="$pre$TRUST_PROBLEMS"; ok=0; }
+  [ -z "$gate" ] || trust_refuse_gate "$gate"
+  [ "$ok" -eq 1 ] || trust_refuse
+  [ "$ok" -eq 1 ] && [ -z "$gate" ]
 }
 # ---- END TRUST ----
 # Pass 1 of the trust check, before the first `source`: the scripts below run with
@@ -1147,7 +1047,7 @@ if ! secret_file_write "$STATE_DIR/config.yml" "$STACK_CONFIG" replace; then
   echo "[run] ERROR: cannot write $STATE_DIR/config.yml" >&2
   exit 1
 fi
-TRUST_JSON="$(trust_config_json "$(cat -- "$STATE_DIR/config.yml")")" || exit 1
+TRUST_JSON="$(trust_config_json "$(cat -- "$STATE_DIR/config.yml")")" || { echo "[run] ERROR: docker compose cannot read the saved config as JSON (its message is above): nothing is started" >&2; exit 1; }
 if [ -z "$TRUST_JSON" ]; then
   echo "[run] ERROR: compose returned an empty resolved JSON config" >&2
   exit 1
