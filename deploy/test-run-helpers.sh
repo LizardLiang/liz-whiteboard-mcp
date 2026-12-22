@@ -795,11 +795,11 @@ for mode in noflag empty fail; do
 done
 run_with_mode envtype
 case "$out" in *"remove the env_file from the compose file"*) r="[wrong remedy for a type error]" ;; *) r=no-create-hint ;; esac
-eq "an env_file error that is not a missing file gets no create-the-file hint" "$r" no-create-hint
+eq "an env_file error that is not a missing file gets no remove-the-env_file hint" "$r" no-create-hint
 run_with_mode envfile
 eq "a missing env_file fails the read: run.sh exits 1" "$rc" 1
 case "$out" in *"env file /srv/nope.env not found"*"remove the env_file from the compose file (the content gate refuses every env_file)"*) r=says-create ;; *) r="[$out]" ;; esac
-eq "and the message says to create the file" "$r" says-create
+eq "and the message says to remove the env_file" "$r" says-create
 case "$out" in *"needs Compose v2.35.0"*) r="[version hint]" ;; *) r=no-version-hint ;; esac
 eq "without a version hint" "$r" no-version-hint
 eq "and never reaches up" "$(cat "$STUB_UP_LOG")" ""
@@ -1555,16 +1555,16 @@ wait "$winner" 2>/dev/null; rc=$?
 eq "and the survivor run.sh exits with its supervisor's status" "$rc" "$(awk '{print $2}' "$STATE/status")"
 
 echo "-- [R31-P1] the attachment flag reaches the saved config"
-cat >"$STUB_DIR/uname" <<'SH'
-#!/bin/sh
-echo Other
-SH
-chmod +x "$STUB_DIR/uname"
+# The mount cannot be made noexec: findmnt shows no flag and mount and sudo fail, so nothing is mounted.
+printf '#!/bin/sh\necho rw\n' >"$STUB_DIR/findmnt"
+printf '#!/bin/sh\nexit 1\n' >"$STUB_DIR/mount"
+printf '#!/bin/sh\nexit 1\n' >"$STUB_DIR/sudo"
+chmod +x "$STUB_DIR/findmnt" "$STUB_DIR/mount" "$STUB_DIR/sudo"
 reset_live
 out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=1 2>&1)"; rc=$?
-eq "non-Linux run succeeds" "$rc$([ "$rc" -eq 0 ] || printf ' %s' "$out")" 0
+eq "a run that cannot make the mount noexec, with ALLOW_EXEC_ATTACHMENTS=1, succeeds" "$rc$([ "$rc" -eq 0 ] || printf ' %s' "$out")" 0
 eq "up receives the opt-out" "$(grep -c 'REQUIRE_NOEXEC_ATTACHMENTS: "0"' "$STUB_DIR/up.config.yml")" 1
-rm -f "$STUB_DIR/uname"
+rm -f "$STUB_DIR/findmnt" "$STUB_DIR/mount" "$STUB_DIR/sudo"
 if [ "$(uname -s)" = Linux ]; then
   cat >"$STUB_DIR/findmnt" <<'SH'
 #!/bin/sh
@@ -1679,6 +1679,22 @@ reset_live
 out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
 eq "no running containers clears pending stop" "$rc" 0
 eq "marker removed" "$([ ! -e "$STATE/stop-pending" ] && echo yes)" yes
+reset_live; : >"$STUB_UP_LOG"
+echo "-- [R31-5] a stop that cannot be recorded leaves the status running"
+reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid"
+run_sup STUB_MODE=loopback STUB_UP_SECS=60 >"$STUB_DIR/sig.out" 2>&1 &
+sig_pid=$!
+wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1
+sup_pid="$(lock_sup_pid)"
+kill -KILL "$sig_pid" "$sup_pid"; wait "$sig_pid" 2>/dev/null
+chmod 644 "$STATE/config.yml"
+mkdir -p "$STATE/stop-pending/x"
+out="$(run_stub -- timeout 60 bash deploy/run.sh --stop 2>&1)"; rc=$?
+eq "the refused recovery ends and exits 1 (124 would be a wait that never ends)" "$rc" 1
+eq "and the status is still running, so it is not forgotten" "$(awk '{print $1}' "$STATE/status")" running
+rm -rf "$STATE/stop-pending" "$STATE/config.yml"
+out="$(run_stub -- timeout 60 bash deploy/run.sh --stop 2>&1)"; rc=$?
+eq "and the next --stop recovers again, over the dead lock (exit $rc)" "$rc:$(awk '{print $1}' "$STATE/status")" 0:done
 reset_live; : >"$STUB_UP_LOG"
 echo "-- the recovery signals only the up it recorded"
 sleep 1000 &
@@ -2921,28 +2937,61 @@ eval "$(sed -n '/^# ---- BEGIN TRUST/,/^# ---- END TRUST/p' "$1")"
 trust_watchdog "$$" 2 &
 sleep 30
 """, "_", sys.argv[1])
-deadline = time.monotonic() + 8
-while time.monotonic() < deadline:
-    got, status = os.waitpid(pid, os.WUNTRACED | os.WNOHANG)
-    if got:
-        if os.WIFSTOPPED(status):
-            os.kill(pid, signal.SIGCONT)
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-            print("stopped")
-        elif os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM:
-            print("term")
-        else:
-            print("other")
-        break
-    time.sleep(.1)
-else:
+# A blocking wait, as sudo's: a poll can miss a stop that is continued a few milliseconds later.
+def late(*_):
+    raise TimeoutError
+signal.signal(signal.SIGALRM, late)
+signal.alarm(8)
+try:
+    got, status = os.waitpid(pid, os.WUNTRACED)
+    signal.alarm(0)
+    if os.WIFSTOPPED(status):
+        os.kill(pid, signal.SIGCONT)
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        print("stopped")
+    elif os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM:
+        print("term")
+    else:
+        print("other")
+except TimeoutError:
     os.kill(pid, signal.SIGKILL)
     os.waitpid(pid, 0)
     print("timeout")
 PY
 )"
 eq "sudo-style waiter observes TERM without STOP" "$r31_stopped" term
+echo "== [R31-2] a caller that reads the output to its end before it reaps the run"
+r31_eof="$(python3 -I - "$PWD/run.sh" <<'PY'
+import os, signal, subprocess, sys
+p = subprocess.Popen(["bash", "-c", """
+eval "$(sed -n '/^# ---- BEGIN TRUST/,/^# ---- END TRUST/p' "$1")"
+trust_watchdog "$$" 2 &
+sleep 30
+""", "_", sys.argv[1]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+try:
+    p.communicate(timeout=20)
+    print("eof" if p.returncode == -signal.SIGTERM else "rc %s" % p.returncode)
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL)
+    p.communicate()
+    print("hung")
+PY
+)"
+eq "the output of a timed-out run reaches its end while the run is not yet reaped" "$r31_eof" eof
+echo "== [R31-P3] the verdict follows the watchdog, not a clock"
+r31_out="$(bash -c '
+eval "$(sed -n "/^# ---- BEGIN TRUST/,/^# ---- END TRUST/p" "$1")"
+# A clock of whole seconds reads a walk that crossed a second boundary as one that took a second.
+trust_clock() { if [ -e "$2.seen" ]; then echo 100; else : >"$2.seen"; echo 0; fi; }
+trust_follow_links() { :; }
+trust_find_offenders() { :; }
+trust_find_acls() { :; }
+TRUST_ENTRIES="" TRUST_TREES="" TRUST_ANC_ONLY=""
+RUN_WALK_SECS=1 trust_judge
+printf "%s:%s" "$?" "$TRUST_PROBLEMS"
+' _ "$PWD/run.sh" "$(mktemp -u)" 2>&1)"
+eq "a walk that ends before the watchdog fires is accepted with a limit of 1 second" "$r31_out" "0:"
 echo "== [R31-P3] ignored TERM and failed link enumeration refuse"
 watch_start
 r31_out="$(bash -c '

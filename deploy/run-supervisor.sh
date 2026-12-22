@@ -24,6 +24,7 @@ UP_START=""
 PROBE_PID=""
 WATCH_SLEEP=""
 INTERRUPTED=0
+STOP_UNRECORDED=0
 
 # 0 while `up` runs: its pid alive, not a zombie, and started when `up` did (once
 # bash has reaped `up`, its pid may belong to another process).
@@ -200,6 +201,12 @@ finish() {
   rm -f -- "$CONFIG" "$UP_PID_FILE"
   # A status that cannot be written new (disk full) is overwritten in place; when
   # even that fails the run looks killed, and the next run.sh recovers it.
+  if [[ "$STOP_UNRECORDED" -eq 1 && "$rc" -ne 0 ]]; then
+    # The status stays `running` and the lock stays, naming this pid: the run.sh following it sees
+    # it gone without a result, and the next one clears the dead lock and recovers again.
+    echo "[run] ERROR: cannot write $STATE_DIR/stop-pending: the stop is still owed, so the next run.sh or --stop recovers again" >&2
+    return 0
+  fi
   write_status "done $rc $TOKEN" || { printf 'done %s %s\n' "$rc" "$TOKEN" >"$STATE_DIR/status"; } 2>/dev/null ||
     echo "[run] ERROR: cannot write $STATE_DIR/status" >&2
   lock_release "$TOKEN"
@@ -210,6 +217,16 @@ trap finish EXIT
 status_read
 RECOVERED_TOKEN=""
 [[ "$STATUS_WORD" != running ]] || RECOVERED_TOKEN="$STATUS_TOKEN"
+# The project name the stack is pinned to: COMPOSE_PROJECT_NAME or the default, and for a recovery
+# the one the run recorded.
+PINNED_PROJECT="${COMPOSE_PROJECT_NAME:-$STACK_DEFAULT_PROJECT}"
+if [ "$MODE" = recover ]; then
+  recorded="$(cat "$STATE_DIR/project" 2>/dev/null)"
+  if [[ "$recorded" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then PINNED_PROJECT="$recorded"; fi
+  # Owed until the project is stopped (stop_pending_check). When it cannot be written, a failed
+  # recovery leaves the status `running`, so the next run.sh or --stop recovers again.
+  fresh_write "$STATE_DIR/stop-pending" "$PINNED_PROJECT" || STOP_UNRECORDED=1
+fi
 if ! write_status "running $TOKEN"; then
   echo "[run] ERROR: cannot write $STATE_DIR/status (disk full?)" >&2
   exit 1
@@ -229,14 +246,6 @@ config_trusted() {
   return 0
 }
 
-# The project name the stack is pinned to (docker-compose.yml `name:`, or COMPOSE_PROJECT_NAME).
-PINNED_PROJECT="${COMPOSE_PROJECT_NAME:-$STACK_DEFAULT_PROJECT}"
-if [ "$MODE" = recover ]; then
-  recorded="$(cat "$STATE_DIR/project" 2>/dev/null)"
-  if [[ "$recorded" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then PINNED_PROJECT="$recorded"; fi
-  # Owed until the project is stopped: every way a recovery fails leaves it (stop_pending_check).
-  fresh_write "$STATE_DIR/stop-pending" "$PINNED_PROJECT" || echo "[run] WARNING: cannot write $STATE_DIR/stop-pending"
-fi
 CONFIG_UNTRUSTED=0
 # The compose config run.sh judged (recovery: the one of the run it recovers). Recovery
 # with that file gone reads the checkout's compose files again (read and stop only, under

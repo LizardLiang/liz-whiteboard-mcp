@@ -737,6 +737,19 @@ trust_reason() { # <path>
     fi
   fi
 }
+# 0 while <pid> runs. A zombie answers kill -0, and a caller that reads the run's output to its end
+# before it reaps the run would wait for a watchdog that waits for the reap.
+trust_running() { # <pid>
+  local stat=""
+  kill -0 "$1" 2>/dev/null || return 1
+  if { read -r stat <"/proc/$1/stat"; } 2>/dev/null; then
+    stat="${stat##*) }"
+  else
+    stat="$(ps -o stat= -p "$1" 2>/dev/null)" || stat=""
+  fi
+  case "$stat" in Z*) return 1 ;; esac
+}
+
 trust_children() { # <pid>
   local f stat child state ppid rest
   if command -v pgrep >/dev/null 2>&1; then
@@ -756,9 +769,9 @@ trust_children() { # <pid>
 # It polls, so it ends within a second when the run is gone (a TERM or Ctrl-C). The run itself is
 # never stopped (sudo suspends itself when its child stops). Its descendants are frozen top down,
 # so none starts another, then the run gets TERM and the frozen ones are killed. A run that ignores
-# TERM lives on: what it starts is ended again every few seconds until it refuses by its own clock.
-trust_watchdog() { # <pid of the run> <seconds>
-  local me="$1" left="$2" total="$2" dogpid="${BASHPID:-}" c i
+# TERM lives on: what it starts is ended again every few seconds until it refuses (its marker is gone).
+trust_watchdog() { # <pid of the run> <seconds> [marker, removed when the time is up]
+  local me="$1" left="$2" total="$2" marker="${3:-}" dogpid="${BASHPID:-}" c i
   local -a frozen
   # bash 3.2 has no BASHPID: the parent of an exec'd shell is this one.
   [ -n "$dogpid" ] || dogpid="$(exec sh -c 'echo "$PPID"')"
@@ -771,13 +784,14 @@ trust_watchdog() { # <pid of the run> <seconds>
   }
   trap '' HUP
   while [ "$left" -gt 0 ]; do
-    kill -0 "$me" 2>/dev/null || exit 0
+    trust_running "$me" || { [ -z "$marker" ] || rm -f -- "$marker"; exit 0; }
     sleep 1
     left=$((left - 1))
   done
-  kill -0 "$me" 2>/dev/null || exit 0
+  [ -z "$marker" ] || rm -f -- "$marker"
+  trust_running "$me" || exit 0
   echo "[run] ERROR: the trust check did not finish within $total seconds (a file system or name service that does not answer?): this run is refused" >&2
-  while kill -0 "$me" 2>/dev/null; do
+  while trust_running "$me"; do
     frozen=()
     for c in $(trust_children "$me"); do trust_freeze "$c"; done
     kill -TERM "$me" 2>/dev/null || true
@@ -785,29 +799,21 @@ trust_watchdog() { # <pid of the run> <seconds>
     # The run's own exit cleanup gets time before anything it started is ended.
     for i in 1 2 3 4 5; do
       sleep 1
-      kill -0 "$me" 2>/dev/null || break
+      trust_running "$me" || break
     done
   done
-}
-
-trust_clock() {
-  local uptime rest
-  if read -r uptime rest 2>/dev/null </proc/uptime; then
-    printf '%s\n' "$((10#${uptime%.*} * 100 + 10#${uptime#*.}))"
-  else
-    printf '%s\n' "$(( $(date +%s) * 100 ))"
-  fi
 }
 
 # Judges TRUST_ENTRIES and TRUST_TREES: links followed, the finds, the ACLs, the
 # directories above. Fills TRUST_PROBLEMS (one line per refused path, the first few
 # in full) and returns 1 when any.
 trust_judge() {
-  local l n=0 shown=0 hits anc me="${BASHPID:-$$}" secs="${RUN_WALK_SECS:-120}" dog start end
+  local l n=0 shown=0 hits anc me="${BASHPID:-$$}" secs="${RUN_WALK_SECS:-120}" dog marker
   if ! [[ "$secs" =~ ^[0-9]+$ ]] || [ "$secs" -lt 1 ]; then secs=120; fi
-  start="$(trust_clock)"
   secs=$((10#$secs))
-  trust_watchdog "$me" "$secs" &
+  # The watchdog removes this file when the time is up: a run that ignores its TERM still refuses.
+  marker="$(mktemp)" || { TRUST_PROBLEMS="cannot make a temporary file"$'\n'; return 1; }
+  trust_watchdog "$me" "$secs" "$marker" &
   dog=$!
   TRUST_PROBLEMS=""
   trust_follow_links
@@ -828,10 +834,9 @@ trust_judge() {
       if ! trust_ancestors "$l"; then TRUST_PROBLEMS+="$TRUST_WHY"$'\n'; break; fi
     done <<<"$anc"
   fi
-  end="$(trust_clock)"
   kill -KILL "$dog" 2>/dev/null || true
   wait "$dog" 2>/dev/null || true
-  if (( end - start >= secs * 100 )); then
+  if ! rm -- "$marker" 2>/dev/null; then
     TRUST_PROBLEMS+="the trust check did not finish within $secs seconds: this run is refused"$'\n'
   fi
   [ -z "$TRUST_PROBLEMS" ]
