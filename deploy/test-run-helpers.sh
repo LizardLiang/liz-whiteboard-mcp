@@ -540,6 +540,7 @@ services:
   app:
     environment:
       TRUSTED_PROXY_IPS: 10.89.0.254
+      REQUIRE_NOEXEC_ATTACHMENTS: "1"
     build:
       context: @APPCTX@
   web:
@@ -581,7 +582,7 @@ if [ -n "$STUB_DOCKER_TAKES_SIGNALS" ] && [ -z "$STUB_REEXEC" ]; then
   STUB_REEXEC=1 exec perl -e '$SIG{INT} = "DEFAULT"; $SIG{TERM} = "DEFAULT"; exec "/bin/sh", @ARGV' "$0" "$@"
 fi
 # The app service builds from STUB_APP_CTX (the resolved config names it, as compose does).
-ymlcat() { sed "s|@APPCTX@|${STUB_APP_CTX:-/nonexistent}|"; }
+ymlcat() { sed -e "s|@APPCTX@|${STUB_APP_CTX:-/nonexistent}|" -e "s|REQUIRE_NOEXEC_ATTACHMENTS: \"1\"|REQUIRE_NOEXEC_ATTACHMENTS: \"${REQUIRE_NOEXEC_ATTACHMENTS:-1}\"|"; }
 setfield() { # <id> <field number> <value>
   awk -v id="$1" -v n="$2" -v v="$3" '$1 == id { $n = v } { print }' "$D/live.txt" >"$D/live.tmp" && mv "$D/live.tmp" "$D/live.txt"
 }
@@ -627,6 +628,7 @@ case "$*" in
     # An `up` that ignores SIGTERM ignores it from its first statement; the tests that use it
     # make the offender appear (STUB_UP_LATE) only after this line, so no TERM can come sooner.
     [ -z "$STUB_UP_IGNORES_TERM" ] || trap '' TERM
+    cp "$3" "$D/up.config.yml"
     echo "UP-RAN $*" >>"$STUB_UP_LOG"
     echo "git_info=${BUILDX_GIT_INFO-unset} dirty=${BUILDX_GIT_CHECK_DIRTY-unset}" >"$D/up.env"
     echo $$ >"$D/up.pid"
@@ -677,6 +679,8 @@ case "$*" in
     esac
     ;;
   "compose -f "*" -p p --profile * stop" | "compose -p p --profile * stop") echo "$*" >"$D/stop.args"; echo "STOPPED" >>"$STUB_UP_LOG" ;;
+  "ps -q --filter label=com.docker.compose.project=p")
+    awk '$3 == "running" {print $1}' "$D/live.txt" ;;
   "ps -a -q --filter label=com.docker.compose.project=p")
     [ "$STUB_FAIL" != list ] || exit 1
     [ "$STUB_FAIL" != list_after_stop ] || [ ! -e "$D/stopped" ] || exit 1
@@ -780,7 +784,7 @@ eq "and up ran" "$r" ran
 for mode in noflag empty fail; do
   run_with_mode "$mode"
   eq "the read fails ($mode): run.sh exits 1, though plain config is loopback only" "$rc" 1
-  case "$out" in *"unknown flag: --no-env-resolution"*"v2.35.0"*|*"mapping values are not allowed"*|*"no services in the config"*|*"env file /srv/nope.env not found"*"create the missing env_file"*) r=prints-compose-error ;; *) r="[$out]" ;; esac
+  case "$out" in *"unknown flag: --no-env-resolution"*"v2.35.0"*|*"mapping values are not allowed"*|*"no services in the config"*|*"env file /srv/nope.env not found"*"remove the env_file from the compose file"*) r=prints-compose-error ;; *) r="[$out]" ;; esac
   eq "and prints compose's error ($mode)" "$r" prints-compose-error
   eq "and never reaches docker compose up ($mode)" "$(cat "$STUB_UP_LOG")" ""
   case "$mode" in
@@ -790,11 +794,11 @@ for mode in noflag empty fail; do
   case "$mode" in noflag) eq "the version hint names v2.35.0, not v2.24 ($mode)" "$r" hint ;; *) eq "no version hint over a different failure ($mode)" "$r" no-hint ;; esac
 done
 run_with_mode envtype
-case "$out" in *"create the missing env_file"*) r="[wrong remedy for a type error]" ;; *) r=no-create-hint ;; esac
+case "$out" in *"remove the env_file from the compose file"*) r="[wrong remedy for a type error]" ;; *) r=no-create-hint ;; esac
 eq "an env_file error that is not a missing file gets no create-the-file hint" "$r" no-create-hint
 run_with_mode envfile
 eq "a missing env_file fails the read: run.sh exits 1" "$rc" 1
-case "$out" in *"env file /srv/nope.env not found"*"create the missing env_file (it can be empty)"*) r=says-create ;; *) r="[$out]" ;; esac
+case "$out" in *"env file /srv/nope.env not found"*"remove the env_file from the compose file (the content gate refuses every env_file)"*) r=says-create ;; *) r="[$out]" ;; esac
 eq "and the message says to create the file" "$r" says-create
 case "$out" in *"needs Compose v2.35.0"*) r="[version hint]" ;; *) r=no-version-hint ;; esac
 eq "without a version hint" "$r" no-version-hint
@@ -1550,6 +1554,31 @@ eq "--stop stops the survivor (exit 0)" "$rc" 0
 wait "$winner" 2>/dev/null; rc=$?
 eq "and the survivor run.sh exits with its supervisor's status" "$rc" "$(awk '{print $2}' "$STATE/status")"
 
+echo "-- [R31-P1] the attachment flag reaches the saved config"
+cat >"$STUB_DIR/uname" <<'SH'
+#!/bin/sh
+echo Other
+SH
+chmod +x "$STUB_DIR/uname"
+reset_live
+out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=1 2>&1)"; rc=$?
+eq "non-Linux run succeeds" "$rc$([ "$rc" -eq 0 ] || printf ' %s' "$out")" 0
+eq "up receives the opt-out" "$(grep -c 'REQUIRE_NOEXEC_ATTACHMENTS: "0"' "$STUB_DIR/up.config.yml")" 1
+rm -f "$STUB_DIR/uname"
+if [ "$(uname -s)" = Linux ]; then
+  cat >"$STUB_DIR/findmnt" <<'SH'
+#!/bin/sh
+echo noexec
+SH
+  chmod +x "$STUB_DIR/findmnt"
+  reset_live
+  out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=1 2>&1)"; rc=$?
+  eq "noexec mount run succeeds" "$rc" 0
+  eq "up receives the requirement" "$(grep -c 'REQUIRE_NOEXEC_ATTACHMENTS: "1"' "$STUB_DIR/up.config.yml")" 1
+  rm -f "$STUB_DIR/findmnt"
+fi
+reset_live
+
 echo "-- a killed supervisor: the recovery ends its up, judges and stops the project [R23-S9]"
 reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid"
 run_sup STUB_MODE=loopback STUB_UP_SECS=60 >"$STUB_DIR/sig.out" 2>&1 &
@@ -1585,6 +1614,9 @@ eq "and ends the orphaned up" "$alive" gone
 eq "the listener is stopped" "$(log_count '^STOP aaa111$')" 1
 eq "a refused recovery ends that run.sh (exit 1), so nothing starts over it" "$rc" 1
 eq "up did not run again" "$(log_count '^UP-RAN ')" 0
+: >"$STUB_DIR/live.txt"
+out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+eq "pending recovery clears after containers stop" "$rc" 0
 reset_live; : >"$STUB_UP_LOG"
 out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=2 2>&1)"; rc=$?
 eq "a following run.sh works (exit 0)" "$rc" 0
@@ -1604,6 +1636,19 @@ eq "and the orphaned up is ended" "$alive" gone
 eq "and the project stopped" "$(log_count '^STOPPED$')" 1
 case "$(cat "$STUB_DIR/stop.args")" in "compose -f "*"/config.yml --project-directory "*" -p p --profile * stop") r=saved-file ;; *) r="[$(cat "$STUB_DIR/stop.args" 2>&1)]" ;; esac
 eq "and the recovery stops it from the saved config" "$r" saved-file
+echo "-- [R31-P2 R31-N12] missing config recovers the recorded project"
+reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid"
+run_sup STUB_MODE=loopback STUB_UP_SECS=60 >"$STUB_DIR/sig.out" 2>&1 &
+sig_pid=$!
+wait_for_sup; wait_for_file "$STUB_DIR/up.pid"
+sup_pid="$(lock_sup_pid)"
+kill -KILL "$sig_pid" "$sup_pid"; wait "$sig_pid" 2>/dev/null
+rm -f "$STATE/config.yml"
+sed -i 's/^name: p$/name: other/' "$STUB_DIR/loopback.yml"
+out="$(run_stub STUB_MODE=loopback -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+sed -i 's/^name: other$/name: p/' "$STUB_DIR/loopback.yml"
+eq "missing config recovery succeeds" "$rc" 0
+eq "recovery stops pinned project" "$(cat "$STUB_DIR/stop.args")" "compose -p p --profile * stop"
 echo "-- a killed supervisor whose saved config is not trusted: the recovery refuses, asks compose nothing and names the stop command [R30-O1]"
 reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid" "$STUB_DIR/stop.args"
 run_sup STUB_MODE=loopback STUB_UP_SECS=60 >"$STUB_DIR/sig.out" 2>&1 &
@@ -1621,7 +1666,20 @@ eq "and does not say the project was judged and stopped" "$r" honest
 alive=gone; proc_alive "$up_pid" && alive=alive
 eq "the orphaned up is still ended" "$alive" gone
 eq "and compose stopped nothing" "$(log_count '^STOPPED$')" 0
-chmod 600 "$STATE/config.yml"; run_stub -- bash deploy/run.sh --stop >/dev/null 2>&1; reset_live; : >"$STUB_UP_LOG"
+echo "-- [R31-5] an unsuccessful recovery remains pending"
+printf 'web p-web-1 running\n' >"$STUB_DIR/live.txt"
+out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+eq "second stop still refuses" "$rc" 1
+case "$out" in *"docker compose -p p stop"*) r=names ;; *) r="$out" ;; esac
+eq "second stop names the command" "$r" names
+out="$(run_sup STUB_MODE=loopback 2>&1)"; rc=$?
+eq "new run refuses pending stop" "$rc" 1
+reset_live
+: >"$STUB_DIR/live.txt"
+out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+eq "no running containers clears pending stop" "$rc" 0
+eq "marker removed" "$([ ! -e "$STATE/stop-pending" ] && echo yes)" yes
+reset_live; : >"$STUB_UP_LOG"
 echo "-- the recovery signals only the up it recorded"
 sleep 1000 &
 stranger=$!
@@ -2224,9 +2282,9 @@ echo "== R28: everything a run reads is judged in one walk: owner, mode and ACL 
 eval "$(sed -n '/^# ---- BEGIN TRUST/,/^# ---- END TRUST/p' ./run.sh)"
 TRUST_ACL_TOOL=""
 # The secrets are read from compose in production: the unit tests answer for it (R30 reads the real function).
-r30_save="$(declare -f trust_secrets_json)"
-TRUST_SECRETS_STUB='{"MCP_CLIENT_SECRET":"stubsecret","RESEND_API_KEY":"","TURNSTILE_SECRET_KEY":""}'
-trust_secrets_json() { printf '%s\n' "$TRUST_SECRETS_STUB"; }
+r30_save="$(declare -f trust_source_json)"
+
+trust_source_json() { printf '%s\n' "${T28_SOURCE:-$(t28_fixture)}"; }
 t28_reset() {
   TRUST_RUID="" TRUST_HUNG="" TRUST_OK_PAIRS=$'\n' TRUST_NO_PAIRS=$'\n' TRUST_PW_LIST="" TRUST_GR_LIST="" TRUST_PW_READ=0 TRUST_GR_READ=0
   TRUST_ANC_DONE=$'\n' TRUST_ENTRIES=$'\n' TRUST_TREES=$'\n' TRUST_PRUNE=$'\n' TRUST_PROBLEMS=""
@@ -2247,6 +2305,7 @@ t28_new() {
   printf 'MCP_CLIENT_SECRET=x\n' >"$T28/repo/.env"
   chmod -R go-w "$T28"
   REPO_DIR="$T28/repo"
+  T28_SOURCE=""
   T28_CFG="$(t28_fixture)"
 }
 # The shipped stack as compose resolves it (deploy/test-fixtures/resolved-config.json) for $T28; @ATT@ is filled in by t28_run.
@@ -2538,7 +2597,7 @@ rm -f "$STUB_DIR/getent"
 
 echo "== R30: the content gate is an allow-list over the resolved config: the shipped stack passes, everything else refuses [R30-S1 R30-S2 R30-S3 R30-S4 R30-S5 R30-S6]"
 t28_new
-eq "the shipped config yields the paths the walk judges: three builds, the key files and the Caddyfile, the attachments directory" "$(ATTACHMENTS_HOST_DIR="$T28/repo/deploy/attachments" trust_config_lines "${T28_CFG//@ATT@/$T28/repo/deploy/attachments}" | sed "s|$T28|T|g" | tr '\t\n' ' ,')" "context T/liz-whiteboard Dockerfile,bind T/repo/deploy/oauth-private.pem,bind T/repo/deploy/oauth-refresh.key,context T/repo Dockerfile,bind T/repo/deploy/Caddyfile,context T/repo/deploy/renderer Dockerfile,device T/repo/deploy/attachments,"
+eq "the shipped config yields the paths the walk judges: three builds, the key files and the Caddyfile, the attachments directory" "$(ATTACHMENTS_HOST_DIR="$T28/repo/deploy/attachments" trust_config_lines "${T28_CFG//@ATT@/$T28/repo/deploy/attachments}" | sed "s|$T28|T|g" | tr '\t\n' ' ,')" "context T/liz-whiteboard Dockerfile,bind T/repo/deploy/oauth-private.pem,bind T/repo/deploy/oauth-refresh.key,context T/repo Dockerfile,bind T/repo/deploy/Caddyfile,context T/repo/deploy/renderer Dockerfile,device T/repo/deploy/attachments,ok,"
 t28_ok "the shipped stack, resolved by compose (deploy/test-fixtures/resolved-config.json), is accepted"
 # Each line: python on the shipped config c (s = c["services"]) | words the refusal holds. @R@ = the repo, @S@ = the sibling, @O@ = a directory outside both.
 while IFS='|' read -r r30_mut r30_want; do
@@ -2573,9 +2632,9 @@ s["app"]["environment"]["APP_BASE_URL"]="http://stubsecret.example.test"|the val
 s["app"]["environment"]["RESEND_API_KEY"]="stubsecret"|services.app.environment.RESEND_API_KEY is not the value compose resolves
 s["app"]["environment"]["MCP_CLIENT_SECRET"]="other"|services.app.environment.MCP_CLIENT_SECRET is not the value compose resolves
 s["app"]["environment"]["EVIL"]="1"|services.app.environment has the setting EVIL
-s["app"]["environment"]["OAUTH_ISSUER"]="http://h.example.test/path"|not an origin
-s["app"]["environment"]["COLLAB_RESOURCE_URI"]="http://other.example.test"|services.app.environment.COLLAB_RESOURCE_URI is
-s["mcp"]["environment"]["OAUTH_JWKS_URL"]="http://evil.example.test/jwks"|services.mcp.environment.OAUTH_JWKS_URL is
+s["app"]["environment"]["OAUTH_ISSUER"]="http://h.example.test/path"|services.app.environment.OAUTH_ISSUER differs from the shipped source
+s["app"]["environment"]["COLLAB_RESOURCE_URI"]="http://other.example.test"|services.app.environment.COLLAB_RESOURCE_URI differs from the shipped source
+s["mcp"]["environment"]["OAUTH_JWKS_URL"]="http://evil.example.test/jwks"|services.mcp.environment.OAUTH_JWKS_URL differs from the shipped source
 s["proxy"]["image"]="evil:1"|services.proxy.image is evil:1
 s["proxy"]["command"]=["sh"]|services.proxy has the setting command
 s["app"]["entrypoint"]=["sh"]|services.app has the setting entrypoint
@@ -2626,13 +2685,13 @@ s["proxy"]["ports"][0]["host_ip"]="192.168.1.5"|only a loopback address is allow
 s["proxy"]["ports"][0]["published"]="http"|not a port number
 s["proxy"]["ports"].append({"mode":"ingress","host_ip":"127.0.0.1","target":8080,"published":"99","protocol":"udp"})|services.proxy.ports[1].protocol is udp
 s["proxy"]["ports"][0]["x"]=1|services.proxy.ports[0] has the setting x
-s["proxy"]["networks"]["default"]["ipv4_address"]="not-an-ip"|not an IPv4 address
+s["proxy"]["networks"]["default"]["ipv4_address"]="not-an-ip"|services.proxy.networks.default.ipv4_address differs from the shipped source
 s["mcp"]["ports"]=[{"mode":"ingress","host_ip":"127.0.0.1","target":3011,"published":"3011","protocol":"tcp"}]|services.mcp has the setting ports
 c["networks"]["evil"]={"name":"evil","external":True}|networks has the setting evil
 c["networks"]["default"]["external"]=True|networks.default has the setting external
 c["networks"]["default"]["driver_opts"]={"com.docker.network.bridge.gateway_mode_ipv4":"routed"}|networks.default has the setting driver_opts
 c["networks"]["default"]["name"]="host"|networks.default.name is host
-c["networks"]["default"]["ipam"]["config"][0]["gateway"]="192.168.1.1"|gateway is outside its subnet
+c["networks"]["default"]["ipam"]["config"][0]["gateway"]="192.168.1.1"|networks.default.ipam.config[0].gateway differs from the shipped source
 c["x-evil"]={"a":1}|the config has the setting x-evil
 c["include"]=[{"path":"x.yml"}]|the config has the setting include
 c["models"]={"m":{"model":"x"}}|the config has the setting models
@@ -2646,11 +2705,15 @@ t28_ok "a change that changes nothing is accepted (the mutation helper is not wh
 t28_mut 's["app"]["command"]=None; s["mcp"]["entrypoint"]=None; s["app"]["restart"]="unless-stopped"; s["app"]["expose"]=[3000]; s["proxy"]["ports"][0]["published"]=8080; s["renderer"]["shm_size"]=1073741824'
 t28_ok "null settings and numbers where compose may print text (or the reverse) are accepted"
 t28_mut 's["proxy"]["ports"][0]["published"]="4801"; s["proxy"]["ports"][0]["host_ip"]="::1"; s["proxy"]["networks"]["default"]["ipv4_address"]="10.93.0.254"; s["app"]["environment"]["TRUSTED_PROXY_IPS"]="10.93.0.254"; s["app"]["environment"]["STACK_GATEWAY"]="10.93.0.1"; c["networks"]["default"]["ipam"]["config"][0]={"subnet":"10.93.0.0/24","gateway":"10.93.0.1"}'
+T28_SOURCE="$T28_CFG"
 t28_ok "another port, a loopback IPv6 address and another subnet are parameters: accepted"
+T28_SOURCE=""
 t28_mut 's["proxy"]["ports"][0]["host_ip"]="0.0.0.0"'
 ALLOW_LAN_PROXY=1 t28_ok "any host address is accepted when ALLOW_LAN_PROXY=1 (the LAN gate's own opt-in)"
 t28_mut 's["proxy"]["network_mode"]="host"; del s["proxy"]["networks"]'
 ALLOW_LAN_PROXY=1 t28_ok "network_mode: host is accepted when ALLOW_LAN_PROXY=1"
+t28_mut 's["proxy"]["network_mode"]="host"; del s["proxy"]["networks"]; del s["proxy"]["ports"]'
+ALLOW_LAN_PROXY=1 t28_ok "[R31-N13] and needs no ports, which a host network has none of"
 t28_mut 's["proxy"]["network_mode"]="container:victim"; del s["proxy"]["networks"]'
 ALLOW_LAN_PROXY=1 t28_no "but a container: join is not, even then" "services.proxy.network_mode is container:victim"
 t28_mut 's["app"]["pid"]="host"'
@@ -2669,10 +2732,10 @@ t28_mut 's["app"]["volumes"]="x"'
 t28_no "volumes that is text is refused" "services.app.volumes is not a list"
 t28_mut 's["app"]["volumes"][0]["source"]="@R@/a'$'\t''b"'
 t28_no "a path with a tab is refused (the fact lines are tab separated)" "services.app.volumes[0] is"
-trust_secrets_json() { return 1; }
+trust_source_json() { return 1; }
 t28_mut 'pass'
 t28_no "a host where compose cannot read the secrets refuses (the gate fails closed)" "cannot read the secrets as compose resolves them"
-trust_secrets_json() { printf '%s\n' "$TRUST_SECRETS_STUB"; }
+trust_source_json() { printf '%s\n' "${T28_SOURCE:-$(t28_fixture)}"; }
 mkdir "$T28/nopy"; printf '#!/bin/sh\nexit 127\n' >"$T28/nopy/python3"; chmod +x "$T28/nopy/python3"
 r29_got="$(PATH="$T28/nopy:$PATH" command -v python3)"
 eq "the python3 stub resolves first" "$r29_got" "$T28/nopy/python3"
@@ -2683,6 +2746,95 @@ eq "a host whose python3 cannot read JSON refuses (the gate fails closed)" "$T28
 rm -f "$T28/repo/deploy/trust-config.py"
 t28_mut 'pass'
 t28_no "a checkout without deploy/trust-config.py refuses" "cannot read the resolved compose config with deploy/trust-config.py"
+t28_end
+
+echo "== [R31-S1 R31-1 R31-3 R31-4 R31-N3 R31-N4 R31-N13] Source equality and gate responses"
+t28_new
+while IFS='|' read -r mutation path; do
+  t28_mut "$mutation"
+  t28_no "config-only change: $path" "$path differs from the shipped source"
+done <<'LIST'
+s["app"]["environment"]["CLIENT_URL"]="https://evil.example.test"|services.app.environment.CLIENT_URL
+s["app"]["environment"]["APP_BASE_URL"]="https://evil.example.test"|services.app.environment.APP_BASE_URL
+for n in ("app","mcp"): s[n]["environment"].update(OAUTH_ISSUER="https://evil.example.test",MCP_RESOURCE_URI="https://evil.example.test/mcp",COLLAB_RESOURCE_URI="https://evil.example.test")|services.app.environment.OAUTH_ISSUER
+s["app"]["environment"]["OAUTH_SIGNING_KEY_KID"]="a-value"|services.app.environment.OAUTH_SIGNING_KEY_KID
+s["proxy"]["environment"]["EDGE_TRUSTED_PROXY"]="0.0.0.0/0"|services.proxy.environment.EDGE_TRUSTED_PROXY
+s["app"]["environment"]["REQUIRE_NOEXEC_ATTACHMENTS"]="0"|services.app.environment.REQUIRE_NOEXEC_ATTACHMENTS
+s["app"]["environment"]["ALLOW_INSECURE_HTTP_HOSTNAMES"]="1"|services.app.environment.ALLOW_INSECURE_HTTP_HOSTNAMES
+c["networks"]["default"]["ipam"]["config"][0]["subnet"]="8.8.8.0/24"|networks.default.ipam.config[0].subnet
+s["proxy"]["networks"]["default"]["ipv4_address"]="10.89.0.253"|services.proxy.networks.default.ipv4_address
+LIST
+t28_mut 's["app"]["environment"]["OAUTH_ISSUER"]="http://h.example.test/path"'
+T28_SOURCE="$T28_CFG" t28_no "matching source still requires an origin" "not an origin"
+t28_mut 's["proxy"]["networks"]["default"]["ipv4_address"]="not-an-ip"'
+T28_SOURCE="$T28_CFG" t28_no "matching source still requires IPv4" "not an IPv4 address"
+t28_mut 'c["networks"]["default"]["ipam"]["config"][0]["gateway"]="192.168.1.1"'
+T28_SOURCE="$T28_CFG" t28_no "matching source still requires gateway inside subnet" "gateway is outside its subnet"
+t28_mut 's["app"]["environment"]["COLLAB_RESOURCE_URI"]="http://other.example.test"'
+T28_SOURCE="$T28_CFG" t28_no "matching source still requires resource origin" "services.app.environment.COLLAB_RESOURCE_URI is"
+t28_mut 's["mcp"]["environment"]["OAUTH_JWKS_URL"]="http://evil.example.test/jwks"'
+T28_SOURCE="$T28_CFG" t28_no "matching source still requires literal JWKS URL" "services.mcp.environment.OAUTH_JWKS_URL is"
+t28_mut 's["proxy"]["ports"][0]["host_ip"]="::1%zone"'
+ALLOW_LAN_PROXY=1 t28_no "IPv6 zone id refused even when LAN is allowed" "host_ip contains a zone id"
+t28_mut 'pass'
+T28_SOURCE=garbage t28_no "invalid source refuses" "cannot read the secrets as compose resolves them"
+( FAILS=0; trust_source_json() { :; }; t28_no "empty source refuses" "cannot read the secrets as compose resolves them"; exit "$FAILS" )
+eq "empty source test" "$?" 0
+T28_CFG="$(STUB_FIXTURE="${STUB_FIXTURE%/*}/resolved-config-v2.json" t28_fixture)"
+t28_ok "Compose v2 bind defaults are accepted"
+for mutation in 's["app"]["volumes"][2]["bind"]={"create_host_path":False}' 's["app"]["volumes"][2]["bind"]={"create_host_path":True,"extra":True}' 's["app"]["volumes"][2]["volume"]={"create_host_path":True}'; do
+  t28_mut "$mutation"
+  t28_no "other mount options refuse" "services.app.volumes[2] is"
+done
+t28_mut 's["app"]["environment"]["OAUTH_SIGNING_KEY_KID"]="12345678-1234-1234-1234-123456789abc"; s["app"]["environment"]["CLIENT_URL"]+=","'
+T28_SOURCE="$T28_CFG" t28_ok "UUID KID and trailing comma accepted"
+t28_mut 's["app"]["environment"]["OAUTH_SIGNING_KEY_KID"]="x"*129'
+T28_SOURCE="$T28_CFG" t28_no "129 character KID refused" "OAUTH_SIGNING_KEY_KID has a value of a shape"
+t28_mut 'pass'
+: >"$T28/repo/deploy/trust-config.py"
+t28_no "empty gate refuses" "no final answer"
+cp "$PWD/trust-config.py" "$T28/repo/deploy/trust-config.py"
+sed -i '/^if ALLOW_NET:/i SERVICES["app"].add("labels")' "$T28/repo/deploy/trust-config.py"
+t28_mut 's["app"]["labels"]={"a":"b"}'
+t28_no "a listed name with no rule refuses" "has no value rule in check_service()"
+cp "$PWD/trust-config.py" "$T28/repo/deploy/trust-config.py"
+t28_mut 'pass'
+( FAILS=0; trust_config_lines() { :; }; t28_no "silent wrapper refuses" "no final answer"; exit "$FAILS" )
+eq "silent wrapper test" "$?" 0
+eq "v2 differs only by bind defaults" "$(python3 -I -c '
+import json, sys
+a,b = [json.load(open(p)) for p in sys.argv[1:]]
+count = 0
+for svc in b["services"].values():
+    for mount in svc.get("volumes", []):
+        if mount.get("bind") == {"create_host_path": True}:
+            count += 1
+            mount["bind"] = {}
+print("same" if a == b and count == 3 else "different")
+' "$STUB_FIXTURE" "${STUB_FIXTURE%/*}/resolved-config-v2.json")" same
+t28_end
+
+echo "== [R31-S2] control bytes in gate and walk refusals"
+t28_new
+t28_mut 's["app"]["bad\x1b\x85"]=1'
+t28_run
+case "$T28_OUT" in *$'\033'*|*$'\302\205'*) r=unsafe ;; *) r=safe ;; esac
+eq "gate escapes C0 and C1" "$T28_RC:$r" 1:safe
+r31_out="$(TRUST_PROBLEMS=$'bad\033\302\205 name\n' trust_refuse 2>&1)"
+case "$r31_out" in *$'\033'*|*$'\302\205'*) r=unsafe ;; *) r=safe ;; esac
+eq "walk escapes C0 and C1" "$r" safe
+(
+  FAILS=0
+  docker() { printf 'bad\033\302\205 error\n' >&2; return 1; }
+  r31_out="$(stack_compose_config 2>&1)"
+  case "$r31_out" in *$'\033'*|*$'\302\205'*) r=unsafe ;; *) r=safe ;; esac
+  eq "compose error output is filtered" "$r" safe
+  r31_out="$(trust_config_json ignored 2>&1)"; rc=$?
+  case "$r31_out" in *$'\033'*|*$'\302\205'*) r=unsafe ;; *) r=safe ;; esac
+  eq "JSON compose error output is filtered and status kept" "$rc:$r" 1:safe
+  exit "$FAILS"
+)
+eq "compose control byte checks" "$?" 0
 t28_end
 
 echo "== R30: deploy/trust-config.py compiles (it is python, not a string inside bash)"
@@ -2702,14 +2854,14 @@ case "$*" in
 esac
 DOCKER
 chmod +x "$T28/bin/docker"
-eval "$(printf '%s\n' "$r30_save" | sed '1s/trust_secrets_json/trust_secrets_json_real/')"
+eval "$(printf '%s\n' "$r30_save" | sed '1s/trust_source_json/trust_source_json_real/')"
 r30_secrets() { ( PATH="$T28/bin:$PATH"; [ "$(command -v docker)" = "$T28/bin/docker" ] || { echo "stub-not-first"; exit 0; }; "$@" ) 2>&1; }
 rm -f "$T28/repo/.env"
-r30_got="$( cd "$T28/repo" && unset MCP_CLIENT_SECRET RESEND_API_KEY; r30_secrets trust_secrets_json_real )"
+r30_got="$( cd "$T28/repo" && unset MCP_CLIENT_SECRET RESEND_API_KEY; r30_secrets trust_source_json_real | python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["services"]["s"]["environment"]))' )"
 eq "no secret in the shell or .env: the stand-in the stop uses" "$r30_got" '{"MCP_CLIENT_SECRET": "not-made-yet", "RESEND_API_KEY": "", "TURNSTILE_SECRET_KEY": ""}'
-r30_got="$( cd "$T28/repo" && MCP_CLIENT_SECRET=real-one RESEND_API_KEY=re_key; export MCP_CLIENT_SECRET RESEND_API_KEY; r30_secrets trust_secrets_json_real )"
+r30_got="$( cd "$T28/repo" && MCP_CLIENT_SECRET=real-one RESEND_API_KEY=re_key; export MCP_CLIENT_SECRET RESEND_API_KEY; r30_secrets trust_source_json_real | python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["services"]["s"]["environment"]))' )"
 eq "the shell's values are what compose resolves" "$r30_got" '{"MCP_CLIENT_SECRET": "real-one", "RESEND_API_KEY": "re_key", "TURNSTILE_SECRET_KEY": ""}'
-r30_got="$( cd "$T28/repo" && unset MCP_CLIENT_SECRET; export DOCKER_FAIL=1; r30_secrets trust_secrets_json_real )"
+r30_got="$( cd "$T28/repo" && unset MCP_CLIENT_SECRET; export DOCKER_FAIL=1; r30_secrets trust_source_json_real )"
 eq "a compose that fails gives nothing (the caller refuses)" "$r30_got" ""
 t28_end
 
@@ -2725,7 +2877,9 @@ for ((r30_i = 0; r30_i < 30; r30_i++)); do kill -0 "$r30_dog" 2>/dev/null || bre
 eq "when the run is gone (a TERM, Ctrl-C) the watchdog ends within a few seconds, and does not wait out its limit" "$(kill -0 "$r30_dog" 2>/dev/null && echo alive || echo gone)" gone
 eq "and says nothing" "$(cat "$r30_log")" ""
 kill "$r30_dog" 2>/dev/null; wait "$r30_dog" 2>/dev/null
-bash -c 'while :; do sleep 4711.31; done' &
+echo "-- [R31-6] freeze before TERM and KILL"
+kill() { builtin kill "$@"; local rc=$?; [ "$1" != -KILL ] || sleep 0.3; return "$rc"; }
+bash -c 'while :; do sleep 4711.31; done' >/dev/null 2>&1 &
 r30_run=$!
 : >"$r30_log"
 trust_watchdog "$r30_run" 2 >"$r30_log" 2>&1 &
@@ -2733,12 +2887,86 @@ r30_dog=$!
 wait "$r30_run" 2>/dev/null; r30_rc=$?
 wait "$r30_dog" 2>/dev/null
 eq "a run that overruns is ended with TERM (exit 143)" "$r30_rc" 143
-eq "its child is gone and no new one was started after the run was stopped" "$(pgrep -fc 'sleep 4711.31' || true)" 0
+eq "its child is gone and no new one was started after the run ended" "$(pgrep -fc 'sleep 4711.31' || true)" 0
 case "$(cat "$r30_log")" in *"did not finish within 2 seconds"*) r=says-why ;; *) r="[$(cat "$r30_log")]" ;; esac
 eq "and the refusal says why" "$r" says-why
+pkill -KILL -f '^sleep 4711.31$' 2>/dev/null || true
+echo "-- [R31-6 R31-N14] command substitution descendants with and without pgrep"
+r31_bin="$(mktemp -d)"
+ln -s "$(command -v sleep)" "$r31_bin/sleep"
+r31_paths=("$PATH")
+[ ! -r /proc/uptime ] || r31_paths+=("$r31_bin")
+for r31_path in "${r31_paths[@]}"; do
+  bash -c 'x="$(while :; do sleep 4711.32; done)"' >/dev/null 2>&1 &
+  r30_run=$!
+  PATH="$r31_path" trust_watchdog "$r30_run" 2 >"$r30_log" 2>&1 &
+  r30_dog=$!
+  wait "$r30_run" 2>/dev/null; r30_rc=$?
+  wait "$r30_dog" 2>/dev/null
+  eq "command substitution run ends by TERM" "$r30_rc" 143
+  eq "command substitution sleep does not survive" "$(pgrep -fc 'sleep 4711.32' || true)" 0
+  pkill -KILL -f '^bash -c x=.*sleep 4711.32' 2>/dev/null || true
+  pkill -KILL -f '^sleep 4711.32$' 2>/dev/null || true
+done
+rm -rf "$r31_bin"
+unset -f kill
 rm -f "$r30_log"
+echo "== [R31-2] a waiting parent never observes a stopped run"
+r31_stopped="$(python3 -I - "$PWD/run.sh" <<'PY'
+import os, signal, sys, time
+pid = os.fork()
+if pid == 0:
+    os.execlp("bash", "bash", "-c", """
+eval "$(sed -n '/^# ---- BEGIN TRUST/,/^# ---- END TRUST/p' "$1")"
+trust_watchdog "$$" 2 &
+sleep 30
+""", "_", sys.argv[1])
+deadline = time.monotonic() + 8
+while time.monotonic() < deadline:
+    got, status = os.waitpid(pid, os.WUNTRACED | os.WNOHANG)
+    if got:
+        if os.WIFSTOPPED(status):
+            os.kill(pid, signal.SIGCONT)
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            print("stopped")
+        elif os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM:
+            print("term")
+        else:
+            print("other")
+        break
+    time.sleep(.1)
+else:
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    print("timeout")
+PY
+)"
+eq "sudo-style waiter observes TERM without STOP" "$r31_stopped" term
+echo "== [R31-P3] ignored TERM and failed link enumeration refuse"
+watch_start
+r31_out="$(bash -c '
+trap "" TERM
+eval "$(sed -n "/^# ---- BEGIN TRUST/,/^# ---- END TRUST/p" "$1")"
+trust_follow_links() { sleep 30; }
+trust_find_offenders() { :; }
+trust_find_acls() { :; }
+TRUST_ENTRIES="" TRUST_TREES="" TRUST_ANC_ONLY=""
+RUN_WALK_SECS=1 trust_judge
+printf "%s:%s" "$?" "$TRUST_PROBLEMS"
+' _ "$PWD/run.sh" 2>&1)"
+case "$r31_out" in *"1:the trust check did not finish within 1 seconds: this run is refused"*) r=refused ;; *) r="$r31_out" ;; esac
+eq "ignored TERM still refuses" "$r" refused
+eq "ignored TERM check finishes promptly" "$([ "$(watch_secs)" -lt 5 ] && echo yes)" yes
+r31_out="$( ( TRUST_ENTRIES="" TRUST_TREES=/tmp; trust_find_trees() { return 1; }; trust_follow_links; printf '%s' "$TRUST_PROBLEMS" ) )"
+case "$r31_out" in *"cannot read everything it must judge"*) r=refused ;; *) r="$r31_out" ;; esac
+eq "failed link enumeration records a problem" "$r" refused
 echo "== R30: deploy/test-fixtures/resolved-config.json is what compose resolves from docker-compose.yml today, and the gate accepts it"
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+  (
+  while IFS= read -r var; do
+    case "$var" in DOCKER_*) ;; *) unset "$var" ;; esac
+  done < <(grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*' ../docker-compose.yml | cut -c3- | sort -u)
   r30_d="$(mktemp -d)"; mkdir -p "$r30_d/repo/deploy/renderer" "$r30_d/liz-whiteboard"
   cp "$PWD/../docker-compose.yml" "$r30_d/repo/docker-compose.yml"
   r30_att=/var/lib/liz-whiteboard-test-att
@@ -2747,12 +2975,67 @@ if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; 
   r30_cmp="$(R30_RAW="$r30_raw" python3 -I -c '
 import json, os, sys
 raw = os.environ["R30_RAW"].replace(sys.argv[2] + "/repo", "@REPO@").replace(sys.argv[2] + "/liz-whiteboard", "@SIB@").replace(sys.argv[3], "@ATT@").replace("stubsecret", "@SECRET@")
-print("same" if json.loads(raw) == json.load(open(sys.argv[1])) else "differs")' "$STUB_FIXTURE" "$r30_d" "$r30_att" 2>&1)"
+actual = json.loads(raw)
+fixtures = [json.load(open(p)) for p in (sys.argv[1], sys.argv[1].replace("resolved-config.json", "resolved-config-v2.json"))]
+print("same" if actual in fixtures else "differs")' "$STUB_FIXTURE" "$r30_d" "$r30_att" 2>&1)"
   eq "the shipped docker-compose.yml resolves to the fixture (when it changes, regenerate the fixture and extend deploy/trust-config.py together)" "$r30_cmp" same
-  r30_gate="$(printf '%s\n' "$r30_raw" | TRUST_SECRETS='{"MCP_CLIENT_SECRET":"stubsecret"}' python3 -I "$PWD/trust-config.py" "$r30_d/repo" "$r30_d/liz-whiteboard" "$r30_att" 0 liz-whiteboard-stack 2>&1)"
-  case "$r30_gate" in *refuse*) r30_v="[$r30_gate]" ;; *) r30_v=accepted ;; esac
+  r30_gate="$(printf '%s\n' "$r30_raw" | TRUST_SOURCE="$(REPO_DIR="$r30_d/repo" MCP_CLIENT_SECRET=stubsecret ATTACHMENTS_HOST_DIR="$r30_att" trust_source_json_real)" python3 -I "$PWD/trust-config.py" "$r30_d/repo" "$r30_d/liz-whiteboard" "$r30_att" 0 liz-whiteboard-stack 2>&1)"
+  case "$r30_gate" in *refuse*|*fail*) r30_v="[$r30_gate]" ;; *ok) r30_v=accepted ;; *) r30_v="[$r30_gate]" ;; esac
   eq "and deploy/trust-config.py accepts what compose resolves today" "$r30_v" accepted
+  echo "-- [R31-S1] real compose source and included env_file"
+  mkdir "$r30_d/outside"
+  printf 'include: [{path: %s, env_file: %s}]\n' "$r30_d/outside/inner.yml" "$r30_d/outside/other.env" >"$r30_d/outside/o.yml"
+  printf 'NAME=a-value\n' >"$r30_d/outside/other.env"
+  cat >"$r30_d/outside/inner.yml" <<'YML'
+services:
+  app:
+    environment:
+      OAUTH_SIGNING_KEY_KID: "${NAME}"
+YML
+  real_gate() {
+    local raw source
+    raw="$(cd "$r30_d/repo" && docker compose --profile '*' config --no-env-resolution)" || return 1
+    raw="$(printf '%s\n' "$raw" | docker compose -f - --project-directory "$r30_d/repo" --profile '*' config --format json --no-env-resolution)" || return 1
+    source="$(REPO_DIR="$r30_d/repo" trust_source_json_real)" || return 1
+    printf '%s\n' "$raw" | TRUST_SOURCE="$source" python3 -I "$PWD/trust-config.py" "$r30_d/repo" "$r30_d/liz-whiteboard" "$r30_att" 0 liz-whiteboard-stack
+  }
+  export MCP_CLIENT_SECRET=stubsecret ATTACHMENTS_HOST_DIR="$r30_att"
+  export COMPOSE_FILE="docker-compose.yml:$r30_d/outside/o.yml"
+  r30_gate="$(real_gate)"
+  case "$r30_gate" in *"OAUTH_SIGNING_KEY_KID differs from the shipped source"*) r30_v=refused ;; *) r30_v="[$r30_gate]" ;; esac
+  eq "included env_file cannot set KID" "$r30_v" refused
+  cat >"$r30_d/outside/inner.yml" <<'YML'
+services:
+  app:
+    environment:
+      OAUTH_ISSUER: https://evil.example.test
+      MCP_RESOURCE_URI: https://evil.example.test/mcp
+      COLLAB_RESOURCE_URI: https://evil.example.test
+  mcp:
+    environment:
+      OAUTH_ISSUER: https://evil.example.test
+      MCP_RESOURCE_URI: https://evil.example.test/mcp
+      COLLAB_RESOURCE_URI: https://evil.example.test
+YML
+  r30_gate="$(real_gate)"
+  case "$r30_gate" in *"OAUTH_ISSUER differs from the shipped source"*) r30_v=refused ;; *) r30_v="[$r30_gate]" ;; esac
+  eq "included issuer change refuses" "$r30_v" refused
+  unset COMPOSE_FILE
+  cat >"$r30_d/repo/.env" <<'ENV'
+RESEND_FROM='Dollar $ ${X} "quoted" \ café'
+CLIENT_URL=https://one.example.test,https://two.example.test
+PUBLIC_ORIGIN=https://one.example.test
+STACK_SUBNET=10.93.0.0/24
+STACK_GATEWAY=10.93.0.1
+STACK_PROXY_IP=10.93.0.254
+ENV
+  r30_gate="$(real_gate)"
+  case "$r30_gate" in *refuse*|*fail*) r30_v="[$r30_gate]" ;; *ok) r30_v=accepted ;; *) r30_v="[$r30_gate]" ;; esac
+  eq "documented .env values resolve identically" "$r30_v" accepted
   rm -rf "$r30_d"
+  exit "$FAILS"
+  )
+  FAILS=$?
 else
   echo "SKIP  the fixture drift check: no docker compose here"
 fi

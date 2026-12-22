@@ -1,0 +1,229 @@
+{
+  "name": "liz-whiteboard-stack",
+  "networks": {
+    "default": {
+      "ipam": {
+        "config": [
+          {
+            "gateway": "10.89.0.1",
+            "subnet": "10.89.0.0/24"
+          }
+        ]
+      },
+      "name": "liz-whiteboard-stack_default"
+    }
+  },
+  "services": {
+    "app": {
+      "build": {
+        "context": "@SIB@",
+        "dockerfile": "Dockerfile"
+      },
+      "command": null,
+      "entrypoint": null,
+      "environment": {
+        "ALLOW_INSECURE_HTTP_HOSTNAMES": "",
+        "APP_BASE_URL": "http://localhost:8080",
+        "CLIENT_URL": "http://localhost:8080",
+        "COLLAB_RESOURCE_URI": "http://localhost:8080",
+        "ISSUE_ATTACHMENTS_DIR": "/app/attachments",
+        "MCP_CLIENT_SECRET": "@SECRET@",
+        "MCP_RESOURCE_URI": "http://localhost:8080/mcp",
+        "OAUTH_ACCESS_TOKEN_TTL": "600",
+        "OAUTH_ISSUER": "http://localhost:8080",
+        "OAUTH_REFRESH_KEY_FILE": "/run/oauth-refresh.key",
+        "OAUTH_REFRESH_TOKEN_TTL": "604800",
+        "OAUTH_SIGNING_KEY_FILE": "/run/oauth-private.pem",
+        "OAUTH_SIGNING_KEY_KID": "as-key",
+        "REQUIRE_NOEXEC_ATTACHMENTS": "1",
+        "RESEND_API_KEY": "",
+        "RESEND_FROM": "",
+        "STACK_GATEWAY": "10.89.0.1",
+        "STACK_SUBNET": "10.89.0.0/24",
+        "TRUSTED_PROXY_ALLOW_RANGES": "",
+        "TRUSTED_PROXY_IPS": "10.89.0.254",
+        "TURNSTILE_SECRET_KEY": "",
+        "TURNSTILE_SITE_KEY": ""
+      },
+      "expose": [
+        "3000"
+      ],
+      "healthcheck": {
+        "interval": "5s",
+        "retries": 30,
+        "test": [
+          "CMD",
+          "bun",
+          "-e",
+          "fetch('http://localhost:3000/.well-known/jwks.json').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ],
+        "timeout": "5s"
+      },
+      "networks": {
+        "default": {
+          "aliases": [
+            "liz-app"
+          ]
+        }
+      },
+      "restart": "unless-stopped",
+      "tmpfs": [
+        "/run/liz-keys:mode=0755,uid=0,gid=0,size=64k"
+      ],
+      "volumes": [
+        {
+          "source": "appdata",
+          "target": "/app/data",
+          "type": "volume",
+          "volume": {}
+        },
+        {
+          "source": "appattachments",
+          "target": "/app/attachments",
+          "type": "volume",
+          "volume": {}
+        },
+        {
+          "bind": {"create_host_path": true},
+          "read_only": true,
+          "source": "@REPO@/deploy/oauth-private.pem",
+          "target": "/run/oauth-private.pem",
+          "type": "bind"
+        },
+        {
+          "bind": {"create_host_path": true},
+          "read_only": true,
+          "source": "@REPO@/deploy/oauth-refresh.key",
+          "target": "/run/oauth-refresh.key",
+          "type": "bind"
+        }
+      ]
+    },
+    "mcp": {
+      "build": {
+        "context": "@REPO@",
+        "dockerfile": "Dockerfile"
+      },
+      "command": null,
+      "depends_on": {
+        "app": {
+          "condition": "service_healthy",
+          "required": true
+        },
+        "renderer": {
+          "condition": "service_started",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "environment": {
+        "COLLAB_RESOURCE_URI": "http://localhost:8080",
+        "COLLAB_TOKEN_URL": "http://app:3000/api/collab-token",
+        "DATABASE_URL": "file:/data/app.db",
+        "LIZ_CANVAS_ASSET_API_URL": "http://app:3000/api/canvas-assets",
+        "LIZ_CANVAS_BOARD_API_URL": "http://app:3000/api/canvas-boards",
+        "LIZ_ISSUE_BOARD_API_URL": "http://app:3000/api/issue-boards",
+        "LIZ_MCP_LIFECYCLE_API_URL": "http://app:3000/api/mcp-lifecycle",
+        "LIZ_MCP_TABLE_REFERENCE_API_URL": "http://app:3000/api/table-references",
+        "LIZ_RENDER_APP_URL": "http://liz-app:3000",
+        "LIZ_RENDER_CDP_URL": "http://renderer:9222",
+        "LIZ_RENDER_TOKEN_URL": "http://app:3000/api/render-token",
+        "LIZ_SOCKET_URL": "ws://app:3000",
+        "MCP_CLIENT_SECRET": "@SECRET@",
+        "MCP_LISTEN_ADDR": "0.0.0.0:3011",
+        "MCP_RESOURCE_URI": "http://localhost:8080/mcp",
+        "OAUTH_ISSUER": "http://localhost:8080",
+        "OAUTH_JWKS_URL": "http://app:3000/.well-known/jwks.json"
+      },
+      "expose": [
+        "3011"
+      ],
+      "networks": {
+        "default": null
+      },
+      "restart": "unless-stopped",
+      "volumes": [
+        {
+          "source": "appdata",
+          "target": "/data",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    },
+    "proxy": {
+      "command": null,
+      "depends_on": {
+        "app": {
+          "condition": "service_started",
+          "required": true
+        },
+        "mcp": {
+          "condition": "service_started",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "environment": {
+        "CADDY_LOG_LEVEL": "INFO",
+        "EDGE_TRUSTED_PROXY": "10.89.0.1/32",
+        "STACK_SUBNET": "10.89.0.0/24"
+      },
+      "image": "caddy:2",
+      "networks": {
+        "default": {
+          "ipv4_address": "10.89.0.254"
+        }
+      },
+      "ports": [
+        {
+          "host_ip": "127.0.0.1",
+          "mode": "ingress",
+          "protocol": "tcp",
+          "published": "8080",
+          "target": 8080
+        }
+      ],
+      "restart": "unless-stopped",
+      "volumes": [
+        {
+          "bind": {"create_host_path": true},
+          "read_only": true,
+          "source": "@REPO@/deploy/Caddyfile",
+          "target": "/etc/caddy/Caddyfile",
+          "type": "bind"
+        }
+      ]
+    },
+    "renderer": {
+      "build": {
+        "context": "@REPO@/deploy/renderer",
+        "dockerfile": "Dockerfile"
+      },
+      "command": null,
+      "entrypoint": null,
+      "expose": [
+        "9222"
+      ],
+      "networks": {
+        "default": null
+      },
+      "restart": "unless-stopped",
+      "shm_size": "1073741824"
+    }
+  },
+  "volumes": {
+    "appattachments": {
+      "driver": "local",
+      "driver_opts": {
+        "device": "@ATT@",
+        "o": "bind",
+        "type": "none"
+      },
+      "name": "liz-whiteboard-stack_appattachments"
+    },
+    "appdata": {
+      "name": "liz-whiteboard-stack_appdata"
+    }
+  }
+}

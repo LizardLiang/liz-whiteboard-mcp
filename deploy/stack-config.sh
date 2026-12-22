@@ -6,6 +6,7 @@
 
 # Where docker-compose.yml publishes Caddy when `docker compose config` shows no
 # port for the proxy service. The one place these defaults are written.
+STACK_DEFAULT_PROJECT=liz-whiteboard-stack
 CADDY_DEFAULT_HOST_IP=127.0.0.1
 CADDY_DEFAULT_PORT=8080
 
@@ -98,8 +99,8 @@ config_env_value() { # <service> <key> <compose config text>
 # starts it anyway). The flag first exists in Compose v2.35.0. `ports:` never
 # depends on an env_file's contents, and `${VAR}` interpolation still applies.
 # Compose v5.0.0 and later also tolerate an env_file missing on this host with
-# the flag; v2.35 to v2.40.3 still fail on one, so there the file must exist (it
-# can be empty). There is no second attempt with a smaller view: when this
+# the flag; v2.35 to v2.40.3 still fail on one. The gate refuses every env_file.
+# There is no second attempt with a smaller view: when this
 # cannot build the config (a compose without the flag, bad YAML, a missing
 # `extends` or env_file), or the config has no `services:`, it prints compose's
 # error and returns 1. A hint follows only when the error is the known cause.
@@ -119,12 +120,12 @@ stack_compose_config() {
   rm -f "$err_file"
   eval "${saved_int:-trap - INT}"; eval "${saved_term:-trap - TERM}"
   echo "[run] ERROR: \`docker compose --profile '*' config --no-env-resolution\` did not give a readable config, so the ports it publishes cannot be judged:" >&2
-  echo "${err:-(no error output, and no services in the config)}" >&2
+  printf '%s\n' "${err:-(no error output, and no services in the config)}" | LC_ALL=C sed $'s/\302[\200-\237]/?/g' | LC_ALL=C tr '\000-\010\013-\037\177' '?' >&2
   case "$err" in
     *"unknown flag: --no-env-resolution"*)
       echo "[run] this Docker Compose ($(docker compose version --short 2>/dev/null || echo unknown)) lacks --no-env-resolution: it needs Compose v2.35.0 or newer" >&2 ;;
     *"env file "*"not found"*|*"env_file"*"not found"*)
-      echo "[run] create the missing env_file (it can be empty): Compose v2.35 to v2.40.3 reads env_file even with --no-env-resolution; only v5.0.0 and later tolerate a missing one" >&2 ;;
+      echo "[run] remove the env_file from the compose file (the content gate refuses every env_file)" >&2 ;;
   esac
   return 1
 }

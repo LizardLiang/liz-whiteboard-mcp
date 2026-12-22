@@ -892,14 +892,16 @@ stop_run() { # <seconds to wait>
         status_read
         if [ "$STATUS_WORD" = done ] && [ "$STATUS_TOKEN" = "$token" ]; then
           echo "[run] stopped (done $STATUS_RC)"
-          return 0
+          stop_pending_check
+          return $?
         fi
         lock_inspect
         if [ "$LOCK_STATE" != live ] || [ "$LOCK_TOKEN" != "$token" ]; then
           status_read
           if [ "$STATUS_WORD" = done ] && [ "$STATUS_TOKEN" = "$token" ]; then
             echo "[run] stopped (done $STATUS_RC)"
-            return 0
+            stop_pending_check
+            return $?
           fi
           break
         fi
@@ -926,8 +928,35 @@ stop_run() { # <seconds to wait>
     lock_release "$LAUNCH_TOKEN"
     return "$rc"
   fi
+  rc=0
+  stop_pending_check || rc=$?
   lock_release "$token"
+  [ "$rc" -eq 0 ] || return "$rc"
   status_read
   echo "[run] no supervisor is running (state in $STATE_DIR${STATUS_WORD:+; last status: $STATUS_WORD $STATUS_RC})"
   return 0
+}
+
+# A recovery that did not stop its project leaves $STATE_DIR/stop-pending, which names it. 0 when
+# nothing is owed: no marker, or that project has no running container (the marker is removed).
+stop_pending_check() {
+  local marker="$STATE_DIR/stop-pending" project="" running call=docker
+  [ -e "$marker" ] || [ -L "$marker" ] || return 0
+  if [ -f "$marker" ] && [ ! -L "$marker" ]; then
+    { IFS= read -r project <"$marker"; } 2>/dev/null
+  fi
+  if ! [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+    echo "[run] ERROR: the last recovery did not stop its project and $marker names none: check docker compose ls, stop it, then remove that file" >&2
+    return 1
+  fi
+  ! declare -F dk >/dev/null || call=dk
+  if ! running="$("$call" ps -q --filter "label=com.docker.compose.project=$project")"; then
+    echo "[run] ERROR: the last recovery did not stop project $project and docker cannot say whether it still runs: docker compose -p $project stop" >&2
+    return 1
+  fi
+  if [ -n "$running" ]; then
+    echo "[run] ERROR: the last recovery did not stop project $project, whose containers still run: docker compose -p $project stop" >&2
+    return 1
+  fi
+  rm -f -- "$marker"
 }

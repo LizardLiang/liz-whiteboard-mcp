@@ -13,23 +13,24 @@
 # To extend it (an extra service, a mount, a label, a port): add the key and its exact
 # value to the table named below, and nothing wider. A changed docker-compose.yml needs
 # the same edit; deploy/test-run-helpers.sh resolves the shipped file and runs it
-# through this gate, so a mismatch fails the test.
+# through this gate when Docker is available.
 #   SERVICES            the service names, and per service the setting names it may have
 #   service_*(), check_service()  the value each setting may take
-#   ENV                 the environment variable names and the kind of value each may hold
+#   ENV, BUILDS, EXPOSE, NAMED, KEY_BINDS, DEPENDS  service and mount values
 #   top_volumes() / top_networks()  the named volumes and networks
+# A setting name listed in SERVICES is also mandatory (network_mode excepted; ports and
+# networks when network_mode is host).
 #
 # Parameters that legitimately vary come in as arguments or the environment:
 #   REPO, SIBLING   the checkout and the sibling liz-whiteboard (the build contexts)
 #   ATT             ATTACHMENTS_HOST_DIR, the one directory the attachments volume binds
 #   ALLOW_NET       1 when the owner set ALLOW_LAN_PROXY=1 (host-wide ports, network_mode: host)
 #   PROJECT         the project name compose resolved (COMPOSE_PROJECT_NAME or liz-whiteboard-stack)
-#   TRUST_SECRETS   JSON {NAME: value}: the secrets as compose resolves them from the shell and
-#                   .env, read in a compose run of their own so that text the config adds cannot
-#                   change them. A secret may appear only as the value of its own variable.
+#   TRUST_SOURCE    shipped compose JSON resolved with the shell and .env.
 #
 # Output: one tab-separated fact per line for the walk that follows (context, bind, device)
-# and `refuse<TAB>reason` for everything this gate does not allow.
+# and `refuse<TAB>reason` for disallowed settings, `fail<TAB>reason` for tool failures,
+# and a final `ok` when the gate completes.
 import ipaddress
 import json
 import os
@@ -38,25 +39,29 @@ import sys
 
 REPO = sys.argv[1]
 SIB = sys.argv[2]
-ATT = sys.argv[3] or "/var/lib/liz-whiteboard/attachments"
+ATT = sys.argv[3]
 ALLOW_NET = sys.argv[4] == "1"
 PROJECT = sys.argv[5]
-try:
-    SECRETS = json.loads(os.environ.get("TRUST_SECRETS") or "{}")
-except ValueError:
-    SECRETS = {}
+SECRETS = {}
+SOURCE = {}
+MIN_REDACT_SECRET = 4
+MIN_EMBEDDED_SECRET = 8
+MAX_DISPLAY = 80
+MAX_PORTS = 8
+PORT_LIMIT = 65536
+GIB = 1024 ** 3
 FACTS = []
 BAD = []
 
 
 def bad(why):
     # A refusal is printed to the terminal and the log: it carries no secret of 4 characters or more.
-    BAD.append(redact(why).replace("\t", "\\t").replace("\n", "\\n"))
+    BAD.append(re.sub(r"[\x00-\x1f\x7f-\x9f]", lambda m: "\\x{:02x}".format(ord(m[0])), redact(why)))
 
 
 def redact(text):
     for secret in SECRETS.values():
-        if isinstance(secret, str) and len(secret) >= 4:
+        if isinstance(secret, str) and len(secret) >= MIN_REDACT_SECRET:
             text = text.replace(secret, "<secret>").replace(json.dumps(secret)[1:-1], "<secret>")
     return text
 
@@ -64,10 +69,11 @@ def redact(text):
 def short(value):
     # Redacted before it is cut, so a cut cannot leave the front of a secret.
     text = redact(json.dumps(value, sort_keys=True) if not isinstance(value, str) else value)
-    return text if len(text) <= 80 else text[:77] + "..."
+    return text if len(text) <= MAX_DISPLAY else text[:MAX_DISPLAY - 3] + "..."
 
 
 def norm(value):
+    # Compose hides nested x- keys in JSON and does not act on them.
     # One form for what compose prints differently by release: numbers as text.
     if isinstance(value, bool) or value is None or isinstance(value, str):
         return value
@@ -147,6 +153,7 @@ HEALTH = {
 # Kinds of environment value. A literal is pinned; the others are shapes that cannot carry a secret
 # the shipped file does not put there (the secrets themselves are checked on the whole config).
 URL = re.compile(r"^https?://[A-Za-z0-9._\-\[\]:]+(/[A-Za-z0-9._~/\-]*)?$")
+KID = re.compile(r"^[A-Za-z0-9_.-]{0,128}$")
 TOKEN = re.compile(r"^[A-Za-z0-9_.\-]{0,32}$")
 DIGITS = re.compile(r"^[0-9]{1,10}$")
 ADDRS = re.compile(r"^[0-9A-Fa-f:./, ]*$")
@@ -160,7 +167,7 @@ ENV = {
         "MCP_CLIENT_SECRET": SECRET, "MCP_RESOURCE_URI": ("origin", "/mcp"),
         "OAUTH_ACCESS_TOKEN_TTL": "600", "OAUTH_ISSUER": URL,
         "OAUTH_REFRESH_KEY_FILE": "/run/oauth-refresh.key", "OAUTH_REFRESH_TOKEN_TTL": DIGITS,
-        "OAUTH_SIGNING_KEY_FILE": "/run/oauth-private.pem", "OAUTH_SIGNING_KEY_KID": TOKEN,
+        "OAUTH_SIGNING_KEY_FILE": "/run/oauth-private.pem", "OAUTH_SIGNING_KEY_KID": KID,
         "REQUIRE_NOEXEC_ATTACHMENTS": TOKEN, "RESEND_API_KEY": SECRET, "RESEND_FROM": TEXT,
         "STACK_GATEWAY": ADDRS, "STACK_SUBNET": ADDRS, "TRUSTED_PROXY_ALLOW_RANGES": TOKEN,
         "TRUSTED_PROXY_IPS": ADDRS, "TURNSTILE_SECRET_KEY": SECRET, "TURNSTILE_SITE_KEY": TEXT,
@@ -191,6 +198,16 @@ if ALLOW_NET:
         _names.add("network_mode")
 
 
+def source_value(where, value, expected, secret=None):
+    if norm(value) == norm(expected):
+        return True
+    if secret:
+        bad(where + " is not the value compose resolves for " + secret + " (a secret may be set only from its own variable)")
+    else:
+        bad(where + " differs from the shipped source: set it in .env or the shell")
+    return False
+
+
 def service_environment(name, env, issuer):
     env = mapping("services.{}.environment".format(name), env)
     only_keys("services." + name + ".environment", env, ENV[name])
@@ -203,6 +220,9 @@ def service_environment(name, env, issuer):
         value = norm(value)
         if kind is None:
             continue
+        expected = SOURCE["services"][name]["environment"][key]
+        if not source_value(where, value, expected, key if kind == SECRET else None):
+            continue
         if not isinstance(value, str):
             bad(where + " is not text")
         elif kind == SECRET:
@@ -213,7 +233,8 @@ def service_environment(name, env, issuer):
         elif isinstance(kind, tuple):
             same(where, value, (issuer or "") + kind[1])
         elif kind == "urls":
-            if not value or not all(URL.fullmatch(part.strip()) for part in value.split(",")):
+            parts = [part.strip() for part in value.split(",") if part.strip()]
+            if not parts or not all(URL.fullmatch(part) for part in parts):
                 bad("{} is not a comma list of http(s) addresses ({})".format(where, short(value)))
         elif not kind.fullmatch(value):
             bad("{} has a value of a shape the stack does not use ({})".format(where, short(value)))
@@ -223,7 +244,7 @@ def mount_entry(entry):
     entry = norm(entry)
     if isinstance(entry, dict):
         for key in ("volume", "bind"):
-            if entry.get(key) == {}:
+            if entry.get(key) == {} or (key == "bind" and entry.get(key) == {"create_host_path": True}):
                 del entry[key]
     return entry
 
@@ -262,7 +283,7 @@ def service_build(name, build):
 
 def service_ports(ports):
     entries = sequence("services.proxy.ports", ports)
-    if len(entries) > 8:
+    if len(entries) > MAX_PORTS:
         bad("services.proxy.ports lists more than 8 ports")
     for index, entry in enumerate(entries):
         where = "services.proxy.ports[{}]".format(index)
@@ -275,9 +296,12 @@ def service_ports(ports):
         same(where + ".protocol", entry.get("protocol", "tcp"), "tcp")
         same(where + ".target", entry.get("target"), "8080")
         published = entry.get("published", "")
-        if not (isinstance(published, str) and DIGITS.fullmatch(published) and 0 < int(published) < 65536):
+        if not (isinstance(published, str) and DIGITS.fullmatch(published) and 0 < int(published) < PORT_LIMIT):
             bad("{}.published is {}, not a port number".format(where, short(published)))
         host = entry.get("host_ip")
+        if isinstance(host, str) and "%" in host:
+            bad(where + ".host_ip contains a zone id")
+            continue
         try:
             address = ipaddress.ip_address(host.strip("[]")) if isinstance(host, str) else None
         except ValueError:
@@ -295,6 +319,8 @@ def service_networks(name, networks):
         same("services.app.networks.default", entry, {"aliases": ["liz-app"]})
     elif name == "proxy":
         only_keys("services.proxy.networks.default", entry, {"ipv4_address"})
+        if not source_value("services.proxy.networks.default.ipv4_address", entry.get("ipv4_address"), SOURCE["services"]["proxy"]["networks"]["default"]["ipv4_address"]):
+            return
         try:
             ipaddress.IPv4Address(entry.get("ipv4_address", ""))
         except ValueError:
@@ -318,8 +344,8 @@ def check_service(name, svc, issuer):
     svc = mapping(where, svc)
     only_keys(where, svc, SERVICES[name], nulls_ok=True)
     for key in sorted(SERVICES[name]):
-        if key == "network_mode" or svc.get(key) is None:
-            if key != "network_mode" and not (key == "networks" and svc.get("network_mode") == "host"):
+        if key != "network_mode" and svc.get(key) is None:
+            if not (key in ("networks", "ports") and svc.get("network_mode") == "host"):
                 bad("{}.{} is missing: the stack sets it".format(where, key))
     for key, value in svc.items():
         if key not in SERVICES[name] or value is None:
@@ -347,10 +373,12 @@ def check_service(name, svc, issuer):
         elif key == "tmpfs":
             same(where + ".tmpfs", value, ["/run/liz-keys:mode=0755,uid=0,gid=0,size=64k"])
         elif key == "shm_size":
-            if str(value) not in ("1073741824", "1gb", "1GB", "1g"):
+            if str(value) not in (str(GIB), "1gb", "1GB", "1g"):
                 bad(where + ".shm_size is " + short(value) + ", the stack ships 1gb")
         elif key == "network_mode":
             same(where + ".network_mode", value, "host")
+        else:
+            bad("{}.{} has no value rule in check_service() (deploy/trust-config.py)".format(where, key))
 
 
 def top_networks(networks):
@@ -366,6 +394,11 @@ def top_networks(networks):
         bad("networks.default.ipam.config is not one subnet")
         return
     only_keys("networks.default.ipam.config[0]", configs[0], {"subnet", "gateway"})
+    expected = SOURCE["networks"]["default"]["ipam"]["config"][0]
+    equal = [source_value("networks.default.ipam.config[0]." + key, configs[0].get(key), expected[key])
+             for key in ("subnet", "gateway")]
+    if not all(equal):
+        return
     try:
         subnet = ipaddress.ip_network(configs[0].get("subnet"), strict=True)
         gateway = ipaddress.ip_address(configs[0].get("gateway"))
@@ -395,7 +428,7 @@ def top_volumes(volumes):
 
 def scan_secrets(config):
     # A secret may appear only as the value of its own variable in the service that ships it.
-    own = {("app", "MCP_CLIENT_SECRET"), ("mcp", "MCP_CLIENT_SECRET"), ("app", "RESEND_API_KEY"), ("app", "TURNSTILE_SECRET_KEY")}
+    own = {(name, key) for name, env in ENV.items() for key, kind in env.items() if kind == SECRET}
     secrets = {k: v for k, v in SECRETS.items() if isinstance(v, str) and v}
 
     def walk(where, value, spot):
@@ -409,7 +442,7 @@ def scan_secrets(config):
         elif isinstance(value, (str, int, float)) and not isinstance(value, bool) and spot not in own:
             value = str(value)
             for name, secret in secrets.items():
-                if value == secret or (len(secret) >= 8 and secret in value):
+                if value == secret or (len(secret) >= MIN_EMBEDDED_SECRET and secret in value):
                     bad("the value of {} appears in {}: a secret may be set only as its own variable in the service that ships it".format(name, where))
 
     for key, value in config.items():
@@ -438,7 +471,7 @@ def check(config):
     for name in SERVICES:
         if name not in services:
             bad("the shipped service {} is missing".format(name))
-    issuer = norm(mapping("services.app.environment", mapping("services.app", services.get("app")).get("environment"))).get("OAUTH_ISSUER")
+    issuer = norm(SOURCE["services"]["app"]["environment"]["OAUTH_ISSUER"])
     if issuer is not None and not (isinstance(issuer, str) and URL.fullmatch(issuer) and "/" not in issuer.split("//", 1)[1]):
         bad("services.app.environment.OAUTH_ISSUER is {}, not an origin (scheme, host, port)".format(short(issuer)))
         issuer = None
@@ -454,6 +487,21 @@ def check(config):
 
 
 try:
+    SOURCE = json.loads(os.environ["TRUST_SOURCE"])
+    for name, env in ENV.items():
+        for key in env:
+            if not isinstance(norm(SOURCE["services"][name]["environment"][key]), str):
+                raise ValueError("invalid source environment")
+    SECRETS = {key: SOURCE["services"]["app"]["environment"][key]
+               for key, kind in ENV["app"].items() if kind == SECRET}
+    for key in ("subnet", "gateway"):
+        SOURCE["networks"]["default"]["ipam"]["config"][0][key]
+    SOURCE["services"]["proxy"]["networks"]["default"]["ipv4_address"]
+except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+    print("fail\tcannot read the secrets as compose resolves them (invalid shipped source config)")
+    sys.exit(0)
+
+try:
     check(mapping("the config", json.load(sys.stdin)))
 except (TypeError, ValueError, KeyError, AttributeError, IndexError) as exc:
     bad("invalid resolved compose config: " + str(exc))
@@ -461,3 +509,4 @@ for why in BAD:
     print("refuse\t" + why)
 for fact in FACTS:
     print("\t".join(fact))
+print("ok")

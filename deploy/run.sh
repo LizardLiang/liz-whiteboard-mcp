@@ -458,46 +458,53 @@ trust_add_context() { # <ctx> <dockerfile>
 # pass 1 like the scripts): the shipped services and, for each, the settings and values it may
 # carry. Anything else refuses. The README, "The content gate", says how to extend it.
 
-# The secrets as compose resolves them from the shell and .env, read in a compose run of their own
-# (the config being judged cannot change what this reads): JSON {NAME: value}. A stop that has none
-# yet uses the same stand-in as resolve_stack_config.
-trust_secrets_json() {
-  local probe='services:
-  s:
-    image: x
-    environment:
-      MCP_CLIENT_SECRET: ${MCP_CLIENT_SECRET:-}
-      RESEND_API_KEY: ${RESEND_API_KEY:-}
-      TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
-'
-  if [[ -z "${MCP_CLIENT_SECRET:-}" ]] && ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?MCP_CLIENT_SECRET=' "$REPO_DIR/.env" 2>/dev/null; then
+# The values as the checkout's docker-compose.yml resolves with the shell and .env, as JSON, in a
+# compose run of its own: no COMPOSE_FILE, override or included text of another file can change
+# them, so the gate requires the judged values to equal these. A stop that has no secret yet uses
+# the same stand-in as resolve_stack_config.
+trust_secret_in_env() {
+  grep -Eq '^[[:space:]]*(export[[:space:]]+)?MCP_CLIENT_SECRET=' "$REPO_DIR/.env" 2>/dev/null
+}
+
+trust_source_json() {
+  if [[ -z "${MCP_CLIENT_SECRET:-}" ]] && ! trust_secret_in_env; then
     export MCP_CLIENT_SECRET=not-made-yet
   fi
-  # A here-string, not a pipe from printf: compose may end before it reads, and a SIGPIPE would fail the pipeline.
-  GIT_TERMINAL_PROMPT=0 docker compose -f - --project-directory "$REPO_DIR" config --format json 2>/dev/null <<<"$probe" |
-    python3 -I -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["services"]["s"]["environment"]))' 2>/dev/null
+  GIT_TERMINAL_PROMPT=0 docker compose -f - --project-directory "$REPO_DIR" config --format json <"$REPO_DIR/docker-compose.yml" 2>/dev/null
+}
+
+# Text another account may have chosen (a file name, compose's error) reaches the terminal
+# without control characters: C0 but tab and newline, DEL and UTF-8 encoded C1 become '?'.
+trust_printable() {
+  LC_ALL=C sed $'s/\302[\200-\237]/?/g' | LC_ALL=C tr '\000-\010\013-\037\177' '?'
 }
 
 trust_config_lines() { # <resolved compose JSON>
-  local sibling="$(dirname "$REPO_DIR")/liz-whiteboard" allow_net=0 out secrets
+  local sibling="$(dirname "$REPO_DIR")/liz-whiteboard" allow_net=0 out source
   [ "${ALLOW_LAN_PROXY:-0}" != 1 ] || allow_net=1
   if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import json, ipaddress' >/dev/null 2>&1; then
-    printf 'refuse\tthis check reads the resolved compose config with python3 (json and ipaddress modules): install python3\n'
+    printf 'fail\tthis check reads the resolved compose config with python3 (json and ipaddress modules): install python3\n'
     return 0
   fi
-  if ! secrets="$( (trust_secrets_json) )" || [ -z "$secrets" ]; then
-    printf 'refuse\tcannot read the secrets as compose resolves them (docker compose config on a probe failed)\n'
+  if ! source="$( (trust_source_json) )" || [ -z "$source" ]; then
+    printf 'fail\tcannot read the secrets as compose resolves them (docker compose config on the shipped docker-compose.yml failed)\n'
     return 0
   fi
-  if out="$(printf '%s\n' "$1" | TRUST_SECRETS="$secrets" python3 -I "$REPO_DIR/deploy/trust-config.py" "$REPO_DIR" "$sibling" "${ATTACHMENTS_HOST_DIR:-}" "$allow_net" "${COMPOSE_PROJECT_NAME:-liz-whiteboard-stack}" 2>/dev/null)"; then
+  if out="$(printf '%s\n' "$1" | TRUST_SOURCE="$source" python3 -I "$REPO_DIR/deploy/trust-config.py" "$REPO_DIR" "$sibling" "${ATTACHMENTS_HOST_DIR:-}" "$allow_net" "${COMPOSE_PROJECT_NAME:-$STACK_DEFAULT_PROJECT}" 2>/dev/null)"; then
     printf '%s\n' "$out"
   else
-    printf 'refuse\tcannot read the resolved compose config with deploy/trust-config.py\n'
+    printf 'fail\tcannot read the resolved compose config with deploy/trust-config.py\n'
   fi
 }
 
 trust_config_json() { # <resolved compose YAML>
-  printf '%s\n' "$1" | GIT_TERMINAL_PROMPT=0 docker compose -f - --project-directory "$REPO_DIR" --profile '*' config --format json --no-env-resolution
+  local err out rc=0
+  err="$(mktemp)" || return 1
+  out="$(printf '%s\n' "$1" | GIT_TERMINAL_PROMPT=0 docker compose -f - --project-directory "$REPO_DIR" --profile '*' config --format json --no-env-resolution 2>"$err")" || rc=$?
+  trust_printable <"$err" >&2
+  rm -f "$err"
+  printf '%s\n' "$out"
+  return "$rc"
 }
 
 trust_add_input_names() {
@@ -591,7 +598,7 @@ trust_follow_links() {
   new_trees="$TRUST_TREES"
   while [ "$round" -lt 6 ] && [ -n "${new_trees//$'\n'/}" ]; do
     round=$((round + 1))
-    links="$(trust_find_trees "$new_trees" -type l -exec sh -c 'for l; do readlink -f -- "$l" || echo "BROKEN:$l"; done' sh '{}' + 2>/dev/null)" || links=""
+    links="$(trust_find_trees "$new_trees" -type l -exec sh -c 'for l; do readlink -f -- "$l" || echo "BROKEN:$l"; done' sh '{}' + 2>/dev/null)" || TRUST_PROBLEMS+="cannot read everything it must judge"$'\n'
     new_trees=""
     while IFS= read -r t; do
       [ -n "$t" ] || continue
@@ -730,45 +737,76 @@ trust_reason() { # <path>
     fi
   fi
 }
+trust_children() { # <pid>
+  local f stat child state ppid rest
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep -P "$1" 2>/dev/null
+  else
+    for f in /proc/[0-9]*/stat; do
+      stat="$(<"$f")" 2>/dev/null || continue
+      stat="${stat##*) }"
+      read -r state ppid rest <<<"$stat"
+      child="${f#/proc/}"
+      [ "$ppid" = "$1" ] && printf '%s\n' "${child%/stat}"
+    done
+  fi
+}
+
 # Ends the run when its judgement overruns <seconds>: started in the background by trust_judge.
-# It polls, so it ends within a second when the run is gone (a TERM or Ctrl-C). The run is stopped first (a
-# run left going would start the next find), its children are killed (their own children first),
-# then the run is told to end and resumed to act on it.
+# It polls, so it ends within a second when the run is gone (a TERM or Ctrl-C). The run itself is
+# never stopped (sudo suspends itself when its child stops). Its descendants are frozen top down,
+# so none starts another, then the run gets TERM and the frozen ones are killed. A run that ignores
+# TERM lives on: what it starts is ended again every few seconds until it refuses by its own clock.
 trust_watchdog() { # <pid of the run> <seconds>
-  local me="$1" left="$2" total="$2" dogpid="${BASHPID:-}" sleeper c
-  trust_kill_tree() { # <pid>
+  local me="$1" left="$2" total="$2" dogpid="${BASHPID:-}" c i
+  local -a frozen
+  # bash 3.2 has no BASHPID: the parent of an exec'd shell is this one.
+  [ -n "$dogpid" ] || dogpid="$(exec sh -c 'echo "$PPID"')"
+  trust_freeze() {
     local k
-    if command -v pgrep >/dev/null 2>&1; then
-      for k in $(pgrep -P "$1" 2>/dev/null); do trust_kill_tree "$k"; done
-    fi
-    kill -KILL "$1" 2>/dev/null || true
+    [ "$1" != "$dogpid" ] || return 0
+    kill -STOP "$1" 2>/dev/null || return 0
+    frozen+=("$1")
+    for k in $(trust_children "$1"); do trust_freeze "$k"; done
   }
-  trap 'kill "$sleeper" 2>/dev/null || true; exit 0' TERM
+  trap '' HUP
   while [ "$left" -gt 0 ]; do
     kill -0 "$me" 2>/dev/null || exit 0
-    sleep 1 &
-    sleeper=$!
-    wait "$sleeper" || exit 0
+    sleep 1
     left=$((left - 1))
   done
   kill -0 "$me" 2>/dev/null || exit 0
   echo "[run] ERROR: the trust check did not finish within $total seconds (a file system or name service that does not answer?): this run is refused" >&2
-  kill -STOP "$me" 2>/dev/null || exit 0
-  if [ -n "$dogpid" ] && [ "$dogpid" != "$me" ] && command -v pgrep >/dev/null 2>&1; then
-    for c in $(pgrep -P "$me" 2>/dev/null); do
-      [ "$c" = "$dogpid" ] || trust_kill_tree "$c"
+  while kill -0 "$me" 2>/dev/null; do
+    frozen=()
+    for c in $(trust_children "$me"); do trust_freeze "$c"; done
+    kill -TERM "$me" 2>/dev/null || true
+    for c in ${frozen[@]+"${frozen[@]}"}; do kill -KILL "$c" 2>/dev/null || true; done
+    # The run's own exit cleanup gets time before anything it started is ended.
+    for i in 1 2 3 4 5; do
+      sleep 1
+      kill -0 "$me" 2>/dev/null || break
     done
+  done
+}
+
+trust_clock() {
+  local uptime rest
+  if read -r uptime rest 2>/dev/null </proc/uptime; then
+    printf '%s\n' "$((10#${uptime%.*} * 100 + 10#${uptime#*.}))"
+  else
+    printf '%s\n' "$(( $(date +%s) * 100 ))"
   fi
-  kill -TERM "$me" 2>/dev/null || true
-  kill -CONT "$me" 2>/dev/null || true
 }
 
 # Judges TRUST_ENTRIES and TRUST_TREES: links followed, the finds, the ACLs, the
 # directories above. Fills TRUST_PROBLEMS (one line per refused path, the first few
 # in full) and returns 1 when any.
 trust_judge() {
-  local l n=0 shown=0 hits anc me="${BASHPID:-$$}" secs="${RUN_WALK_SECS:-120}" dog
+  local l n=0 shown=0 hits anc me="${BASHPID:-$$}" secs="${RUN_WALK_SECS:-120}" dog start end
   if ! [[ "$secs" =~ ^[0-9]+$ ]] || [ "$secs" -lt 1 ]; then secs=120; fi
+  start="$(trust_clock)"
+  secs=$((10#$secs))
   trust_watchdog "$me" "$secs" &
   dog=$!
   TRUST_PROBLEMS=""
@@ -790,8 +828,12 @@ trust_judge() {
       if ! trust_ancestors "$l"; then TRUST_PROBLEMS+="$TRUST_WHY"$'\n'; break; fi
     done <<<"$anc"
   fi
-  kill "$dog" 2>/dev/null || true
+  end="$(trust_clock)"
+  kill -KILL "$dog" 2>/dev/null || true
   wait "$dog" 2>/dev/null || true
+  if (( end - start >= secs * 100 )); then
+    TRUST_PROBLEMS+="the trust check did not finish within $secs seconds: this run is refused"$'\n'
+  fi
   [ -z "$TRUST_PROBLEMS" ]
 }
 
@@ -800,7 +842,7 @@ trust_refuse() {
   local who="you"
   [ "$TRUST_ME" != 0 ] || who="root"
   echo "[run] ERROR: this checkout is not safe to run as $who:" >&2
-  printf '%s' "$TRUST_PROBLEMS" | sed 's/^/[run]   /' >&2
+  printf '%s' "$TRUST_PROBLEMS" | trust_printable | sed 's/^/[run]   /' >&2
   [ -z "$TRUST_HUNG" ] || echo "[run] A name-service lookup failed ($TRUST_HUNG): this check cannot tell whether a group is shared, so it refuses every path a group can write." >&2
   echo "[run] This run sources the scripts in deploy/, reads the keys, .env, the compose files and the env files, builds the images from their build folders (the sibling liz-whiteboard included) and mounts files from the host. Another user who can change any of them (the write bit for others or for a shared group, an ACL, or a file they own) could plant a key, an .env, a docker-compose.override.yml or code that runs here, and a privileged container is host root. Fix the paths named above: chmod -R go-w <path>; setfacl -R -b <path> (removes ACLs); chown -R <you> <path>; a group of its own, with no other member, may keep g+w. Then run deploy/run.sh again. If a name service did not answer, the check refuses because it cannot tell whether a group is shared: chmod -R g-w the checkout removes the question. Keep the checkout on the Linux file system: a Windows drive mounted in WSL shows every file as writable by all." >&2
   return 1
@@ -834,7 +876,7 @@ trust_phase1() {
 # Pass 2 judges the saved resolved config as JSON, or the checkout and compose
 # file names when a stop cannot read the config.
 trust_phase2() { # <resolved compose JSON>
-  local kind a b pre gate="" ok=1
+  local kind a b pre gate="" fail="" answered=0 ok=1
   TRUST_ENTRIES=$'\n' TRUST_TREES=$'\n' TRUST_PRUNE=$'\n' TRUST_ANC_ONLY=$'\n'
   TRUST_PROBLEMS=""
   trust_add_entry "$REPO_DIR"
@@ -846,18 +888,32 @@ trust_phase2() { # <resolved compose JSON>
   if [ -n "$1" ]; then
     while IFS=$'\t' read -r kind a b; do
       case "$kind" in
+        ok) answered=1 ;;
+        fail) fail+="$a"$'\n' ;;
         refuse) gate+="$a"$'\n' ;;
         context) trust_add_context "$a" "$b" ;;
         bind) trust_add_entry "$a" ;;
         device) trust_data_dir "$a" ;;
       esac
     done < <(trust_config_lines "$1")
+    if [ "$answered" -ne 1 ] && [ -z "$fail" ]; then fail+="cannot read the resolved compose config with deploy/trust-config.py (no final answer)"$'\n'; fi
   fi
   pre="$TRUST_PROBLEMS"
   trust_judge && [ -z "$pre" ] || { TRUST_PROBLEMS="$pre$TRUST_PROBLEMS"; ok=0; }
+  if [ -n "$fail" ]; then
+    echo "[run] ERROR: the compose config could not be judged, so it is not run:" >&2
+    printf '%s' "$fail" | trust_printable | sed 's/^/[run]   /' >&2
+  fi
   [ -z "$gate" ] || trust_refuse_gate "$gate"
   [ "$ok" -eq 1 ] || trust_refuse
-  [ "$ok" -eq 1 ] && [ -z "$gate" ]
+  [ "$ok" -eq 1 ] && [ -z "$gate" ] && [ -z "$fail" ]
+}
+trust_attachments_judge() {
+  local pre
+  TRUST_ENTRIES=$'\n' TRUST_TREES=$'\n' TRUST_PRUNE=$'\n' TRUST_ANC_ONLY=$'\n' TRUST_PROBLEMS=""
+  trust_data_dir "$ATTACHMENTS_HOST_DIR"
+  pre="$TRUST_PROBLEMS"
+  trust_judge && [ -z "$pre" ] || { TRUST_PROBLEMS="$pre$TRUST_PROBLEMS"; trust_refuse; return 1; }
 }
 # ---- END TRUST ----
 # Pass 1 of the trust check, before the first `source`: the scripts below run with
@@ -885,7 +941,7 @@ export ATTACHMENTS_HOST_DIR="${ATTACHMENTS_HOST_DIR:-$PWD/deploy/attachments}"
 # A stop resolves the config without provisioning secrets, using a stand-in
 # MCP_CLIENT_SECRET when the shell and .env have none.
 resolve_stack_config() {
-  if [[ -z "${MCP_CLIENT_SECRET:-}" ]] && ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?MCP_CLIENT_SECRET=' .env 2>/dev/null; then
+  if [[ -z "${MCP_CLIENT_SECRET:-}" ]] && ! trust_secret_in_env; then
     ( export MCP_CLIENT_SECRET=not-made-yet; stack_compose_config )
   else
     stack_compose_config
@@ -950,6 +1006,7 @@ cleanup_run() {
   [[ "$CONFIG_MINE" -eq 0 ]] || rm -f -- "$STATE_DIR/config.yml"
 }
 trap cleanup_run EXIT
+stop_pending_check || exit 1
 # Files an older run.sh left (it sourced state.sh; nothing is sourced now).
 rm -f -- "$STATE_DIR/state.sh" "$STATE_DIR/supervisor.pid" "$STATE_DIR/status.tmp"
 
@@ -1024,7 +1081,7 @@ fi
 # .env is auto-loaded by docker compose for ${VAR} interpolation. It holds
 # MCP_CLIENT_SECRET, so an existing one is judged on every run.
 if [[ -e .env || -L .env ]]; then secret_file_check .env || exit 1; fi
-if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?MCP_CLIENT_SECRET=' .env 2>/dev/null; then
+if ! trust_secret_in_env; then
   if ! CLIENT_SECRET="$(openssl rand -hex 24)" || [[ -z "$CLIENT_SECRET" ]]; then
     echo "[run] ERROR: could not generate MCP_CLIENT_SECRET (needs openssl; its message is above)" >&2
     exit 1
@@ -1039,21 +1096,7 @@ fi
 #   OAUTH_REFRESH_TOKEN_TTL=604800   # refresh token TTL in seconds (default 604800 = 7 days)
 
 trust_attachments_dir || exit 1
-STACK_CONFIG="$(stack_compose_config)" || exit 1
-# Save the resolved config with the real secret for the trust gate and supervisor.
-# Until the supervisor holds it, this run owns the file and removes it on exit.
-CONFIG_MINE=1
-if ! secret_file_write "$STATE_DIR/config.yml" "$STACK_CONFIG" replace; then
-  echo "[run] ERROR: cannot write $STATE_DIR/config.yml" >&2
-  exit 1
-fi
-TRUST_JSON="$(trust_config_json "$(cat -- "$STATE_DIR/config.yml")")" || { echo "[run] ERROR: docker compose cannot read the saved config as JSON (its message is above): nothing is started" >&2; exit 1; }
-if [ -z "$TRUST_JSON" ]; then
-  echo "[run] ERROR: compose returned an empty resolved JSON config" >&2
-  exit 1
-fi
-trust_phase2 "$TRUST_JSON" || exit 1
-
+trust_attachments_judge || exit 1
 # Attachments live in a host directory that must be a noexec mount on the host:
 # Docker does not apply mount options to a bind volume, it only inherits the
 # flags of the host mount (see the appattachments volume in docker-compose.yml
@@ -1091,6 +1134,21 @@ else
   echo "[run] WARNING: not a Linux host with findmnt (Docker Desktop?): cannot make the attachments directory noexec. The app starts with REQUIRE_NOEXEC_ATTACHMENTS=0; do not run this way in production." >&2
   export REQUIRE_NOEXEC_ATTACHMENTS=0
 fi
+
+STACK_CONFIG="$(stack_compose_config)" || exit 1
+# Save the resolved config with the real secret for the trust gate and supervisor.
+# Until the supervisor holds it, this run owns the file and removes it on exit.
+CONFIG_MINE=1
+if ! secret_file_write "$STATE_DIR/config.yml" "$STACK_CONFIG" replace; then
+  echo "[run] ERROR: cannot write $STATE_DIR/config.yml" >&2
+  exit 1
+fi
+TRUST_JSON="$(trust_config_json "$(cat -- "$STATE_DIR/config.yml")")" || { echo "[run] ERROR: docker compose cannot read the saved config as JSON (its message is above): nothing is started" >&2; exit 1; }
+if [ -z "$TRUST_JSON" ]; then
+  echo "[run] ERROR: compose returned an empty resolved JSON config" >&2
+  exit 1
+fi
+trust_phase2 "$TRUST_JSON" || exit 1
 
 # The stack network is pinned to STACK_SUBNET/STACK_GATEWAY. A stack started
 # before that was pinned sits on an auto-assigned subnet; `up` then recreates

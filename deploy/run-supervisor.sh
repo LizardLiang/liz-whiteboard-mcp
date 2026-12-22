@@ -230,7 +230,13 @@ config_trusted() {
 }
 
 # The project name the stack is pinned to (docker-compose.yml `name:`, or COMPOSE_PROJECT_NAME).
-PINNED_PROJECT="${COMPOSE_PROJECT_NAME:-liz-whiteboard-stack}"
+PINNED_PROJECT="${COMPOSE_PROJECT_NAME:-$STACK_DEFAULT_PROJECT}"
+if [ "$MODE" = recover ]; then
+  recorded="$(cat "$STATE_DIR/project" 2>/dev/null)"
+  if [[ "$recorded" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then PINNED_PROJECT="$recorded"; fi
+  # Owed until the project is stopped: every way a recovery fails leaves it (stop_pending_check).
+  fresh_write "$STATE_DIR/stop-pending" "$PINNED_PROJECT" || echo "[run] WARNING: cannot write $STATE_DIR/stop-pending"
+fi
 CONFIG_UNTRUSTED=0
 # The compose config run.sh judged (recovery: the one of the run it recovers). Recovery
 # with that file gone reads the checkout's compose files again (read and stop only, under
@@ -240,6 +246,7 @@ CONFIG_UNTRUSTED=0
 if [ "$MODE" = recover ] && [ ! -e "$CONFIG" ] && [ ! -L "$CONFIG" ]; then
   if STACK_CONFIG="$(stack_compose_config)"; then
     parse_stack_config "$STACK_CONFIG"
+    PROJECT="$PINNED_PROJECT"
   else
     echo "[run] ERROR: the compose config of this run ($CONFIG) is missing" >&2
     PROJECT="$PINNED_PROJECT"
@@ -252,6 +259,11 @@ else
   [ "$MODE" = recover ] || exit 1
   CONFIG_UNTRUSTED=1
   PROJECT="$PINNED_PROJECT"
+fi
+
+# The project of this run, for a recovery started from a shell without its COMPOSE_PROJECT_NAME.
+if [ "$MODE" = run ] && [ -n "$PROJECT" ]; then
+  fresh_write "$STATE_DIR/project" "$PROJECT" || echo "[run] WARNING: cannot write $STATE_DIR/project"
 fi
 
 # 0 when <pid> is the `up` that up.pid recorded: the same start time, and (where
@@ -324,6 +336,7 @@ if [ "$MODE" = recover ]; then
     echo "[run] ERROR: \`docker ${stop[*]} stop\` failed ($(failure_note "$rc" "")): stop the project by hand" >&2
     exit 1
   fi
+  rm -f "$STATE_DIR/stop-pending" || exit 1
   echo "[run] recovery: the project is judged and stopped (containers and volumes kept); start it again with deploy/run.sh"
   exit 0
 fi
