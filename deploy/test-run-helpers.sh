@@ -15,6 +15,15 @@ cd "$(dirname "$0")"
 FAILS=0
 export STUB_FIXTURE="$PWD/test-fixtures/resolved-config.json" STUB_FIXTURE_SH="$PWD/test-fixtures/stub-config.sh"
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE ALLOW_LAN_PROXY
+# The stopwatch of the timing checks: whole seconds of the boot clock (/proc/uptime), else of the
+# wall clock. $SECONDS and `date` follow the wall clock, and a step of it (WSL, NTP) fails a check
+# that is in time.
+steady_now() {
+  local up
+  if { read -r up _ </proc/uptime; } 2>/dev/null; then echo "${up%%.*}"; else date +%s; fi
+}
+watch_start() { WATCH_T0="$(steady_now)"; }
+watch_secs() { echo "$(($(steady_now) - WATCH_T0))"; }
 eq() { # <name> <got> <want>
   if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1: got [$2], want [$3]"; FAILS=$((FAILS + 1)); fi
 }
@@ -1040,10 +1049,10 @@ eq "docker inspect is asked for the configured bindings and the runtime ones, an
 
 echo "== attached and detached: the live check polls while up runs"
 set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
-SECONDS=0
+watch_start
 run_attached loopback
 eq "run.sh without -d, a container on 0.0.0.0: exits 1" "$rc" 1
-eq "quickly: up (20 s) is not waited for" "$([ "$SECONDS" -lt 4 ] && echo yes || echo "no ($SECONDS s)")" yes
+eq "quickly: up (20 s) is not waited for" "$([ "$(watch_secs)" -lt 4 ] && echo yes || echo "no ($(watch_secs) s)")" yes
 eq "the project is stopped" "$(log_count '^STOPPED$')" 1
 case "$out" in *"p-web-1 0.0.0.0:4944"*) r=names-binding ;; *) r="[$out]" ;; esac
 eq "naming the binding" "$r" names-binding
@@ -1053,11 +1062,11 @@ eq "without -d, a loopback-only stack: up runs to its end and run.sh exits 0" "$
 eq "and nothing is stopped" "$(log_count '^STOPPED$')" 0
 echo "-- detached: up -d --wait is polled during the wait [R18-5]"
 set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
-SECONDS=0
+watch_start
 : >"$STUB_UP_LOG"
 out="$(run_sup STUB_MODE=loopback STUB_DETACHED_SECS=8 -- -d --wait 2>&1)"; rc=$?
 eq "up -d --wait with a 0.0.0.0 container: exits 1" "$rc" 1
-eq "during the wait, not after it" "$([ "$SECONDS" -lt 6 ] && echo yes || echo "no ($SECONDS s)")" yes
+eq "during the wait, not after it" "$([ "$(watch_secs)" -lt 6 ] && echo yes || echo "no ($(watch_secs) s)")" yes
 eq "and the project is stopped" "$(log_count '^STOPPED$')" 1
 echo "-- an orphan up is about to remove is not judged during the first seconds [R18-9]"
 set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"
@@ -1090,23 +1099,23 @@ reset_live
 for sig in TERM HUP; do
   : >"$STUB_UP_LOG"
   rm -f "$STUB_DIR/up.pid"
-  SECONDS=0
+  watch_start
   run_sup STUB_MODE=loopback STUB_UP_SECS=30 >"$STUB_DIR/sig.out" 2>&1 &
   sig_pid=$!
   sleep 2
   kill -"$sig" "$sig_pid" 2>/dev/null
   wait "$sig_pid" 2>/dev/null; rc=$?
-  eq "SIG$sig to run.sh: it exits (rc $rc, not 0) within seconds" "$([ "$rc" -ne 0 ] && [ "$SECONDS" -lt 12 ] && echo yes || echo "no (rc $rc, $SECONDS s)")" yes
+  eq "SIG$sig to run.sh: it exits (rc $rc, not 0) within seconds" "$([ "$rc" -ne 0 ] && [ "$(watch_secs)" -lt 12 ] && echo yes || echo "no (rc $rc, $(watch_secs) s)")" yes
   alive=gone
   if [ -s "$STUB_DIR/up.pid" ] && kill -0 "$(cat "$STUB_DIR/up.pid")" 2>/dev/null; then alive=alive; fi
   eq "SIG$sig: the up it started is gone" "$alive" gone
 done
 # The probe runs while up runs and is killed when run.sh ends: with a refusal at the first poll, nothing of it is printed after the ERROR and the pipe closes at once.
 set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
-SECONDS=0
+watch_start
 run_attached probe
 eq "with the edge probe running, a refusal exits 1" "$rc" 1
-eq "and returns at once: the probe does not hold the output open" "$([ "$SECONDS" -lt 10 ] && echo yes || echo "no ($SECONDS s)")" yes
+eq "and returns at once: the probe does not hold the output open" "$([ "$(watch_secs)" -lt 10 ] && echo yes || echo "no ($(watch_secs) s)")" yes
 case "$out" in *"probing https://edge.example.test/__edge-probe"*) r=probe-started ;; *) r="[$out]" ;; esac
 eq "the probe was started" "$r" probe-started
 case "$(tail -n 1 <<<"$out")" in *"edge probe"*) r="[a probe message after the error]" ;; *) r=nothing-after ;; esac
@@ -1245,7 +1254,7 @@ eq "and the listener is stopped" "$(log_count '^STOP aaa111$')" 1
 if command -v script >/dev/null 2>&1 && script -qec true /dev/null >/dev/null 2>&1; then
   # The listener appears when `up -d` ends, so only the final check sees it.
   set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/slowps"
-  SECONDS=0
+  watch_start
   ( run_stub STUB_MODE=loopback STUB_UP_FINAL=1 STUB_DETACHED_SECS=1 RUN_WATCH_INTERVAL=2 -- timeout 40 script -qec 'stty tostop; exec bash deploy/run.sh -d' /dev/null >"$STUB_DIR/tostop.out" 2>&1 </dev/null ); rc=$?
   eq "stty tostop: run.sh exits 1, not by the timeout (124)" "$rc" 1
   eq "and the listener is stopped" "$(log_count '^STOP aaa111$')" 1
@@ -1261,21 +1270,21 @@ eq "and nothing is stopped" "$(log_count '^STOPPED$')" 0
 unset STUB_FAIL
 # R20-S4: a call that never answers is cut off, and the list is then refused.
 reset_live
-SECONDS=0
+watch_start
 STUB_FAIL=hang DOCKER_CALL_TIMEOUT=1 run_with_mode loopback
 eq "a docker ps that never answers: run.sh exits 1" "$rc" 1
-eq "within seconds, not at the stub's 30 s" "$([ "$SECONDS" -lt 25 ] && echo yes || echo "no ($SECONDS s)")" yes
+eq "within seconds, not at the stub's 30 s" "$([ "$(watch_secs)" -lt 25 ] && echo yes || echo "no ($(watch_secs) s)")" yes
 case "$out" in *"could not be listed"*) r=says-list ;; *) r="[$out]" ;; esac
 eq "and says the containers could not be listed" "$r" says-list
 unset STUB_FAIL
-SECONDS=0; bounded 1 sleep 20; r=$?
+watch_start; bounded 1 sleep 20; r=$?
 eq "bounded: a command that runs out of time ends with 124" "$r" 124
-eq "bounded: after the time, not after the command" "$([ "$SECONDS" -lt 10 ] && echo yes || echo "no ($SECONDS s)")" yes
+eq "bounded: after the time, not after the command" "$([ "$(watch_secs)" -lt 10 ] && echo yes || echo "no ($(watch_secs) s)")" yes
 bounded 5 true; eq "bounded: a command that ends in time keeps its status (0)" "$?" 0
 eq "bounded: a command it cuts off prints nothing (no job-control notice)" "$(bounded 1 sleep 20 2>&1)" ""
 bounded 5 sh -c 'exit 7'; eq "bounded: and its status (7)" "$?" 7
-SECONDS=0; r="$(bounded 20 echo said)"
-eq "bounded: output is returned without waiting for the timer" "$r $([ "$SECONDS" -lt 10 ] && echo fast || echo slow)" "said fast"
+watch_start; r="$(bounded 20 echo said)"
+eq "bounded: output is returned without waiting for the timer" "$r $([ "$(watch_secs)" -lt 10 ] && echo fast || echo slow)" "said fast"
 # R20-S4: Docker's exit status is printed, with or without a message.
 set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; STUB_UPDATE_FAILS=silent run_with_mode loopback
 case "$out" in *"restart=no"*"failed for aaa111 (exit status 3)"*) r=says-status ;; *) r="[$out]" ;; esac
@@ -1414,12 +1423,12 @@ if command -v pkill >/dev/null 2>&1; then
   sig_pid=$!
   wait_for_file "$STUB_DIR/plugin.pid"
   sleep 1
-  SECONDS=0
+  watch_start
   kill -TERM "$sig_pid"
   wait "$sig_pid" 2>/dev/null; rc=$?
   alive=gone; ! kill -0 "$(cat "$STUB_DIR/plugin.pid")" 2>/dev/null || alive=alive
   eq "TERM to run.sh with a CLI that ignores TERM: the plugin under it is gone" "$alive" gone
-  eq "within seconds, not after RUN_UP_STOP_WAIT (15 s)" "$([ "$SECONDS" -lt 10 ] && echo yes || echo "no ($SECONDS s)")" yes
+  eq "within seconds, not after RUN_UP_STOP_WAIT (15 s)" "$([ "$(watch_secs)" -lt 10 ] && echo yes || echo "no ($(watch_secs) s)")" yes
   eq "and run.sh exits with the stop (not 0)" "$([ "$rc" -ne 0 ] && echo yes || echo "no ($rc)")" yes
   [ ! -s "$STUB_DIR/plugin.pid" ] || kill "$(cat "$STUB_DIR/plugin.pid")" 2>/dev/null
 else
@@ -1548,7 +1557,7 @@ sig_pid=$!
 wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1
 sup_pid="$(lock_sup_pid)"; up_pid="$(cat "$STUB_DIR/up.pid")"
 kill -KILL "$sup_pid"
-SECONDS=0
+watch_start
 wait "$sig_pid" 2>/dev/null; rc=$?
 out="$(cat "$STUB_DIR/sig.out")"
 eq "SIGKILL of the supervisor under an attached run.sh: run.sh exits 1" "$rc" 1
@@ -2022,10 +2031,10 @@ r="$(RUN_ORPHAN_GRACE=inf knob v RUN_ORPHAN_GRACE 30 0 120 warn 2>&1)"
 case "$r" in *"RUN_ORPHAN_GRACE=inf is not a whole number"*"using 30"*) r=warns ;; *) r="[$r]" ;; esac
 eq "a value that is not used as written is said once" "$r" warns
 set_live running unless-stopped p_default "127.0.0.1|4944/8080/tcp"; : >"$STUB_UP_LOG"
-SECONDS=0
+watch_start
 out="$(run_sup STUB_MODE=loopback STUB_UP_SECS=40 STUB_UP_LATE=2 RUN_ORPHAN_GRACE=0 RUN_WATCH_INTERVAL=inf 2>&1)"; rc=$?
 eq "RUN_WATCH_INTERVAL=inf: a 0.0.0.0 listener that appears while up runs is judged by the poll (exit 1)" "$rc" 1
-eq "within seconds (the default interval), not when up ends (40 s)" "$([ "$SECONDS" -lt 15 ] && echo yes || echo "no ($SECONDS s)")" yes
+eq "within seconds (the default interval), not when up ends (40 s)" "$([ "$(watch_secs)" -lt 15 ] && echo yes || echo "no ($(watch_secs) s)")" yes
 case "$out" in *"RUN_WATCH_INTERVAL=inf is not a whole number"*) r=warns ;; *) r="[$out]" ;; esac
 eq "and the log says the value was not used" "$r" warns
 out="$(run_sup STUB_MODE=loopback RUN_STOP_WAIT=inf -- --stop 2>&1)"; rc=$?
@@ -2513,9 +2522,9 @@ t28_no_stub "a member that only a direct lookup shows is seen: refused" "lists a
 # C5: a name service that hangs
 t28_getent "own:x:$T28_UID:$T28_GID:::" "own:x:$T28_GID:"
 printf '30\n' >"$T28/bin/sleep"
-r28_t0="$(date +%s)"
+r28_t0="$(steady_now)"
 T28_OUT="$( { PATH="$T28/bin:$PATH"; RUN_LOOKUP_SECS=1; TRUST_SECS=1; t28_reset; trust_phase1; } 2>&1)"; T28_RC=$?
-r28_t1="$(date +%s)"
+r28_t1="$(steady_now)"
 case "$T28_OUT" in *"did not answer within 1 seconds"*"cannot tell whether a group is shared"*) T28_W=names ;; *) T28_W="[$T28_OUT]" ;; esac
 eq "a getent that hangs is cut off after the bound and the checkout is refused with the reason (exit $T28_RC)" "$T28_RC:$T28_W" "1:names"
 eq "and the whole check took about as long as one bound, not one per path" "$([ $((r28_t1 - r28_t0)) -le 5 ] && echo quick || echo "slow: $((r28_t1 - r28_t0)) s")" quick
@@ -2907,9 +2916,9 @@ PY
 chmod +x "$STUB_DIR/slowpy/python3"
 if [ "$(PATH="$STUB_DIR/slowpy:$PATH" command -v python3)" = "$STUB_DIR/slowpy/python3" ]; then
   reset_live; : >"$STUB_UP_LOG"
-  r29_t0="$(date +%s)"
+  r29_t0="$(steady_now)"
   out="$(run_sup STUB_MODE=loopback RUN_WALK_SECS=2 PATH="$STUB_DIR/slowpy:$STUB_DIR:$PATH" 2>&1)"; rc=$?
-  r29_t1="$(date +%s)"
+  r29_t1="$(steady_now)"
   # The walk's own limit or the reader's (whichever the shell's timeout tool reaches first) ends it; both refuse.
 case "$out" in *"did not finish within 2 seconds"* | *"the ACL reader (python3) did not finish"*) r=names-bound ;; *) r="[$out]" ;; esac
   eq "an ACL reader that never answers ends the run with the time it was given (exit $rc, non-zero)" "$r$([ "$rc" -ne 0 ] && echo nz)" names-boundnz
@@ -3132,15 +3141,15 @@ rm -rf "$SANDBOX"
 reset_live
 
 echo "-- bounded: the watcher holds nothing of the caller's, and leaves no sleep [N22-9 N22-10]"
-SECONDS=0
+watch_start
 r="$(bounded 8 true 2>&1 >/dev/null)"
-eq "bounded under \`\$(... 2>&1 >/dev/null)\` returns with the command, not after the timeout" "$([ "$SECONDS" -lt 5 ] && echo yes || echo "no ($SECONDS s)")" yes
+eq "bounded under \`\$(... 2>&1 >/dev/null)\` returns with the command, not after the timeout" "$([ "$(watch_secs)" -lt 5 ] && echo yes || echo "no ($(watch_secs) s)")" yes
 for _ in $(seq 1 40); do bounded 97 true; done
 sleep 0.5
 eq "40 instant calls leave no watcher sleep behind" "$(ps -eo args= | grep -c '^sleep 97$')" 0
 dk() { bounded 6 true; }
-SECONDS=0; r="$(dk network inspect x 2>&1 >/dev/null)"
-eq "the same through dk-shaped call sites" "$([ "$SECONDS" -lt 4 ] && echo yes || echo "no ($SECONDS s)")" yes
+watch_start; r="$(dk network inspect x 2>&1 >/dev/null)"
+eq "the same through dk-shaped call sites" "$([ "$(watch_secs)" -lt 4 ] && echo yes || echo "no ($(watch_secs) s)")" yes
 unset -f dk
 . ./edge-probe.sh
 
