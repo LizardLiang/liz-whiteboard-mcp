@@ -143,7 +143,8 @@ func main() {
 		// when the AS and RS sit behind one public domain via a reverse proxy.
 		// Defaults to {issuer}/.well-known/jwks.json when unset.
 		jwksURL := os.Getenv("OAUTH_JWKS_URL")
-		verifier = auth.NewJWKSVerifier(oauthIssuer, resourceURI, jwksURL)
+		verifier = auth.RequireCurrentTokenVersion(
+			auth.NewJWKSVerifier(oauthIssuer, resourceURI, jwksURL), auth.DatabaseTokenVersion)
 	}
 
 	// ResourceMetadataURL (advertised in WWW-Authenticate) is set once below,

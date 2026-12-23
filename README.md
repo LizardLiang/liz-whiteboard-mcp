@@ -499,6 +499,8 @@ No API keys or copied cookies required.
 | `LIZ_MCP_TABLE_REFERENCE_API_URL` | App route for cross-file table references (default `http://localhost:3000/api/table-references`). The four `*_table_reference` tools use it. The app must carry this route; deploy the app before this server. |
 | `MCP_DEV_AUTH`, `MCP_DEV_STUB_TOKEN`, `MCP_DEV_USER_ID` | **Dev only** — enable the stub verifier. Never set in production. |
 
+A password reset in the app ends every access token issued before it: the next request is answered 401 and the client signs in again. The server reads `User.tokenVersion` from `DATABASE_URL` on every request and compares it with the token's `token_version` claim; a read that fails answers 500, so the client keeps its login. Both sides need this version: against an app database without the column nothing is compared, and an older MCP server does not check, so in either mix a token already issued works until it expires.
+
 ## Project layout
 
 ```

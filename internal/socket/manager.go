@@ -114,13 +114,26 @@ type socketKey struct {
 	namespace  string
 	resourceID string
 	userID     string
+	// version is the access token version the socket was dialled for, so no
+	// request uses a socket opened before a password reset for one after it.
+	version int64
 }
 
 // dialKey is the singleflight key for this pool key. It must discriminate
 // exactly as much as the map key, or two dials on different namespaces would be
 // coalesced into one socket.
 func (k socketKey) dialKey() string {
-	return k.namespace + ":" + k.resourceID + ":" + k.userID
+	key := k.namespace + ":" + k.resourceID + ":" + k.userID
+	if k.version != 0 {
+		key += ":" + strconv.FormatInt(k.version, 10)
+	}
+	return key
+}
+
+// poolKey is the key of the socket this request may use.
+func poolKey(ctx context.Context, namespace, resourceID, userID string) socketKey {
+	version, _ := collabtoken.TokenVersion(ctx)
+	return socketKey{namespace: namespace, resourceID: resourceID, userID: userID, version: version}
 }
 
 // Events of the collaboration protocol, written once. The server defines
@@ -254,7 +267,7 @@ func dropOnServerError(key socketKey, sock *sio.Socket) {
 // W2: concurrent callers for the same (namespace, resource, user) are coalesced
 // via singleflight so that only one dial happens and no socket leaks.
 func GetConnection(ctx context.Context, namespace, resourceID, userID string) (*sio.Socket, error) {
-	key := socketKey{namespace: namespace, resourceID: resourceID, userID: userID}
+	key := poolKey(ctx, namespace, resourceID, userID)
 	sfKey := key.dialKey()
 
 	mu.Lock()
@@ -400,7 +413,7 @@ func SocketEmitWithAckNS(ctx context.Context, namespace, resourceID, userID, eve
 	}
 
 	// Socket disconnected → attempt ONE reconnect (FR-021).
-	removeIfSame(socketKey{namespace: namespace, resourceID: resourceID, userID: userID}, sock)
+	removeIfSame(poolKey(ctx, namespace, resourceID, userID), sock)
 	fmt.Fprintf(os.Stderr,
 		"[liz-whiteboard MCP] Socket disconnected on %s emit (user %s). "+
 			"Attempting one reconnect (FR-021)...\n", event, userID)

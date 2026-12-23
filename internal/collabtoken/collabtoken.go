@@ -34,6 +34,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -72,13 +74,39 @@ type collabFetchResult struct {
 	expiresIn int
 }
 
+type tokenVersionKey struct{}
+
+// WithTokenVersion records the version of the access token a request is acting
+// on (see auth.TokenVersionKey). The AS refuses to mint for a version a
+// password reset has ended.
+func WithTokenVersion(ctx context.Context, version int64) context.Context {
+	return context.WithValue(ctx, tokenVersionKey{}, version)
+}
+
+// TokenVersion returns the version recorded by WithTokenVersion.
+func TokenVersion(ctx context.Context) (int64, bool) {
+	version, ok := ctx.Value(tokenVersionKey{}).(int64)
+	return version, ok
+}
+
+// cacheKey keeps one cached token per user and access token version. A user id
+// holds no NUL, so Flush finds every version of a user by prefix.
+func cacheKey(ctx context.Context, userID string) string {
+	if version, ok := TokenVersion(ctx); ok {
+		return userID + "\x00" + strconv.FormatInt(version, 10)
+	}
+	return userID
+}
+
 // Get returns a valid collab-audience JWT for the given userId.
 // On cache hit (≥30s remaining), returns the cached token.
 // On miss, fetches from the AS and caches the result. Concurrent callers for
-// the same userID are coalesced via singleflight so only one AS request fires.
+// the same userID and token version are coalesced via singleflight so only one
+// AS request fires.
 func Get(ctx context.Context, userID string) (string, error) {
+	key := cacheKey(ctx, userID)
 	collabState.mu.Lock()
-	cached, ok := collabState.tokens[userID]
+	cached, ok := collabState.tokens[key]
 	collabState.mu.Unlock()
 
 	// Keep 30s buffer before expiry so the collab server never receives an
@@ -89,11 +117,11 @@ func Get(ctx context.Context, userID string) (string, error) {
 
 	// WARNING-3 fix: coalesce concurrent fetches for the same user via
 	// singleflight so only one AS call fires under burst traffic.
-	v, err, _ := collabState.sfGroup.Do(userID, func() (any, error) {
+	v, err, _ := collabState.sfGroup.Do(key, func() (any, error) {
 		// Re-check cache inside the singleflight: a parallel goroutine may have
 		// just stored a fresh token while we were waiting to enter.
 		collabState.mu.Lock()
-		recheck, ok := collabState.tokens[userID]
+		recheck, ok := collabState.tokens[key]
 		collabState.mu.Unlock()
 		if ok && time.Now().Before(recheck.expiresAt.Add(-30*time.Second)) {
 			return &collabFetchResult{token: recheck.token, expiresIn: 0}, nil
@@ -112,7 +140,7 @@ func Get(ctx context.Context, userID string) (string, error) {
 		}
 
 		collabState.mu.Lock()
-		collabState.tokens[userID] = collabCacheEntry{
+		collabState.tokens[key] = collabCacheEntry{
 			token:     token,
 			expiresAt: time.Now().Add(cacheTTL + 30*time.Second),
 		}
@@ -139,11 +167,16 @@ func fetchCollabToken(ctx context.Context, userID string) (string, int, error) {
 	}
 	clientSecret := os.Getenv("MCP_CLIENT_SECRET")
 
-	body, err := json.Marshal(map[string]string{
+	fields := map[string]any{
 		"client_id":     clientID,
 		"client_secret": clientSecret,
 		"user_id":       userID,
-	})
+	}
+	// An AS from before token versions ignores the field.
+	if version, ok := TokenVersion(ctx); ok {
+		fields["token_version"] = version
+	}
+	body, err := json.Marshal(fields)
 	if err != nil {
 		return "", 0, fmt.Errorf("marshal collab token request: %w", err)
 	}
@@ -179,6 +212,10 @@ func fetchCollabToken(ctx context.Context, userID string) (string, int, error) {
 // session_expired events where the token may have been invalidated).
 func Flush(userID string) {
 	collabState.mu.Lock()
-	delete(collabState.tokens, userID)
+	for key := range collabState.tokens {
+		if key == userID || strings.HasPrefix(key, userID+"\x00") {
+			delete(collabState.tokens, key)
+		}
+	}
 	collabState.mu.Unlock()
 }
