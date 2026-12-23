@@ -651,6 +651,13 @@ case "$*" in
       exec >/dev/null 2>&1 # a killed run.sh must not leave its caller waiting on this pipe
       while :; do sleep 1; done
     fi
+    # `up` recreates the web container: a new start time.
+    [ -z "$STUB_UP_CHANGES" ] || echo 2 >"$D/started.aaa111"
+    # A plugin process under `up` that ignores SIGTERM and changes a container after the CLI is gone.
+    if [ -n "$STUB_UP_STRAGGLER" ]; then
+      ( trap '' TERM; sleep "$STUB_UP_STRAGGLER"; echo 3 >"$D/started.aaa111" ) >/dev/null 2>&1 &
+      echo $! >"$D/straggler.pid"
+    fi
     # Container output: STUB_UP_NOISY chunks of about 100 KB, ten a second.
     if [ -n "$STUB_UP_NOISY" ]; then
       n=0
@@ -688,6 +695,24 @@ case "$*" in
     ;;
   "ps -q --filter label=com.docker.compose.project=p")
     awk '$3 == "running" {print $1}' "$D/live.txt" ;;
+  # What run.sh -d notes before `up`, and compares when the update is cancelled: the daemon's clock,
+  # the project's containers with their start times (started.<id>), and the events (events.txt).
+  "info -f {{.SystemTime}}")
+    [ -z "$STUB_INFO_SLEEP" ] || sleep "$STUB_INFO_SLEEP"
+    [ -z "$STUB_INFO_FAILS" ] || exit 1
+    echo 2026-01-01T00:00:00.000000000Z ;;
+  "ps -a -q --no-trunc --filter label=com.docker.compose.project=p --filter label=com.docker.compose.oneoff=False")
+    [ ! -s "$D/live.txt" ] || cut -d' ' -f1 "$D/live.txt" ;;
+  "inspect -f {{.Id}} {{.State.Status}} {{.State.StartedAt}} "*)
+    shift 3
+    for id in "$@"; do
+      echo "$id $(awk -v id="$id" '$1 == id { print $3 }' "$D/live.txt") $(cat "$D/started.$id" 2>/dev/null || echo 1)"
+    done ;;
+  # Refused like Docker refuses it when the window is upside down: the clock here has stepped back.
+  "events --since 1 --until "*) cat "$D/events.txt" 2>/dev/null ;;
+  "events "*) echo 'Error: `since` time cannot be after `until` time' >&2; exit 1 ;;
+  "ps --format {{.Names}} --filter label=com.docker.compose.project=p")
+    awk '$3 == "running" { sub(/^\//, "", $2); print $2 }' "$D/live.txt" ;;
   "ps -a -q --filter label=com.docker.compose.project=p")
     [ "$STUB_FAIL" != list ] || exit 1
     [ "$STUB_FAIL" != list_after_stop ] || [ ! -e "$D/stopped" ] || exit 1
@@ -2747,6 +2772,12 @@ t28_mut 's["proxy"]["ports"].append(dict(s["proxy"]["ports"][0], published="4712
 t28_no "[R32-S1] an added port is refused" "$r32_ports"
 t28_mut 's["proxy"]["ports"]=[]'
 t28_no "[R32-S1] an emptied port list is refused" "$r32_ports"
+for r33_port in '"published"]="0"' '"published"]="8000-8001"' '"host_ip"]="0.0.0.0"'; do
+  t28_mut "s[\"proxy\"][\"ports\"][0][$r33_port"
+  T28_SOURCE="$T28_CFG" t28_no "[R33-N2] a bad .env port or address ($r33_port) is refused with the variable to set" "in .env or the shell"
+  case "$T28_OUT" in *"add exactly that key"*) r="[advice that cannot work]" ;; *) r=no-advice ;; esac
+  eq "[R33-N2] without the advice to edit trust-config.py ($r33_port)" "$r" no-advice
+done
 t28_mut 's["app"]["environment"]["OAUTH_ACCESS_TOKEN_TTL"]="3600"'
 t28_no "[R32-N1] a fixed value is not said to be settable in .env" "services.app.environment.OAUTH_ACCESS_TOKEN_TTL differs from the shipped source: no variable sets it: remove it from the override or COMPOSE_FILE file that changes it"
 t28_mut 's["app"]["labels"]={"a":"b"}'
@@ -3626,7 +3657,9 @@ eq "with the containers stopped" "$(state_of aaa111) $(state_of bbb222)" "exited
 # `up -d` returns 0 after the stop was asked for: no signal reaches it or the trap.
 r33_detached() {
   reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid"
-  run_sup STUB_MODE=loopback STUB_DETACHED_SECS=4 -- -d >"$STUB_DIR/sig.out" 2>&1 &
+  # A container was recreated, so this cancelled update stops everything.
+  rm -f "$STUB_DIR"/started.*
+  run_sup STUB_MODE=loopback STUB_DETACHED_SECS=4 STUB_UP_CHANGES=1 -- -d >"$STUB_DIR/sig.out" 2>&1 &
   sig_pid=$!
   wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1
   kill -TERM "$sig_pid"; wait "$sig_pid" 2>/dev/null; rc=$?
@@ -3667,6 +3700,167 @@ if [ -r /proc/self/stat ]; then
   case "$r" in *"cat /proc/"*) r=forks ;; *proc_alive*) r=builtin ;; esac
   eq "proc_alive reads /proc without a command substitution" "$r" builtin
 fi
+
+echo "== [R33-1 R33-S1] a supervisor whose watch ended early still obeys a stop and still checks what listens"
+# The first look that finds $STATE_DIR/blind says `up` is gone, wrongly (bash dropping the watch loop
+# ends it the same way).
+r33_blind='/^up_running() {$/a if [[ "${FUNCNAME[1]}" != watch_nap \&\& -e "$STATE_DIR/blind" ]]; then rm -f "$STATE_DIR/blind"; return 1; fi'
+# proc_start fails while $STATE_DIR/noproc is there (a fork that failed).
+r33_noproc='/^\. "\$REPO_DIR\/deploy\/run-state.sh"$/a eval "real_$(declare -f proc_start)"; proc_start() { [[ ! -e "$STATE_DIR/noproc" ]] || return 1; real_proc_start "$@"; }'
+r33_gone() { local i; for ((i = 0; i < $2; i++)); do proc_alive "$1" || { echo gone; return; }; sleep 0.5; done; echo alive; } # <pid> <half seconds>
+r33_lose_watch() { # <flag file>: a running attached run whose watch then meets it
+  r33_attached
+  sup_pid="$(lock_sup_pid)"; up_pid="$(cat "$STUB_DIR/up.pid")"
+  : >"$STATE/$1"; sleep 2.5
+}
+r33_end() { kill -KILL "$sup_pid" "$up_pid" "$sig_pid" 2>/dev/null; wait "$sig_pid" 2>/dev/null; rm -rf "$STATE/blind" "$STATE/noproc" "$STATE/lock" "$STATE/status"; }
+for r33_case in blind noproc; do
+  if [ "$r33_case" = blind ]; then r33_copy "$r33_blind"; else r33_copy "$r33_noproc"; fi
+  r33_lose_watch "$r33_case"
+  watch_start; r32_stop RUN_STOP_WAIT=15
+  r32_says "[run] stopped (done "
+  eq "$r33_case: --stop still stops a supervisor whose watch ended" "$rc:$r" 0:says
+  eq "$r33_case: and the containers are stopped" "$(state_of aaa111) $(state_of bbb222)" "exited exited"
+  r33_end
+  r33_lose_watch "$r33_case"
+  kill -TERM "$sup_pid"
+  eq "$r33_case: SIGTERM by hand at the supervisor still stops it" "$(r33_gone "$sup_pid" 30)" gone
+  eq "$r33_case: and the containers" "$(state_of aaa111) $(state_of bbb222)" "exited exited"
+  r33_end
+  r33_lose_watch "$r33_case"
+  set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
+  eq "$r33_case: a port opened beyond loopback later is still found" "$(r33_gone "$sup_pid" 30)" gone
+  eq "$r33_case: and its container stopped" "$(log_count '^STOP aaa111$')" 1
+  r33_end
+done
+# Every look says `up` is gone, while it runs: nothing waits for it unwatched.
+r33_copy '/^up_running() {$/a if [[ "${FUNCNAME[1]}" != watch_nap \&\& -e "$STATE_DIR/blind" ]]; then read -r n <"$STATE_DIR/blind"; echo $((n + 1)) >"$STATE_DIR/blind"; [[ "$n" -ge 2 ]] || return 1; fi'
+r33_attached
+sup_pid="$(lock_sup_pid)"; up_pid="$(cat "$STUB_DIR/up.pid")"
+echo 0 >"$STATE/blind"
+eq "a watch that ends twice on an up that runs: the supervisor ends" "$(r33_gone "$sup_pid" 30)" gone
+eq "and ends that up" "$(r33_gone "$up_pid" 10)" gone
+wait "$sig_pid" 2>/dev/null; rc=$?
+eq "and run.sh exits 1" "$rc" 1
+r33_end
+cp -p "$RUN_ROOT/sup.bak" "$RUN_DIR/deploy/run-supervisor.sh"
+reset_live
+
+echo "== [R33-2] a cancelled update (run.sh -d) keeps the running version when no container changed"
+r33u_start() { # [VAR=value ...]: run.sh -d whose `up` still builds
+  : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid" "$STUB_DIR/events.txt" "$STUB_DIR"/started.*
+  run_sup STUB_MODE=loopback STUB_DETACHED_SECS=60 "$@" -- -d >"$STUB_DIR/sig.out" 2>&1 &
+  sig_pid=$!
+  wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1.5
+}
+r33u_cancel() { kill -TERM "$sig_pid"; wait "$sig_pid" 2>/dev/null; rc=$?; out="$(cat "$STUB_DIR/sig.out")"; }
+r33u_kept() { # <name>
+  eq "$1: exit 130" "$rc" 130
+  eq "$1: the containers still run" "$(state_of aaa111) $(state_of bbb222)" "running running"
+  eq "$1: no compose stop ran" "$(log_count '^STOPPED$')" 0
+  r32_says "THE PREVIOUS VERSION IS STILL RUNNING. To stop it: docker compose -p p stop"
+  eq "$1: and run.sh says so" "$r" says
+}
+r33u_stopped() { # <name> <words>
+  eq "$1: exit with the status of up, ended by the cancel" "$rc" 143 # 130 from compose, 143 from the stand-in
+  eq "$1: the containers are stopped" "$(state_of aaa111) $(state_of bbb222)" "exited exited"
+  r32_says "$2"
+  eq "$1: and run.sh says why" "$r" says
+}
+reset_live; r33u_start; r33u_cancel
+r33u_kept "cancel during the build"
+eq "the status is done 130" "$(status_rc)" "done 130"
+reset_live; r33u_start; kill -INT "$sig_pid" 2>/dev/null; kill -HUP "$sig_pid"; wait "$sig_pid" 2>/dev/null; rc=$?; out="$(cat "$STUB_DIR/sig.out")"
+r33u_kept "a hangup cancels the same way"
+reset_live; r33u_start STUB_UP_CHANGES=1; r33u_cancel
+r33u_stopped "a container was recreated" "had changed"
+reset_live; r33u_start; echo "200 kill p-web-1" >>"$STUB_DIR/events.txt"; r33u_cancel
+r33u_stopped "a stop is under way (same id and start time, a kill event)" "kill p-web-1"
+reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid" "$STUB_DIR"/started.*
+echo "100 start p-web-1" >"$STUB_DIR/events.txt" # the daemon remembers the run before this one
+run_sup STUB_MODE=loopback STUB_DETACHED_SECS=60 -- -d >"$STUB_DIR/sig.out" 2>&1 &
+sig_pid=$!
+wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1.5; r33u_cancel
+r33u_kept "events older than this update are not its changes"
+reset_live; r33u_start STUB_INFO_FAILS=1; r33u_cancel
+r33u_stopped "docker cannot tell what ran before" "cannot be decided"
+set_live exited unless-stopped p_default "127.0.0.1|4944/8080/tcp"; sed -i 's/ running / exited /' "$STUB_DIR/live.txt"
+r33u_start; r33u_cancel
+eq "a first start, nothing running before: the project is stopped" "$rc:$(log_count '^STOPPED$')" 143:1
+r32_says "nothing of project p was running before it"
+eq "and run.sh says so" "$r" says
+reset_live; r33u_start; sup_pid="$(lock_sup_pid)"
+kill -TERM "$sup_pid"; wait "$sig_pid" 2>/dev/null; rc=$?
+eq "SIGTERM by hand at the supervisor of run.sh -d stops everything" "$rc:$(state_of aaa111) $(state_of bbb222)" "143:exited exited"
+reset_live; r33u_start; r32_stop; wait "$sig_pid" 2>/dev/null
+eq "--stop during an update stops everything, changed or not" "$rc:$(state_of aaa111) $(state_of bbb222)" "0:exited exited"
+reset_live; r33u_start STUB_UP_STRAGGLER=3 RUN_UP_STOP_WAIT=8; r33u_cancel
+r33u_stopped "a process of up that outlives the CLI changes a container" "had changed"
+reset_live; r33u_start STUB_UP_STRAGGLER=60 RUN_UP_STOP_WAIT=2; straggler="$(cat "$STUB_DIR/straggler.pid")"; r33u_cancel
+r33u_kept "a process of up that will not end is killed first"
+eq "it is gone" "$(r33_gone "$straggler" 4)" gone
+# Cancelled before `up` started (the daemon is slow to say what runs).
+reset_live; : >"$STUB_UP_LOG"
+run_sup STUB_MODE=loopback STUB_INFO_SLEEP=4 -- -d >"$STUB_DIR/sig.out" 2>&1 &
+sig_pid=$!
+wait_for_sup; sleep 1; r33u_cancel
+r32_says "cancelled before docker compose up started: no container was changed"
+eq "a cancel before up: exit 130, said" "$rc:$r" 130:says
+eq "up never ran and nothing was stopped" "$(cat "$STUB_UP_LOG")" ""
+# What runs is kept only while it passes the exposure check: the update is done, the probe waits.
+reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR"/started.* "$STUB_DIR/events.txt"
+run_sup STUB_MODE=probe RUN_PROBE_WAIT=30 -- -d >"$STUB_DIR/sig.out" 2>&1 &
+sig_pid=$!
+wait_for_sup; wait_for_file "$STUB_UP_LOG"; sleep 3
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
+r33u_cancel
+eq "a kept site that fails the exposure check is stopped: exit 1" "$rc" 1
+eq "the offender is stopped" "$(log_count '^STOP aaa111$')" 1
+reset_live
+r="$(for a in -d --detach --detach=true --wait -Vd -dy; do up_detached "$a" || echo "missed $a"; done; for a in "" --detach=false -V --no-deps web --dry-run -t30; do ! up_detached $a || echo "wrong $a"; done)"
+eq "up_detached knows the detached forms and no other" "$r" ""
+
+echo "== [R33-3 N1] recovery does not say stopped while a container runs, and names what to stop"
+r32_killed
+r32_stop STUB_MODE=loopback STUB_STOP_KEEPS=1
+r32_says "Stop them with: docker stop p-web-1 p-db-1"
+eq "a recovery whose stop leaves containers running: exit 1, naming them" "$rc:$r" 1:says
+case "$out" in *"the project is judged and stopped"*) r="[said stopped]" ;; *) r=honest ;; esac
+eq "and does not say stopped" "$r" honest
+r32_stop
+r32_says "Stop them with: docker stop p-web-1 p-db-1"
+eq "the next --stop refuses too, with the same advice" "$rc:$r" 1:says
+: >"$STUB_DIR/live.txt"; r32_stop
+eq "until nothing runs" "$rc" 0
+reset_live; r32_stop
+r32_says "containers of project p run, and --stop has no run to stop them: p-web-1 p-db-1."
+eq "--stop with no run, containers up: it says they run" "$rc:$r" 0:says
+
+echo "== [R33 N3] what compose says while it stops a cancelled or stopped run has no control characters"
+r32_starting STUB_STOP_SAYS=1
+r32_stop; wait "$sig_pid" 2>/dev/null
+out="$(cat "$STUB_DIR/sig.out")"
+r32_clean "stop says"
+eq "the compose stop of a stop request" "$r" safe
+reset_live
+
+echo "== [R33-S2] a public address on this machine, on a port Caddy is not published on, is named"
+r33p() { CADDY_PUBLISHED_PAIRS="$3" loopback_port_problem "$1" "$2"; } # <origin> <skip reason> <pairs>
+for o in http://localhost:8080 http://127.0.0.1:8080/ "http://[::1]:8080"; do
+  case "$(r33p "$o" "$(probe_skip_reason "$o")" "127.0.0.1 9090")" in *"at port 8080, but Caddy is published on port 9090"*) r=warns ;; *) r=silent ;; esac
+  eq "$o with Caddy on 9090 warns" "$r" warns
+  eq "$o with Caddy on 8080 does not" "$(r33p "$o" "$(probe_skip_reason "$o")" "127.0.0.1 8080")" ""
+done
+case "$(r33p https://localhost "$(probe_skip_reason https://localhost)" "127.0.0.1 8080")" in *"at port 443"*) r=warns ;; *) r=silent ;; esac
+eq "https with no port is port 443" "$r" warns
+eq "an edge address is left alone" "$(r33p https://edge.example.test "" "127.0.0.1 9090")" ""
+sed 's/published: "8080"/published: "9090"/; s/^      TRUSTED_PROXY_IPS: 10.89.0.254$/      TRUSTED_PROXY_IPS: 10.89.0.254\n      OAUTH_ISSUER: http:\/\/localhost:8080/' "$STUB_DIR/loopback.yml" >"$STUB_DIR/probe.yml.moved"
+cp "$STUB_DIR/probe.yml" "$STUB_DIR/probe.yml.bak"; cp "$STUB_DIR/probe.yml.moved" "$STUB_DIR/probe.yml"
+reset_live
+out="$(run_sup STUB_MODE=probe STUB_UP_SECS=2 -- -d 2>&1)"; rc=$?
+r32_says "[run] WARNING: PUBLIC_ORIGIN (http://localhost:8080) is on this machine at port 8080, but Caddy is published on port 9090."
+eq "run.sh warns and goes on" "$rc:$r" 0:says
+cp "$STUB_DIR/probe.yml.bak" "$STUB_DIR/probe.yml"
 
 echo "== R25: run.sh names an app checkout that cannot stage the keys [R25-4]"
 cp "$RUN_ROOT/liz-whiteboard/entrypoint.sh" "$RUN_ROOT/entry.bak"

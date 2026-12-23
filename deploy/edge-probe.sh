@@ -853,6 +853,25 @@ probe_skip_reason() { # <public origin>
   return 0
 }
 
+# Words for a public origin that names this machine on a port Caddy is not published on, or
+# nothing. A warning, not a refusal: an SSH tunnel or a proxy of yours may forward that port.
+# Without one the port is free, and another account on this host can listen there.
+loopback_port_problem() { # <public origin> <its probe_skip_reason>
+  local origin="${1%/}" port host published ports=""
+  case "$2" in *"names this machine"* | *"loopback address"* | *"unspecified address"*) ;; *) return 0 ;; esac
+  if [[ "$origin" =~ :([0-9]+)$ ]]; then
+    port=$((10#${BASH_REMATCH[1]}))
+  else
+    case "$origin" in https:*) port=443 ;; *) port=80 ;; esac
+  fi
+  while read -r host published; do
+    [ -n "$host" ] || continue
+    [ "$published" != "$port" ] || return 0
+    ports="${ports:+$ports, }$published"
+  done <<<"$(caddy_published_pairs)"
+  echo "PUBLIC_ORIGIN ($origin) is on this machine at port $port, but Caddy is published on port $ports. Unless you forward $port to it yourself (an SSH tunnel, a proxy of yours), nothing of this stack listens there and another account on this host can, and receive a sign-in: set PUBLIC_ORIGIN in .env to the published port (README, \"Published port\")."
+}
+
 # The probe URL for a public origin that `probe_skip_reason` allows.
 probe_url() { # <public origin>
   echo "${1%/}/__edge-probe"

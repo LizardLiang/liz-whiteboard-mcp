@@ -1022,6 +1022,16 @@ cleanup_run() {
   [[ "$CONFIG_MINE" -eq 0 ]] || rm -f -- "$STATE_DIR/config.yml"
 }
 trap cleanup_run EXIT
+# `run.sh -d`: Ctrl-C or a signal cancels the update and leaves what runs as it is. Until the
+# supervisor runs, nothing has been changed, so that is all there is to do. TERM is trapped only
+# after the config check, whose time limit ends this run with one.
+RUN_DETACHED=0
+! up_detached "$@" || RUN_DETACHED=1
+cancelled_early() {
+  echo "[run] update cancelled before anything was started: no container was changed, and what was running still runs" >&2
+  exit 130
+}
+[[ "$RUN_DETACHED" -eq 0 ]] || trap cancelled_early INT HUP
 stop_pending_check || exit 1
 # Files an older run.sh left (it sourced state.sh; nothing is sourced now).
 rm -f -- "$STATE_DIR/state.sh" "$STATE_DIR/supervisor.pid" "$STATE_DIR/status.tmp"
@@ -1164,6 +1174,7 @@ if [ -z "$TRUST_JSON" ]; then
   exit 1
 fi
 trust_phase2 "$TRUST_JSON" || exit 1
+[[ "$RUN_DETACHED" -eq 0 ]] || trap cancelled_early INT TERM HUP
 
 # The stack network is pinned to STACK_SUBNET/STACK_GATEWAY. A stack started
 # before that was pinned sits on an auto-assigned subnet; `up` then recreates
@@ -1218,6 +1229,8 @@ else
 fi
 echo "[run] Caddy trusts $WANT_EDGE as the edge; the app trusts $APP_TRUSTS for X-Forwarded-For; it warns when a client is keyed by any address inside $WANT_SUBNET"
 echo "[run] people sign in only on APP_BASE_URL (defaults to PUBLIC_ORIGIN) and the addresses in CLIENT_URL (.env): list every LAN IP or extra name users open, or sign-in says the address is not allowed"
+PORT_PROBLEM="$(loopback_port_problem "$PUBLIC_URL" "$PROBE_SKIP")"
+[[ -z "$PORT_PROBLEM" ]] || echo "[run] WARNING: $PORT_PROBLEM" >&2
 if [[ -n "$PROBE_SKIP" ]]; then
   echo "[run] edge probe skipped: $PROBE_SKIP. Set PUBLIC_ORIGIN in .env to the edge's public origin (https://host[:port], no path) to have this script check the trust after start."
 fi
@@ -1238,7 +1251,12 @@ STOP_SENT=0
 send_stop() {
   [[ "$SUP_READY" -eq 1 && "$STOP_WANTED" -eq 1 && "$STOP_SENT" -eq 0 ]] || return 0
   STOP_SENT=1
-  signal_supervisor "$TOKEN" ||
+  local kind=""
+  if [[ "$RUN_DETACHED" -eq 1 ]]; then
+    kind=cancel
+    [[ "${OUT_DEAD:-0}" -eq 1 ]] || echo "[run] cancelling the update (bash deploy/run.sh --stop stops everything)" 2>/dev/null || true
+  fi
+  signal_supervisor "$TOKEN" $kind ||
     echo "[run] WARNING: the supervisor's identity could not be verified, so the stop request was not sent: use bash deploy/run.sh --stop" >&2
   return 0
 }

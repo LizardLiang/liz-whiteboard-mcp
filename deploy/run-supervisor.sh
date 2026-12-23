@@ -23,19 +23,27 @@ UP_PID=""
 UP_START=""
 PROBE_PID=""
 WATCH_SLEEP=""
-INTERRUPTED=0
+INTERRUPTED=0 # a stop or a cancel was asked for
+STOP_ALL=0    # a stop: everything goes. A cancel alone may leave the running version up.
 UP_SIGNAL_OWED=0
 STOP_UNRECORDED=0
 UP_STARTED=0
+UP_FAMILY="" # the processes under `up` when a cancel ended it (hosts whose environments /proc does not show)
+SNAP_OK=0    # SNAP_BEFORE and SNAP_EVENTS describe the project as it was before `up`
+SNAP_BEFORE=""
+SNAP_EVENTS=""
 CONFIG_NAMED=0
 LIVE_STOPPED=0 # set by live_exposure_gate once its own stop of the project succeeded
 
-# 0 while `up` runs: its pid alive, not a zombie, and started when `up` did (once
-# bash has reaped `up`, its pid may belong to another process).
+# 0 while `up` runs: its pid alive, not a zombie, and not started at another time (once
+# bash has reaped `up`, its pid may belong to another process). A start time that cannot
+# be read just now is not "gone": the supervisor would stop looking at an `up` that runs.
 up_running() {
+  local now
   [[ -n "$UP_PID" ]] && proc_alive "$UP_PID" || return 1
   [[ -z "$UP_START" || "$UP_START" == - ]] && return 0
-  [[ "$(proc_start "$UP_PID" 2>/dev/null)" == "$UP_START" ]]
+  now="$(proc_start "$UP_PID" 2>/dev/null)" || return 0
+  [[ -z "$now" || "$now" == "$UP_START" ]]
 }
 
 # Sends <signal> to `up`: the compose plugin under the docker CLI first (with
@@ -49,11 +57,13 @@ signal_up() { # <signal name without SIG>
   kill -"$1" "$UP_PID" 2>/dev/null
   return 0
 }
-# The stop request: SIGTERM, or the file run.sh and --stop write (ask_stop). The trap only sets flags
-# (no command substitution); stop_poll, called by the main flow, ends `up`. A trap that bash fails to
-# run loses nothing: the file is found at the next look (every second while the supervisor waits,
-# after the docker call under way otherwise).
+# A stop request: SIGTERM, or the file run.sh and --stop write (ask_stop). A cancel request is a
+# file only (ask_cancel, from run.sh -d), so a SIGTERM always means stop, whoever sends it. The trap
+# only sets flags (no command substitution); stop_poll, called by the main flow, ends `up`. A trap
+# that bash fails to run loses nothing: the file is found at the next look (every second while the
+# supervisor waits, after the docker call under way otherwise).
 stop_up() {
+  STOP_ALL=1
   INTERRUPTED=1
   UP_SIGNAL_OWED=1
   [[ -z "$WATCH_SLEEP" ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null
@@ -61,12 +71,21 @@ stop_up() {
 }
 stop_poll() {
   local asked=""
-  if [[ "$INTERRUPTED" -eq 0 ]]; then
+  if [[ "$STOP_ALL" -eq 0 ]]; then
     { read -r asked <"$STATE_DIR/stop-request"; } 2>/dev/null
+    if [[ "$asked" == "$TOKEN" ]]; then
+      STOP_ALL=1
+      [[ "$INTERRUPTED" -eq 1 ]] || { INTERRUPTED=1; UP_SIGNAL_OWED=1; }
+    fi
+  fi
+  if [[ "$INTERRUPTED" -eq 0 ]]; then
+    asked=""
+    { read -r asked <"$STATE_DIR/cancel-request"; } 2>/dev/null
     [[ "$asked" != "$TOKEN" ]] || { INTERRUPTED=1; UP_SIGNAL_OWED=1; }
   fi
   if [[ "$UP_SIGNAL_OWED" -eq 1 && -n "$UP_PID" ]]; then
     UP_SIGNAL_OWED=0
+    [[ "$STOP_ALL" -eq 1 ]] || ! command -v pgrep >/dev/null 2>&1 || UP_FAMILY="$(pgrep -P "$UP_PID" 2>/dev/null)"
     signal_up TERM
   fi
   return 0
@@ -205,6 +224,88 @@ stop_project() {
   return 1
 }
 
+# The project's containers (not `compose run` ones, which `up` never makes) as "<id> <state>
+# <started at>" lines: a container `up` creates, recreates, stops or starts changes them.
+stack_snapshot() {
+  local ids out
+  ids="$(dk ps -a -q --no-trunc --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.oneoff=False")" || return 1
+  [[ -n "$ids" ]] || return 0
+  # shellcheck disable=SC2086
+  out="$(dk inspect -f '{{.Id}} {{.State.Status}} {{.State.StartedAt}}' $ids)" || return 1
+  LC_ALL=C sort <<<"$out"
+}
+
+# The daemon's clock, for docker events: its events and this time are on one scale.
+daemon_time() {
+  local now
+  now="$(dk info -f '{{.SystemTime}}')" || return 1
+  [[ "$now" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9:]+)$ ]] || return 1
+  echo "$now"
+}
+
+# What Docker was asked to do to the project's containers, as far as the daemon remembers. A stop
+# still under way leaves the container `running` with its old start time, and shows only here. The
+# list is read before `up` and after it, and the new lines are what happened in between: a window
+# that starts at a time of its own would break when the clock steps back (WSL, NTP).
+stack_events() {
+  local until
+  until="$(daemon_time)" || return 1
+  dk events --since 1 --until "$until" --filter type=container \
+    --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.oneoff=False" \
+    --filter event=create --filter event=start --filter event=kill --filter event=stop --filter event=die \
+    --filter event=destroy --filter event=pause --format '{{.TimeNano}} {{.Action}} {{.Actor.Attributes.name}}'
+}
+
+# 0 once no process of the `up` of this run is left: until then it can still change a container.
+up_family_ended() {
+  local p left waited=0
+  [[ -r "/proc/$$/environ" ]] || command -v pgrep >/dev/null 2>&1 || return 1
+  while :; do
+    left="$(procs_with_token "$TOKEN"; for p in $UP_FAMILY; do ! proc_alive "$p" || echo "$p"; done)"
+    [[ -n "$left" ]] || return 0
+    ((waited <= UP_STOP_WAIT)) || return 1
+    # shellcheck disable=SC2086
+    ((waited < UP_STOP_WAIT)) || kill -KILL $left 2>/dev/null
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
+# A cancelled update: 0 when the version that was running stays up, which takes all of: something
+# ran before it, Docker shows that no container was created, recreated, stopped or started, and what
+# listens now still passes the exposure check. 1 when the project is to be stopped; says why.
+previous_stays() {
+  local after events
+  if [[ "$SNAP_OK" -ne 1 ]]; then
+    echo "[run] update cancelled, but it cannot be decided whether a container changed (docker could not list them before the update): stopping the project $PROJECT"
+    return 1
+  fi
+  if ! grep -q ' running ' <<<"$SNAP_BEFORE"; then
+    echo "[run] update cancelled: nothing of project $PROJECT was running before it, so nothing is left running"
+    return 1
+  fi
+  if ! up_family_ended; then
+    echo "[run] update cancelled, but it cannot be decided whether a container changed (docker compose up may still be running): stopping the project $PROJECT"
+    return 1
+  fi
+  if ! after="$(stack_snapshot)" || ! events="$(stack_events)"; then
+    echo "[run] update cancelled, but it cannot be decided whether a container changed (docker did not answer): stopping the project $PROJECT"
+    return 1
+  fi
+  events="$(grep -vxF -f <(printf '%s\n' "$SNAP_EVENTS") <<<"$events" | sed 's/^[0-9]* //')"
+  if [[ "$after" != "$SNAP_BEFORE" || -n "$events" ]]; then
+    echo "[run] update cancelled after containers of project $PROJECT had changed: stopping the project, the previous version included"
+    [[ -z "$events" ]] || printable <<<"$events" | sed 's/^/[run]   /'
+    return 1
+  fi
+  LIVE_ORPHAN_GRACE_UNTIL=""
+  if ! live_exposure_gate; then
+    echo "[run] update cancelled, and what was running does not pass the exposure check: it is not kept"
+    return 2
+  fi
+  echo "[run] update cancelled: no container of project $PROJECT was changed. THE PREVIOUS VERSION IS STILL RUNNING. To stop it: docker compose -p $PROJECT stop"
+}
+
 # Every way out of the supervisor ends the probe, the watch sleep and an `up`
 # still running, removes the files only this run needed (the resolved config can
 # hold secrets from the shell), writes the status and frees the lock.
@@ -239,13 +340,22 @@ finish() {
   UP_PID=""
   # After the probe wait, before the config goes: a stop asked for at any point up to here counts.
   if [[ "$UP_STARTED" -eq 1 && "$INTERRUPTED" -eq 1 && "$LIVE_STOPPED" -eq 0 ]]; then
-    if stop_project; then
-      [[ "$rc" -ne 0 ]] || rc=130
-    else
-      rc=1
+    local kept=0 verdict=1
+    if [[ "$STOP_ALL" -eq 0 ]]; then
+      previous_stays
+      verdict=$?
+      case "$verdict" in 0) kept=1; rc=130 ;; 2) rc=1 ;; esac
+    fi
+    stop_poll # a --stop that arrived while the containers were looked at
+    if [[ "$LIVE_STOPPED" -eq 0 && ("$kept" -eq 0 || "$STOP_ALL" -eq 1) ]]; then
+      if stop_project; then
+        [[ "$rc" -ne 0 ]] || rc=130
+      else
+        rc=1
+      fi
     fi
   fi
-  rm -f -- "$CONFIG" "$UP_PID_FILE" "$STATE_DIR/stop-request"
+  rm -f -- "$CONFIG" "$UP_PID_FILE" "$STATE_DIR/stop-request" "$STATE_DIR/cancel-request"
   # A status that cannot be written new (disk full) is overwritten in place; when
   # even that fails the run looks killed, and the next run.sh recovers it.
   if [[ "$STOP_UNRECORDED" -eq 1 && "$rc" -ne 0 ]]; then
@@ -408,6 +518,15 @@ if [ "$MODE" = recover ]; then
     echo "[run] ERROR: the recovery stopped project $PROJECT, but that name is a guess (no saved config, record or COMPOSE_PROJECT_NAME): check docker compose ls, stop the project of $REPO_DIR, then remove $STATE_DIR/stop-pending" >&2
     exit 1
   fi
+  # `compose stop` leaves a `compose run` container running, among others: stopped is said of none.
+  if ! left="$(dk ps -q --filter "label=com.docker.compose.project=$PROJECT")"; then
+    echo "[run] ERROR: the recovery ran the stop, but docker cannot say whether project $PROJECT still runs: docker compose -p $PROJECT stop" >&2
+    exit 1
+  fi
+  if [ -n "$left" ]; then
+    echo "[run] ERROR: the recovery ran the stop, but containers of project $PROJECT still run: $(leftover_advice "$PROJECT")" >&2
+    exit 1
+  fi
   rm -f "$STATE_DIR/stop-pending" || exit 1
   echo "[run] recovery: the project is judged and stopped (containers and volumes kept); start it again with deploy/run.sh"
   exit 0
@@ -418,11 +537,20 @@ PROBE_URL="${4:-}"
 RECREATE=()
 [ "${5:-0}" != 1 ] || RECREATE=(--force-recreate)
 UP_ARGS=("${@:6}")
-stop_poll
-if [[ "$INTERRUPTED" -eq 1 ]]; then
-  echo "[run] stopped before docker compose up started"
+end_before_up() {
+  stop_poll
+  [[ "$INTERRUPTED" -eq 1 ]] || return 0
+  if [[ "$STOP_ALL" -eq 1 ]]; then
+    echo "[run] stopped before docker compose up started"
+  else
+    # What was running is kept only as far as it still passes the exposure check.
+    LIVE_ORPHAN_GRACE_UNTIL=""
+    live_exposure_gate || exit 1
+    echo "[run] update cancelled before docker compose up started: no container was changed, and what was running still runs"
+  fi
   exit 130
-fi
+}
+end_before_up
 
 if [[ -n "$PROBE_URL" ]]; then
   echo "[run] probing $PROBE_URL once after start"
@@ -446,6 +574,11 @@ if [ -z "$PROJECT" ]; then
   exit 1
 fi
 UP=(docker compose "${COMPOSE_FILE_ARGS[@]}" -p "$PROJECT" up --build --remove-orphans ${RECREATE[@]+"${RECREATE[@]}"} ${UP_ARGS[@]+"${UP_ARGS[@]}"})
+# Only `up -d` can be cancelled (run.sh stops an attached run): what runs before it is noted.
+if up_detached ${UP_ARGS[@]+"${UP_ARGS[@]}"}; then
+  if SNAP_EVENTS="$(stack_events)" && SNAP_BEFORE="$(stack_snapshot)"; then SNAP_OK=1; fi
+  end_before_up
+fi
 PREV_BG="${!:-}"
 exec 7> >(up_log_writer)
 UP_WRITER_PID="${!:-}" # the writer's pid where bash sets $! for it (4.4 and later)
@@ -488,24 +621,35 @@ watch_nap() { # <seconds>
   done
 }
 
+watch_up() {
+  while up_running; do
+    live_exposure_gate || exit 1
+    mono_seconds
+    if ((MONO_NOW - WATCH_STARTED < WATCH_SLOW_AFTER)); then
+      watch_nap "$WATCH_INTERVAL"
+    else
+      watch_nap "$WATCH_SLOW_INTERVAL"
+    fi
+  done
+}
+
 mono_seconds
 WATCH_STARTED=$MONO_NOW
 LIVE_ORPHAN_GRACE_UNTIL=$((MONO_NOW + ORPHAN_GRACE))
-while up_running; do
-  live_exposure_gate || exit 1
-  mono_seconds
-  if ((MONO_NOW - WATCH_STARTED < WATCH_SLOW_AFTER)); then
-    watch_nap "$WATCH_INTERVAL"
-  else
-    watch_nap "$WATCH_SLOW_INTERVAL"
-  fi
-done
-UP_RC=0
-while :; do
+# Nothing below waits for an `up` that runs without looking for a stop. bash 5.2 can drop the whole
+# command under way when a signal lands, and go on with the next line: a second watch takes over,
+# and at the end of this file finish() ends an `up` still running and does the stop.
+watch_up
+watch_up
+UP_RC=1
+if ! up_running; then
   wait "$UP_PID"
   UP_RC=$?
-  up_running || break # still running: a trapped signal ended the wait, not `up`
-done
+fi
+if up_running; then
+  echo "[run] ERROR: the supervisor lost its watch on docker compose up: ending it"
+  exit 1
+fi
 UP_PID=""
 stop_poll # `up` may have ended by itself after the stop was asked for
 # The writer ends once everything that held up's output has ended.

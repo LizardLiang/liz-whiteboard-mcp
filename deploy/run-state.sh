@@ -837,13 +837,49 @@ ask_stop() { # <token>
   kill -TERM "$LOCK_PID" 2>/dev/null
 }
 
-# Sends the supervisor of <token> one stop request (ask_stop), only when the lock
-# says it is that supervisor and its identity holds (lock_inspect: live).
+# Asks the supervisor of <token> to cancel its update (run.sh -d): a file only, so that SIGTERM
+# always means stop. When the file cannot be written, the whole stack is stopped instead.
+ask_cancel() { # <token>
+  fresh_write "$STATE_DIR/cancel-request" "$1" && return 0
+  echo "[run] WARNING: cannot write $STATE_DIR/cancel-request: the update cannot be cancelled by itself, so everything is stopped" >&2
+  ask_stop "$1"
+}
+
+# Sends the supervisor of <token> one stop (ask_stop) or cancel (ask_cancel) request, only when the
+# lock says it is that supervisor and its identity holds (lock_inspect: live).
 # Returns 1 when it could not be verified (nothing is signalled).
-signal_supervisor() { # <token>
+signal_supervisor() { # <token> [cancel]
   lock_inspect
   [ "$LOCK_STATE" = live ] && [ "$LOCK_TOKEN" = "$1" ] && [ "$LOCK_ROLE" != launcher ] || return 1
-  ask_stop "$1"
+  if [ "${2:-}" = cancel ]; then ask_cancel "$1"; else ask_stop "$1"; fi
+}
+
+# 0 when <up args> make `docker compose up` detached: -d (alone or bundled), --detach, --wait.
+up_detached() { # [up args...]
+  local a
+  for a in "$@"; do
+    case "$a" in
+      --detach | --detach=true | --wait | --wait=true) return 0 ;;
+      --*) ;;
+      -*) [[ ! "$a" =~ ^-[Vy]*d[dVy]*$ ]] || return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# What to do about containers of <project> that still run: their names (docker's own, a safe
+# alphabet) with the command that stops them, a `compose run` container included.
+leftover_advice() { # <project name>
+  local names call=docker
+  ! declare -F dk >/dev/null || call=dk
+  names="$("$call" ps --format '{{.Names}}' --filter "label=com.docker.compose.project=$1" 2>/dev/null)" || names=""
+  names="$(printf '%s\n' "$names" | LC_ALL=C grep -xE '[A-Za-z0-9][A-Za-z0-9_.-]*' | tr '\n' ' ')" || names=""
+  names="${names% }"
+  if [ -n "$names" ]; then
+    echo "$names. Stop them with: docker stop $names (docker compose -p $1 stop leaves a \`docker compose run\` container running)"
+  else
+    echo "docker compose -p $1 stop"
+  fi
 }
 
 # A new log for the next supervisor; the previous one is kept as supervisor.log.1
@@ -949,6 +985,14 @@ stop_run() { # <seconds to wait>
   [ "$rc" -eq 0 ] || return "$rc"
   status_read
   echo "[run] no supervisor is running (state in $STATE_DIR${STATUS_WORD:+; last status: $STATUS_WORD $STATUS_RC})"
+  # A stack left up by `up -d` or a cancelled update has no run to stop: say that it runs.
+  local project="" running call=docker
+  { IFS= read -r project <"$STATE_DIR/project"; } 2>/dev/null
+  [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || project="${COMPOSE_PROJECT_NAME:-$STACK_DEFAULT_PROJECT}"
+  ! declare -F dk >/dev/null || call=dk
+  if running="$("$call" ps -q --filter "label=com.docker.compose.project=$project" 2>/dev/null)" && [ -n "$running" ]; then
+    echo "[run] containers of project $project run, and --stop has no run to stop them: $(leftover_advice "$project")"
+  fi
   return 0
 }
 
@@ -965,7 +1009,7 @@ stop_report() {
     return 1
   fi
   if [ -n "$running" ]; then
-    echo "[run] ERROR: the supervisor ended (done $STATUS_RC), but containers of project $project still run: docker compose -p $project stop" >&2
+    echo "[run] ERROR: the supervisor ended (done $STATUS_RC), but containers of project $project still run (docker compose -p $project stop): $(leftover_advice "$project")" >&2
     return 1
   fi
   echo "[run] stopped (done $STATUS_RC)"
@@ -989,7 +1033,7 @@ stop_pending_check() {
     return 1
   fi
   if [ -n "$running" ]; then
-    echo "[run] ERROR: the last stop or recovery did not stop project $project, whose containers still run: docker compose -p $project stop" >&2
+    echo "[run] ERROR: the last stop or recovery did not stop project $project, whose containers still run (docker compose -p $project stop): $(leftover_advice "$project")" >&2
     return 1
   fi
   rm -f -- "$marker"
