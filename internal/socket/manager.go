@@ -264,8 +264,8 @@ func dropOnServerError(key socketKey, sock *sio.Socket) {
 // namespace must be NamespaceWhiteboard or NamespaceCanvas; resourceID is the
 // Whiteboard id or the CanvasBoard id respectively.
 //
-// W2: concurrent callers for the same (namespace, resource, user) are coalesced
-// via singleflight so that only one dial happens and no socket leaks.
+// W2: concurrent callers for the same (namespace, resource, user, token version)
+// are coalesced via singleflight so that only one dial happens and no socket leaks.
 func GetConnection(ctx context.Context, namespace, resourceID, userID string) (*sio.Socket, error) {
 	key := poolKey(ctx, namespace, resourceID, userID)
 	sfKey := key.dialKey()
