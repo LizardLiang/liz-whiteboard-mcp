@@ -84,8 +84,9 @@ func TestAppRevoke_EndsThatAppOfThatUserOnly(t *testing.T) {
 }
 
 // A token from before the claim names no app: a revoke by its user ends it when
-// it is no newer than the revoke, and one issued later is left alone, so an app
-// server rolled back to an older version locks nobody out.
+// it is no newer than the revoke, and one issued later is left alone, so a
+// revoke alone locks nobody out of an app server rolled back to a version from
+// before the claim. (A password reset does, see the README.)
 func TestAppRevoke_TokenThatNamesNoApp(t *testing.T) {
 	app := appDB(t, userTableNew, appVersionTable, `INSERT INTO "User" ("id") VALUES ('owner'), ('other')`)
 	verify, token := appVerifier(t)
