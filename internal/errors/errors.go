@@ -40,6 +40,8 @@ type McpError struct {
 	Code    Code
 	Message string
 	Field   string
+	// Wait is true when Message tells the agent to wait and retry.
+	Wait bool
 	// NoResponse is true when a request left this process but no HTTP status
 	// came back (a transport failure or a timeout), so the write may or may
 	// not have landed. It is never set for an answer from the app.

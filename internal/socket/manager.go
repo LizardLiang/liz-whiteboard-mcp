@@ -30,6 +30,7 @@ package socket
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -320,7 +321,7 @@ func GetConnection(ctx context.Context, namespace, resourceID, userID string) (*
 
 		sock, err := createSocket(ctx, namespace, resourceID, userID)
 		if advice, limited := collabtoken.WaitAdvice(err); limited {
-			return nil, mcperr.New(mcperr.ConnectionError, advice)
+			return nil, &mcperr.McpError{Code: mcperr.ConnectionError, Message: advice, Wait: true}
 		}
 		if err != nil {
 			return nil, connectionError()
@@ -449,6 +450,10 @@ func SocketEmitWithAckNS(ctx context.Context, namespace, resourceID, userID, eve
 			"Attempting one reconnect (FR-021)...\n", event, userID)
 	sock, rerr := GetConnection(ctx, namespace, resourceID, userID)
 	if rerr != nil {
+		var refused *mcperr.McpError
+		if errors.As(rerr, &refused) && refused.Wait {
+			return nil, refused
+		}
 		return nil, mcperr.New(mcperr.SessionExpired, mcperr.MsgSessionExpired)
 	}
 	ack, rerr = emitAck(sock, event, payload, ackTimeout)

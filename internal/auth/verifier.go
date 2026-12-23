@@ -123,6 +123,7 @@ type jwksCache struct {
 	now       func() time.Time
 	fetching  *jwksFetch // the running fetch, or nil
 	waitUntil time.Time  // no new fetch before this
+	lastErr   error      // the last fetch's error, nil when it succeeded
 }
 
 func newJWKSCache(jwksURL string) *jwksCache {
@@ -168,9 +169,12 @@ func (c *jwksCache) getKey(ctx context.Context, kid string) (*rsa.PublicKey, err
 		// Others wait for this fetch too, so it does not end with this request.
 		go c.run(context.WithoutCancel(ctx), fetch, kid)
 	}
+	var err error
+	if fetch == nil {
+		err = c.lastErr // inside the wait: why there is nothing newer
+	}
 	c.mu.Unlock()
 
-	var err error
 	if fetch != nil {
 		select {
 		case <-fetch.done:
@@ -200,6 +204,7 @@ func (c *jwksCache) run(ctx context.Context, fetch *jwksFetch, kid string) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.lastErr = fetch.err
 	if _, found := c.keys[kid]; fetch.err != nil || !found {
 		c.waitUntil = c.now().Add(jwksMissWait)
 	}

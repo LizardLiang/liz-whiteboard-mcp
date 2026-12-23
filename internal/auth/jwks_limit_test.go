@@ -174,3 +174,15 @@ func TestJWKS_AFailedFetchIsNotRepeatedAtOnceAndKeepsTheOldKeys(t *testing.T) {
 	_, err = cache.getKey(ctx, "new")
 	assert.NoError(t, err)
 }
+
+func TestJWKS_InsideTheWaitAfterAFailedFetchTheReasonIsTheFetch(t *testing.T) {
+	server := &keyServer{kids: []string{"k"}, down: true}
+	cache, _ := newLimitedCache(t, server)
+	ctx := context.Background()
+
+	for i := 0; i < 2; i++ {
+		_, err := cache.getKey(ctx, "k")
+		assert.ErrorContains(t, err, "cannot fetch JWKS")
+	}
+	assert.EqualValues(t, 1, server.fetches.Load())
+}
