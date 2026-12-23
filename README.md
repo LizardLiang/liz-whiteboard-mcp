@@ -499,7 +499,9 @@ No API keys or copied cookies required.
 | `LIZ_MCP_TABLE_REFERENCE_API_URL` | App route for cross-file table references (default `http://localhost:3000/api/table-references`). The four `*_table_reference` tools use it. The app must carry this route; deploy the app before this server. |
 | `MCP_DEV_AUTH`, `MCP_DEV_STUB_TOKEN`, `MCP_DEV_USER_ID` | **Dev only** — enable the stub verifier. Never set in production. |
 
-A password reset in the app ends every access token issued before it: the next request is answered 401 and the client signs in again. The server reads `User.tokenVersion` from `DATABASE_URL` on every request and compares it with the token's `token_version` claim; a read that fails answers 500, so the client keeps its login. Both sides need this version: against an app database without the column nothing is compared, and an older MCP server does not check, so in either mix a token already issued works until it expires.
+A password reset in the app ends every access token issued before it, and revoking one app in the app's Settings > Connections ends the access tokens that app holds for that account. The next request is answered 401 and the client signs in again; other apps and other accounts are not affected. The server reads `User.tokenVersion` and the `OauthAppVersion` table from `DATABASE_URL` on every request, and again right before a tool runs, and compares them with the token's `token_version`, `app_key` and `app_version` claims; a read that fails refuses the request as a server error, so the client keeps its login. Both sides need this version: against an app database without the column or the table nothing is compared for it, and an older MCP server does not check, so in either mix a token already issued works until it expires.
+
+Roll back the app and this server together. An app from before token versions writes none into its tokens, while the column stays in the database, so this server would refuse every token of an account that has reset its password since the upgrade, and signing in again would not help.
 
 ## Project layout
 
