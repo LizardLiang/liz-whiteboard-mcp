@@ -49,7 +49,7 @@ type collabCacheEntry struct {
 }
 
 // collabTokenState holds the JWT cache, the shared HTTP client, and a
-// singleflight group to deduplicate concurrent AS fetches for the same userID.
+// singleflight group to deduplicate concurrent AS fetches for the same cache key.
 type collabTokenState struct {
 	mu      sync.Mutex
 	tokens  map[string]collabCacheEntry

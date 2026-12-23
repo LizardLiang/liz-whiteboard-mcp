@@ -306,7 +306,7 @@ func referenceStatusError(resp *http.Response, url, notFoundMessage, forbiddenMe
 		return mcperr.New(mcperr.NotFound, notFoundMessage)
 	case http.StatusTooManyRequests:
 		return mcperr.New(mcperr.ConnectionError,
-			"The liz-whiteboard app is rate limiting this server (15 requests per minute). "+
+			"The liz-whiteboard app is rate limiting this account (120 requests per minute). "+
 				"Wait 60 seconds and retry.")
 	default:
 		return mcperr.New(mcperr.ConnectionError,

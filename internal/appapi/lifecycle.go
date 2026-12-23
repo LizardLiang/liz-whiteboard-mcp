@@ -312,8 +312,8 @@ func unreadableLifecycleResponse(url string) error {
 // collab-audience JWT was rejected, which is a credential problem on this
 // server's side, not a permission problem on the user's.
 //
-// 429 is surfaced distinctly because the route rate-limits at 15 requests per
-// 60 seconds per IP, and an agent looping over a batch of boards will hit it.
+// 429 is surfaced distinctly because the route rate-limits at 120 requests per
+// 60 seconds per user, and an agent looping over a batch of boards will hit it.
 // Reporting that as a generic connection failure would send it to restart the
 // app instead of waiting.
 func lifecycleStatusError(status int, url, notFoundMessage, forbiddenMessage string) error {
@@ -334,7 +334,7 @@ func lifecycleStatusError(status int, url, notFoundMessage, forbiddenMessage str
 		return mcperr.New(mcperr.NotFound, notFoundMessage)
 	case http.StatusTooManyRequests:
 		return mcperr.New(mcperr.ConnectionError,
-			"The liz-whiteboard app is rate limiting this server (15 lifecycle requests per minute). "+
+			"The liz-whiteboard app is rate limiting this account (120 lifecycle requests per minute). "+
 				"Wait 60 seconds and retry.")
 	default:
 		return mcperr.New(mcperr.ConnectionError,
