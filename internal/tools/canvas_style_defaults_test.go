@@ -3,6 +3,7 @@ package tools
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -14,14 +15,23 @@ import (
 
 // The app repo is a sibling checkout. The test reads its DEFAULT_ELEMENT_STYLE
 // so the Go mirror cannot drift silently; it skips when the sibling is absent.
-const appSceneFile = "../../../liz-whiteboard/src/lib/canvas-engine/scene.ts"
+// LIZ_APP_DIR names another checkout of the app, such as a worktree.
+func appSceneFile() string {
+	if dir := os.Getenv("LIZ_APP_DIR"); dir != "" {
+		return filepath.Join(dir, "src/lib/canvas-engine/scene.ts")
+	}
+	return "../../../liz-whiteboard/src/lib/canvas-engine/scene.ts"
+}
 
 func TestCanvasStyleDefaults_MatchTheApp(t *testing.T) {
-	src, err := os.ReadFile(appSceneFile)
+	file := appSceneFile()
+	src, err := os.ReadFile(file)
 	if err != nil {
-		t.Skipf("app checkout not found at %s", appSceneFile)
+		require.Empty(t, os.Getenv("LIZ_APP_DIR"), "LIZ_APP_DIR names no app checkout")
+		t.Skipf("app checkout not found at %s", file)
 	}
-	text := string(src)
+	// A checkout with core.autocrlf has CRLF line ends.
+	text := strings.ReplaceAll(string(src), "\r\n", "\n")
 	start := strings.Index(text, "export const DEFAULT_ELEMENT_STYLE")
 	require.GreaterOrEqual(t, start, 0, "DEFAULT_ELEMENT_STYLE not found")
 	body := text[start:]
@@ -36,7 +46,8 @@ func TestCanvasStyleDefaults_MatchTheApp(t *testing.T) {
 		app[m[1]] = parseTSLiteral(t, m[1], m[2])
 	}
 	require.NotEmpty(t, app)
-	assert.Equal(t, app, canvasStyleDefaults)
+	assert.Equal(t, app, canvasStyleDefaults,
+		"compared with %s; a checkout on a branch of another app version differs", file)
 }
 
 // parseTSLiteral decodes the literal forms DEFAULT_ELEMENT_STYLE uses.
