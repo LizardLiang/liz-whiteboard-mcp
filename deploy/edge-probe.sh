@@ -853,23 +853,40 @@ probe_skip_reason() { # <public origin>
   return 0
 }
 
-# Words for a public origin that names this machine on a port Caddy is not published on, or
-# nothing. A warning, not a refusal: an SSH tunnel or a proxy of yours may forward that port.
-# Without one the port is free, and another account on this host can listen there.
+# Words for a public origin that names this machine where Caddy is not published, or nothing. A
+# warning, not a refusal: an SSH tunnel or a proxy of yours may forward to it. Without one the
+# place is free, and another account on this host can listen there. An origin written as an address
+# is compared by address and port; one written as a name (localhost) by port only.
 loopback_port_problem() { # <public origin> <its probe_skip_reason>
-  local origin="${1%/}" port host published ports=""
+  local origin="${1%/}" port name address="" host published bound ports="" where=""
   case "$2" in *"names this machine"* | *"loopback address"* | *"unspecified address"*) ;; *) return 0 ;; esac
-  if [[ "$origin" =~ :([0-9]+)$ ]]; then
-    port=$((10#${BASH_REMATCH[1]}))
+  [[ "$origin" =~ ^https?://(\[[^]]*\]|[^:/]+)(:([0-9]+))?$ ]] || return 0
+  name="${BASH_REMATCH[1]}"
+  port="${BASH_REMATCH[3]}"
+  if [ -n "$port" ]; then
+    port=$((10#$port))
   else
     case "$origin" in https:*) port=443 ;; *) port=80 ;; esac
   fi
+  address="$(edge_published_address "$name")" || address=""
   while read -r host published; do
     [ -n "$host" ] || continue
-    [ "$published" != "$port" ] || return 0
     ports="${ports:+$ports, }$published"
+    where="${where:+$where, }$(edge_bracket_host "$host"):$published"
+    [ "$published" = "$port" ] || continue
+    [ -n "$address" ] && [ "$host" != "*" ] || return 0
+    bound="$(edge_published_address "$host")" || continue
+    case "$bound" in
+      "$address") return 0 ;;
+      0.0.0.0) [[ "$address" == *:* ]] || return 0 ;;
+      0:0:0:0:0:0:0:0) [[ "$address" != *:* ]] || return 0 ;;
+    esac
   done <<<"$(caddy_published_pairs)"
-  echo "PUBLIC_ORIGIN ($origin) is on this machine at port $port, but Caddy is published on port $ports. Unless you forward $port to it yourself (an SSH tunnel, a proxy of yours), nothing of this stack listens there and another account on this host can, and receive a sign-in: set PUBLIC_ORIGIN in .env to the published port (README, \"Published port\")."
+  case ", $ports," in
+    *", $port,"*) where="$where only" ;;
+    *) where="port $ports" ;;
+  esac
+  echo "PUBLIC_ORIGIN ($origin) is on this machine at port $port, but Caddy is published on $where. Unless you forward it there yourself (an SSH tunnel, a proxy of yours), nothing of this stack listens at that address and another account on this host can, and receive a sign-in: set PUBLIC_ORIGIN in .env to where Caddy is published (README, \"Published port\")."
 }
 
 # The probe URL for a public origin that `probe_skip_reason` allows.

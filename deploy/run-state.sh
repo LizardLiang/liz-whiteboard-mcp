@@ -854,14 +854,18 @@ signal_supervisor() { # <token> [cancel]
   if [ "${2:-}" = cancel ]; then ask_cancel "$1"; else ask_stop "$1"; fi
 }
 
-# 0 when <up args> make `docker compose up` detached: -d (alone or bundled), --detach, --wait.
+# 0 when <up args> make `docker compose up` detached: -d (alone, or bundled ahead of a flag that
+# takes a value: -dt30), --detach, --wait, each also with =<a true value> as compose reads it.
 up_detached() { # [up args...]
   local a
   for a in "$@"; do
     case "$a" in
-      --detach | --detach=true | --wait | --wait=true) return 0 ;;
+      --detach | --wait) return 0 ;;
+      --detach=* | --wait=*) [[ ! "${a#*=}" =~ ^(1|t|T|true|TRUE|True)$ ]] || return 0 ;;
       --*) ;;
-      -*) [[ ! "$a" =~ ^-[Vy]*d[dVy]*$ ]] || return 0 ;;
+      -*)
+        [[ "$a" =~ ^-[Vyw]*d(.*)$ ]] || continue
+        [[ "${BASH_REMATCH[1]}" =~ ^=(0|f|F|false|FALSE|False)$ ]] || return 0 ;;
     esac
   done
   return 1

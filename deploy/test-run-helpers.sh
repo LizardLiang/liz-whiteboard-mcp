@@ -2778,6 +2778,8 @@ for r33_port in '"published"]="0"' '"published"]="8000-8001"' '"host_ip"]="0.0.0
   case "$T28_OUT" in *"add exactly that key"*) r="[advice that cannot work]" ;; *) r=no-advice ;; esac
   eq "[R33-N2] without the advice to edit trust-config.py ($r33_port)" "$r" no-advice
 done
+t28_mut 's["proxy"]["ports"].append(dict(s["proxy"]["ports"][0], published="0"))'
+t28_no "[R33-N2] a bad entry an override adds is not blamed on .env" "not a port number: remove the entry from the override or COMPOSE_FILE file that adds it"
 t28_mut 's["app"]["environment"]["OAUTH_ACCESS_TOKEN_TTL"]="3600"'
 t28_no "[R32-N1] a fixed value is not said to be settable in .env" "services.app.environment.OAUTH_ACCESS_TOKEN_TTL differs from the shipped source: no variable sets it: remove it from the override or COMPOSE_FILE file that changes it"
 t28_mut 's["app"]["labels"]={"a":"b"}'
@@ -3817,7 +3819,7 @@ r33u_cancel
 eq "a kept site that fails the exposure check is stopped: exit 1" "$rc" 1
 eq "the offender is stopped" "$(log_count '^STOP aaa111$')" 1
 reset_live
-r="$(for a in -d --detach --detach=true --wait -Vd -dy; do up_detached "$a" || echo "missed $a"; done; for a in "" --detach=false -V --no-deps web --dry-run -t30; do ! up_detached $a || echo "wrong $a"; done)"
+r="$(for a in -d --detach --detach=true --detach=1 --wait --wait=1 -Vd -dy -dt -dt30 -d=true -d=1; do up_detached "$a" || echo "missed $a"; done; for a in "" --detach=false --wait=0 -d=false -d=0 -V --no-deps web --dry-run -t30; do ! up_detached $a || echo "wrong $a"; done)"
 eq "up_detached knows the detached forms and no other" "$r" ""
 
 echo "== [R33-3 N1] recovery does not say stopped while a container runs, and names what to stop"
@@ -3849,8 +3851,15 @@ r33p() { CADDY_PUBLISHED_PAIRS="$3" loopback_port_problem "$1" "$2"; } # <origin
 for o in http://localhost:8080 http://127.0.0.1:8080/ "http://[::1]:8080"; do
   case "$(r33p "$o" "$(probe_skip_reason "$o")" "127.0.0.1 9090")" in *"at port 8080, but Caddy is published on port 9090"*) r=warns ;; *) r=silent ;; esac
   eq "$o with Caddy on 9090 warns" "$r" warns
-  eq "$o with Caddy on 8080 does not" "$(r33p "$o" "$(probe_skip_reason "$o")" "127.0.0.1 8080")" ""
+  case "$o" in *"[::1]"*) r33_at="::1 8080" ;; *) r33_at="127.0.0.1 8080" ;; esac
+  eq "$o with Caddy there does not" "$(r33p "$o" "$(probe_skip_reason "$o")" "$r33_at")" ""
 done
+for r33_at in "http://[::1]:8080|127.0.0.1 8080" "http://127.0.0.1:8080|::1 8080" "http://127.5.6.7:8080|127.0.0.1 8080"; do
+  o="${r33_at%%|*}"
+  case "$(r33p "$o" "$(probe_skip_reason "$o")" "${r33_at#*|}")" in *"at port 8080, but Caddy is published on "*" only."*) r=warns ;; *) r=silent ;; esac
+  eq "$o with Caddy on ${r33_at#*|}, another address, warns" "$r" warns
+done
+eq "an address Caddy covers with every interface does not warn" "$(r33p http://127.0.0.1:8080 "$(probe_skip_reason http://127.0.0.1:8080)" "0.0.0.0 8080")$(r33p "http://[::1]:8080" "$(probe_skip_reason "http://[::1]:8080")" "* 8080")" ""
 case "$(r33p https://localhost "$(probe_skip_reason https://localhost)" "127.0.0.1 8080")" in *"at port 443"*) r=warns ;; *) r=silent ;; esac
 eq "https with no port is port 443" "$r" warns
 eq "an edge address is left alone" "$(r33p https://edge.example.test "" "127.0.0.1 9090")" ""

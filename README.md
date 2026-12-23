@@ -335,7 +335,7 @@ Change these with the port:
 
 The ports inside the containers (Caddy's `8080`, the app's `3000`) do not change.
 
-When `PUBLIC_ORIGIN` names this machine (`localhost`, a loopback address) on a port Caddy is not published on, `run.sh` warns and goes on: an SSH tunnel or a proxy of yours may forward that port. Without one, nothing of the stack listens there, another account on the host can, and it can receive a sign-in: set `PUBLIC_ORIGIN` to the published port.
+When `PUBLIC_ORIGIN` names this machine (`localhost`, a loopback address) where Caddy is not published (another port, or for an address such as `[::1]` another address), `run.sh` warns and goes on: an SSH tunnel or a proxy of yours may forward there. Without one, nothing of the stack listens there, another account on the host can, and it can receive a sign-in: set `PUBLIC_ORIGIN` to where Caddy is published. `localhost` is compared by port only: Caddy listens on one address (`127.0.0.1`), and a client that tries `::1` first would reach whoever listens there.
 
 #### Edge nginx
 

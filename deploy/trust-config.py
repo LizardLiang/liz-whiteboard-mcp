@@ -296,8 +296,12 @@ def service_ports(ports):
         bad("services.proxy.ports lists more than 8 ports")
     # The whole list: a moved or added port frees the published one for another local account, or
     # shows a number read from a file of yours.
-    source_value("services.proxy.ports", entries, SOURCE["services"]["proxy"].get("ports"),
-                 fix="set CADDY_PORT and CADDY_HOST_IP in .env or the shell (a port that an override or COMPOSE_FILE file adds or changes is refused)")
+    shipped = source_value("services.proxy.ports", entries, SOURCE["services"]["proxy"].get("ports"),
+                           fix="set CADDY_PORT and CADDY_HOST_IP in .env or the shell (a port that an override or COMPOSE_FILE file adds or changes is refused)")
+    # A bad number or address is .env's only when the list is the shipped one; else a file added it.
+    # Either way no edit of this file would let it pass.
+    def advice(setting):
+        return setting if shipped else "remove the entry from the override or COMPOSE_FILE file that adds it"
     for index, entry in enumerate(entries):
         where = "services.proxy.ports[{}]".format(index)
         entry = norm(entry)
@@ -310,9 +314,7 @@ def service_ports(ports):
         same(where + ".target", entry.get("target"), "8080")
         published = entry.get("published", "")
         if not (isinstance(published, str) and DIGITS.fullmatch(published) and 0 < int(published) < PORT_LIMIT):
-            # The list equals the shipped source here, or DIFFERS already says so: the number is
-            # CADDY_PORT's, and no edit of this file would let it pass.
-            bad("{}.published is {}, not a port number: set CADDY_PORT in .env or the shell to one port from 1 to 65535".format(where, short(published)), DIFFERS)
+            bad("{}.published is {}, not a port number: {}".format(where, short(published), advice("set CADDY_PORT in .env or the shell to one port from 1 to 65535")), DIFFERS)
         host = entry.get("host_ip")
         if isinstance(host, str) and "%" in host:
             bad(where + ".host_ip contains a zone id")
@@ -323,7 +325,7 @@ def service_ports(ports):
             bad("{}.host_ip is {}, not an address".format(where, short(host)))
             continue
         if not ALLOW_NET and not (address is not None and address.is_loopback):
-            bad("{}.host_ip is {}: only a loopback address is allowed: set CADDY_HOST_IP in .env or the shell to 127.0.0.1 or ::1 (ALLOW_LAN_PROXY=1 lifts this for a throwaway stack)".format(where, short(host)), DIFFERS)
+            bad("{}.host_ip is {}: only a loopback address is allowed: {} (ALLOW_LAN_PROXY=1 lifts this for a throwaway stack)".format(where, short(host), advice("set CADDY_HOST_IP in .env or the shell to 127.0.0.1 or ::1")), DIFFERS)
 
 
 def service_networks(name, networks):
