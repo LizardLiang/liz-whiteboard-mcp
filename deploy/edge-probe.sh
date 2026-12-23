@@ -759,6 +759,7 @@ live_exposure_gate() {
   rc=0
   out="$(dk_stop "${stop[@]}" stop 2>&1)" || rc=$?
   [ -z "$out" ] || printable <<<"$out" >&2
+  [ "$rc" -ne 0 ] || LIVE_STOPPED=1
   [ "$rc" -eq 0 ] || echo "[run] ERROR: \`docker ${stop[*]} stop\` failed ($(failure_note "$rc" "")): stop the project by hand" >&2
   echo "[run] Fix docker-compose.yml so nothing listens beyond 127.0.0.1 and run deploy/run.sh again, or set ALLOW_LAN_PROXY=1 for a throwaway stack." >&2
   return 1

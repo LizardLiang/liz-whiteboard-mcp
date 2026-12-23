@@ -27,6 +27,7 @@ INTERRUPTED=0
 STOP_UNRECORDED=0
 UP_STARTED=0
 CONFIG_NAMED=0
+LIVE_STOPPED=0 # set by live_exposure_gate once its own stop of the project succeeded
 
 # 0 while `up` runs: its pid alive, not a zombie, and started when `up` did (once
 # bash has reaped `up`, its pid may belong to another process).
@@ -214,7 +215,7 @@ finish() {
   fi
   UP_PID=""
   # After the probe wait, before the config goes: a stop asked for at any point up to here counts.
-  if [[ "$UP_STARTED" -eq 1 && "$INTERRUPTED" -eq 1 ]]; then
+  if [[ "$UP_STARTED" -eq 1 && "$INTERRUPTED" -eq 1 && "$LIVE_STOPPED" -eq 0 ]]; then
     if stop_project; then
       [[ "$rc" -ne 0 ]] || rc=130
     else
