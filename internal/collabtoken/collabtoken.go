@@ -7,8 +7,8 @@
 //
 //	iss=AS issuer, aud=COLLAB_RESOURCE_URI, sub=userId
 //
-// The JWT is cached per userId for (exp - 30s) to avoid a round-trip on every
-// socket connection. The collab server validates this JWT via the AS public key.
+// The JWT is cached per user, access token version and app for (exp - 30s), to
+// avoid a round-trip on every socket connection. The collab server validates this JWT via the AS public key.
 //
 // Env vars consumed (read at call time, not init):
 //
@@ -42,13 +42,13 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-// collabCacheEntry holds one cached collab-audience JWT for a single user.
+// collabCacheEntry holds one cached collab-audience JWT.
 type collabCacheEntry struct {
 	token     string
 	expiresAt time.Time // when the cached entry should be refreshed
 }
 
-// collabTokenState holds the per-user JWT cache, the shared HTTP client, and a
+// collabTokenState holds the JWT cache, the shared HTTP client, and a
 // singleflight group to deduplicate concurrent AS fetches for the same userID.
 type collabTokenState struct {
 	mu      sync.Mutex
@@ -175,6 +175,7 @@ func Get(ctx context.Context, userID string) (string, error) {
 		}
 
 		collabState.mu.Lock()
+		dropUnusableLocked()
 		collabState.tokens[key] = collabCacheEntry{
 			token:     token,
 			expiresAt: time.Now().Add(cacheTTL + 30*time.Second),
@@ -188,6 +189,18 @@ func Get(ctx context.Context, userID string) (string, error) {
 	}
 
 	return v.(*collabFetchResult).token, nil
+}
+
+// dropUnusableLocked forgets the tokens Get would no longer hand out. Each
+// reconnection of an app makes a new key, so nothing else would remove them. The
+// caller holds collabState.mu.
+func dropUnusableLocked() {
+	now := time.Now()
+	for key, entry := range collabState.tokens {
+		if !now.Before(entry.expiresAt.Add(-30 * time.Second)) {
+			delete(collabState.tokens, key)
+		}
+	}
 }
 
 // fetchCollabToken calls POST COLLAB_TOKEN_URL to obtain a fresh collab JWT.

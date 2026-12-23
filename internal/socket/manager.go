@@ -157,6 +157,10 @@ var (
 	mu          sync.Mutex
 	dialGroup   singleflight.Group
 
+	// socketOpen reports whether a pooled socket can still be used; a test
+	// replaces it, as it cannot open a live connection.
+	socketOpen = func(s *sio.Socket) bool { return s.Connected() }
+
 	// disconnectSocket closes one pooled socket; a test replaces it to record
 	// which socket was closed without a live connection.
 	disconnectSocket = func(s *sio.Socket) { s.Disconnect() }
@@ -237,6 +241,18 @@ func waitForConnect(sock *sio.Socket, timeout time.Duration) error {
 		return connectionError()
 	case <-time.After(timeout):
 		return connectionError()
+	}
+}
+
+// dropClosedLocked forgets the sockets the server closed. A revoke or a reset
+// closes them and the next request has a new key, so nothing else would remove
+// them. The caller holds mu.
+func dropClosedLocked() {
+	for key, sock := range connections {
+		if !socketOpen(sock) {
+			disconnectSocket(sock)
+			delete(connections, key)
+		}
 	}
 }
 
@@ -326,6 +342,7 @@ func GetConnection(ctx context.Context, namespace, resourceID, userID string) (*
 		})
 
 		mu.Lock()
+		dropClosedLocked()
 		connections[key] = sock
 		mu.Unlock()
 		return sock, nil

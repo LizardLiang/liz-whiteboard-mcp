@@ -34,7 +34,7 @@ func TestTokenVersionOfTheCurrentRequestReachesTheTool(t *testing.T) {
 	mcp.AddTool(server, &mcp.Tool{Name: "seen"},
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 			if v, ok := collabtoken.TokenVersion(ctx); ok {
-				seen = append(seen, strconv.FormatInt(v, 10))
+				seen = append(seen, strconv.FormatInt(v, 10)+" "+collabtoken.AppScope(ctx))
 			} else {
 				seen = append(seen, "none")
 			}
@@ -49,7 +49,11 @@ func TestTokenVersionOfTheCurrentRequestReachesTheTool(t *testing.T) {
 		return &sdkauth.TokenInfo{
 			UserID:     "owner",
 			Expiration: time.Now().Add(time.Hour),
-			Extra:      map[string]any{auth.TokenVersionKey: v},
+			Extra: map[string]any{
+				auth.TokenVersionKey: v,
+				auth.AppKeyKey:       "app-" + token,
+				auth.AppVersionKey:   v,
+			},
 		}, nil
 	}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
@@ -73,5 +77,6 @@ func TestTokenVersionOfTheCurrentRequestReachesTheTool(t *testing.T) {
 	token = "1"
 	call()
 
-	assert.Equal(t, []string{"0", "1"}, seen)
+	// The app too: without it the app hands out tokens no revoke applies to.
+	assert.Equal(t, []string{"0 app-0\x000", "1 app-1\x001"}, seen)
 }
