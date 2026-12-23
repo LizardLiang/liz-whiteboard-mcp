@@ -52,9 +52,9 @@ var toolGuides = map[string]string{
 
 	"create_canvas_image_upload": "create_canvas_image_upload is step 1 of adding a local image file to a canvas board. The tool needs the EDITOR role on the board's project.\n" +
 		"- It returns uploadId, uploadUrl and expiresAt (2 minutes: the time to send the file).\n" +
-		"- Step 2: send the file with an HTTP PUT to uploadUrl, for example: curl -T image.webp <uploadUrl>. The URL itself is the credential: do not share it. The answer is 204 on success, 400 if the body is empty or cannot be read, 413 over 10 MB, 409 if a file was already sent, 404 if the URL is unknown, expired or used, 503 if the server holds too many files right now (retry in a minute). Once the file is sent, add_canvas_image has 10 minutes to take it.\n" +
+		"- Step 2: send the file with an HTTP PUT to uploadUrl, for example: curl -T image.webp <uploadUrl>. The URL itself is the credential: do not share it. The answer is 204 on success, 400 if the body is empty or cannot be read, 413 over 10 MB, 409 if a file was already sent, 404 if the URL is unknown, expired or used, 503 if the server holds too many files right now, yours or everyone's (the body says which; add the files you have sent, or retry in a minute). Once the file is sent, add_canvas_image has 10 minutes to take it.\n" +
 		"- Step 3: call add_canvas_image with the uploadId, the same canvasBoardId, and the position and width you want.\n" +
-		"- Each upload takes one file and is used once. Each user can hold 8 uploads at once; finish them or let them expire if the server refuses a new one.\n" +
+		"- Each upload takes one file and is used once. Each user can hold 8 uploads at once, and about 4 large files (40 MB, counting each file still being sent as 10 MB); finish them or let them expire if the server refuses a new one.\n" +
 		"- Formats and limits are those of add_canvas_image.",
 
 	"issue_add": "Issue boards track work as issues. Tools: list_issue_boards, create_issue_board, issue_add, issue_list, issue_update, issue_complete, issue_delete, issue_states, issue_labels.\n" +

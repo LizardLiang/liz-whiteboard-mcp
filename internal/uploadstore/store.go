@@ -19,9 +19,11 @@
 //
 // Memory bound: pending entries hold no bytes, so they count against two
 // count caps only: MaxPerUser per user and MaxEntries overall, which bounds the
-// map. Bytes are bounded by ByteBudget: an entry that is receiving a body
-// counts MaxBytes, a ready entry counts len(data), and BeginPut refuses with
-// ErrBudget when the claim would pass the budget. The stored bytes therefore
+// map. Bytes are bounded by ByteBudget, and each user's part of it by
+// UserByteBudget: an entry that is receiving a body counts MaxBytes, a ready
+// entry counts len(data), and BeginPut refuses with ErrBudget or ErrUserBudget
+// when the claim would pass one. Nothing that is held is dropped to make room.
+// The stored bytes therefore
 // never pass ByteBudget: FinishPut keeps an exact-size copy, so spare capacity
 // from a body of unknown length is not retained. Reading such a body with
 // growth, and that copy, can hold about twice its size in memory for a moment,
@@ -51,6 +53,9 @@ const (
 	MaxBytes = imagefetch.MaxBytes
 	// ByteBudget caps the bytes held, or being received, across all users.
 	ByteBudget = 12 * MaxBytes
+	// UserByteBudget caps one user's part of ByteBudget, so that no one user,
+	// and no two together, can leave the others without room.
+	UserByteBudget = 4 * MaxBytes
 	// MaxEntries caps the entries held at once, across all users. It bounds
 	// the map; bytes are bounded by ByteBudget.
 	MaxEntries = 256
@@ -75,6 +80,9 @@ var (
 	ErrFull = errors.New("too many pending uploads")
 	// ErrBudget: the files held and being received leave no room under ByteBudget.
 	ErrBudget = errors.New("upload memory is full")
+	// ErrUserBudget: the user's own files and uploads in progress leave no room
+	// under UserByteBudget.
+	ErrUserBudget = errors.New("upload memory for this user is full")
 )
 
 type state int
@@ -179,19 +187,24 @@ func (s *Store) lookupLocked(id string) (*entry, bool) {
 	return e, true
 }
 
-// bytesLocked returns the bytes held or reserved: MaxBytes for each receiving
-// entry and len(data) for each ready one. The caller holds s.mu.
-func (s *Store) bytesLocked() int {
-	total := 0
+// bytesLocked returns the bytes held or reserved, by everyone and by userID:
+// MaxBytes for each receiving entry and len(data) for each ready one. The
+// caller holds s.mu.
+func (s *Store) bytesLocked(userID string) (total, owned int) {
 	for _, e := range s.entries {
+		n := 0
 		switch e.state {
 		case stateReceiving:
-			total += MaxBytes
+			n = MaxBytes
 		case stateReady:
-			total += len(e.data)
+			n = len(e.data)
+		}
+		total += n
+		if e.userID == userID {
+			owned += n
 		}
 	}
-	return total
+	return total, owned
 }
 
 // release returns a receiving entry to pending, with its pending expiry.
@@ -202,8 +215,10 @@ func (e *entry) release() {
 
 // BeginPut claims the entry for one PUT, before the body is read, so a second
 // PUT to the same id is refused with ErrAlreadyPut while the first is running.
-// It returns ErrBudget, and leaves the entry pending with a fresh PendingTTL,
-// when MaxBytes more would pass ByteBudget; expired entries are swept first. Call FinishPut or AbortPut afterwards.
+// It returns ErrUserBudget when MaxBytes more would pass the user's
+// UserByteBudget, and ErrBudget when it would pass ByteBudget; either leaves the
+// entry pending with a fresh PendingTTL. Expired entries are swept first. Call
+// FinishPut or AbortPut afterwards.
 func (s *Store) BeginPut(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -215,11 +230,19 @@ func (s *Store) BeginPut(id string) error {
 		return ErrAlreadyPut
 	}
 	s.sweepLocked()
-	if s.bytesLocked()+MaxBytes > ByteBudget {
+	total, owned := s.bytesLocked(e.userID)
+	var refused error
+	switch {
+	case owned+MaxBytes > UserByteBudget:
+		refused = ErrUserBudget
+	case total+MaxBytes > ByteBudget:
+		refused = ErrBudget
+	}
+	if refused != nil {
 		// The client is told to retry, so the entry must outlive the wait.
 		e.pendingExpires = s.now().Add(PendingTTL)
 		e.expires = e.pendingExpires
-		return ErrBudget
+		return refused
 	}
 	e.state = stateReceiving
 	e.expires = s.now().Add(TTL)

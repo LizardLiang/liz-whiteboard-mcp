@@ -256,9 +256,7 @@ func postLifecycle(
 ) (map[string]any, error) {
 	token, err := getToken(ctx, userID)
 	if err != nil {
-		return nil, mcperr.New(mcperr.ConnectionError,
-			"Could not obtain a collaboration credential from the liz-whiteboard app. "+
-				"Check that the app is running and that MCP_CLIENT_SECRET matches the app's.")
+		return nil, credentialError(err)
 	}
 
 	payload, err := json.Marshal(body)

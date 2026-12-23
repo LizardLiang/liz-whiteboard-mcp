@@ -40,9 +40,7 @@ const maxIssueReplyBytes = 4 << 20
 func IssueBoardCall(ctx context.Context, userID string, body map[string]any) (map[string]any, error) {
 	token, err := collabtoken.Get(ctx, userID)
 	if err != nil {
-		return nil, mcperr.New(mcperr.ConnectionError,
-			"Could not obtain a collaboration credential from the liz-whiteboard app. "+
-				"Check that the app is running and that MCP_CLIENT_SECRET matches the app's.")
+		return nil, credentialError(err)
 	}
 	return issueBoardCall(ctx, token, body)
 }

@@ -93,8 +93,19 @@ func NewStubVerifier() sdkauth.TokenVerifier {
 // ──────────────────────────────────────────────────────────────────────────────
 
 // jwksCacheTTL is how long we consider a fetched JWKS to be fresh.
-// On cache miss for a kid (possible key rotation) we always refetch immediately.
 const jwksCacheTTL = 5 * time.Minute
+
+// jwksMissWait is how long after a fetch that did not bring the asked-for kid,
+// or that failed, no further fetch is made. Anyone can send a token with a
+// made-up kid, so each must not cost the Authorization Server a request. A
+// rotated key is picked up by the first request after the wait.
+const jwksMissWait = 10 * time.Second
+
+// jwksFetch is one fetch that every request arriving meanwhile waits for.
+type jwksFetch struct {
+	done chan struct{} // closed when err is set
+	err  error
+}
 
 // jwksEntry holds one parsed RSA public key from a JWKS document.
 type jwksEntry struct {
@@ -102,13 +113,25 @@ type jwksEntry struct {
 }
 
 // jwksCache fetches and caches the RS256 public keys from a JWKS endpoint.
-// Concurrent-safe via RWMutex.
+// Concurrent-safe; mu guards everything below it and is not held during a fetch.
 type jwksCache struct {
-	mu        sync.RWMutex
+	mu        sync.Mutex
 	keys      map[string]jwksEntry // kid → entry
 	fetchedAt time.Time
 	jwksURL   string
 	client    *http.Client
+	now       func() time.Time
+	fetching  *jwksFetch // the running fetch, or nil
+	waitUntil time.Time  // no new fetch before this
+}
+
+func newJWKSCache(jwksURL string) *jwksCache {
+	return &jwksCache{
+		jwksURL: jwksURL,
+		client:  &http.Client{Timeout: 10 * time.Second},
+		keys:    make(map[string]jwksEntry),
+		now:     time.Now,
+	}
 }
 
 // rawJWKSDocument mirrors the subset of the JWKS JSON we care about.
@@ -125,41 +148,64 @@ type rawJWKSDocument struct {
 
 // getKey returns the RSA public key for kid, fetching the JWKS if needed.
 //
-// Refresh logic:
-//   - Cache hit + fresh → return immediately.
-//   - Cache miss OR expired → refetch, then try again.
-//   - Refetch fails but stale key exists → return stale key (graceful degradation).
-//   - Key genuinely not in JWKS → return ErrInvalidToken (unknown kid).
+//   - Cache hit and fresh: returned at once.
+//   - Cache miss or expired: wait for the running fetch, or start one, unless
+//     the last one failed or missed less than jwksMissWait ago.
+//   - No fetch, or a fetch that failed, with a stale key for kid: the stale key
+//     (the JWKS endpoint may be down for a moment).
+//   - Otherwise ErrInvalidToken.
 func (c *jwksCache) getKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
-	c.mu.RLock()
+	c.mu.Lock()
 	entry, ok := c.keys[kid]
-	age := time.Since(c.fetchedAt)
-	c.mu.RUnlock()
-
-	if ok && age < jwksCacheTTL {
+	if ok && c.now().Sub(c.fetchedAt) < jwksCacheTTL {
+		c.mu.Unlock()
 		return entry.key, nil
 	}
+	fetch := c.fetching
+	if fetch == nil && !c.now().Before(c.waitUntil) {
+		fetch = &jwksFetch{done: make(chan struct{})}
+		c.fetching = fetch
+		// Others wait for this fetch too, so it does not end with this request.
+		go c.run(context.WithoutCancel(ctx), fetch, kid)
+	}
+	c.mu.Unlock()
 
-	// Cache miss or expired — fetch the JWKS now.
-	if err := c.refresh(ctx); err != nil {
-		// If we have a stale key for this kid, prefer it over hard-failing the
-		// request (e.g., JWKS endpoint is temporarily down).
-		if ok {
-			return entry.key, nil
+	var err error
+	if fetch != nil {
+		select {
+		case <-fetch.done:
+			err = fetch.err
+		case <-ctx.Done():
+			err = ctx.Err()
 		}
+		if err == nil {
+			c.mu.Lock()
+			entry, ok = c.keys[kid]
+			c.mu.Unlock()
+		}
+	}
+
+	switch {
+	case ok:
+		return entry.key, nil
+	case err != nil:
 		return nil, fmt.Errorf("%w: cannot fetch JWKS: %v", sdkauth.ErrInvalidToken, err)
 	}
-
-	c.mu.RLock()
-	entry, ok = c.keys[kid]
-	c.mu.RUnlock()
-
-	if !ok {
-		return nil, fmt.Errorf("%w: unknown signing key kid=%q (not found in JWKS)", sdkauth.ErrInvalidToken, kid)
-	}
-	return entry.key, nil
+	return nil, fmt.Errorf("%w: unknown signing key kid=%q (not found in JWKS)", sdkauth.ErrInvalidToken, kid)
 }
 
+// run makes one fetch, started for kid, and releases those waiting for it.
+func (c *jwksCache) run(ctx context.Context, fetch *jwksFetch, kid string) {
+	fetch.err = c.refresh(ctx)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, found := c.keys[kid]; fetch.err != nil || !found {
+		c.waitUntil = c.now().Add(jwksMissWait)
+	}
+	c.fetching = nil
+	close(fetch.done)
+}
 // refresh downloads and parses the JWKS document, replacing the in-memory cache.
 func (c *jwksCache) refresh(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.jwksURL, nil)
@@ -203,7 +249,7 @@ func (c *jwksCache) refresh(ctx context.Context) error {
 
 	c.mu.Lock()
 	c.keys = parsed
-	c.fetchedAt = time.Now()
+	c.fetchedAt = c.now()
 	c.mu.Unlock()
 
 	return nil
@@ -290,11 +336,7 @@ func NewJWKSVerifier(issuer, audience, jwksURL string) sdkauth.TokenVerifier {
 	if jwksURL == "" {
 		jwksURL = strings.TrimRight(issuer, "/") + "/.well-known/jwks.json"
 	}
-	cache := &jwksCache{
-		jwksURL: jwksURL,
-		client:  &http.Client{Timeout: 10 * time.Second},
-		keys:    make(map[string]jwksEntry),
-	}
+	cache := newJWKSCache(jwksURL)
 
 	return func(ctx context.Context, tokenStr string, _ *http.Request) (*sdkauth.TokenInfo, error) {
 		// Parse and validate the JWT. The keyfunc is called by the parser to

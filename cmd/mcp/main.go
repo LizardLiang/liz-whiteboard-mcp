@@ -21,6 +21,8 @@
 // Optional env:
 //
 //	LIZ_SOCKET_URL              WebSocket URL for the collaboration server.
+//	MCP_CLIENT_SECRET           Shared with the app; at least 32 characters when
+//	                            set, or the server does not start.
 //	MCP_LISTEN_ADDR             Listen address (default 127.0.0.1:3011).
 //
 // Dev-only env (never set in production):
@@ -51,6 +53,7 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -63,7 +66,27 @@ import (
 	"github.com/LizardLiang/liz-whiteboard-mcp/internal/uploadstore"
 )
 
+// minClientSecretLength is the fewest characters MCP_CLIENT_SECRET may have. The
+// app checks the same, and the secret lets its holder act as any user.
+const minClientSecretLength = 32
+
+// clientSecretProblem says why a set MCP_CLIENT_SECRET cannot be used, or
+// returns "". It never repeats the secret. An unset one is left as it was.
+func clientSecretProblem(secret string) string {
+	if secret == "" || utf8.RuneCountInString(secret) >= minClientSecretLength {
+		return ""
+	}
+	return fmt.Sprintf("MCP_CLIENT_SECRET is shorter than %d characters. "+
+		"Make one with \"openssl rand -hex 32\" and set the same value on the app and on this server.",
+		minClientSecretLength)
+}
+
 func main() {
+	if problem := clientSecretProblem(os.Getenv("MCP_CLIENT_SECRET")); problem != "" {
+		fmt.Fprintln(os.Stderr, "[liz-whiteboard MCP] Fatal: "+problem)
+		os.Exit(1)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

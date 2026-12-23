@@ -15,7 +15,8 @@
 //	COLLAB_TOKEN_URL   URL of the AS collab-token endpoint
 //	                   (default: http://localhost:3000/api/collab-token)
 //	MCP_CLIENT_ID      client_id for this MCP server (default: mcp-server)
-//	MCP_CLIENT_SECRET  client_secret for this MCP server (required in prod)
+//	MCP_CLIENT_SECRET  client_secret for this MCP server (required in prod,
+//	                   at least 32 characters)
 //
 // Security: the secret is sent only over the server-to-server channel to the
 // AS (localhost in practice). It is never forwarded to the collab server.
@@ -31,6 +32,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -60,6 +62,25 @@ type collabTokenState struct {
 var collabState = &collabTokenState{
 	tokens: make(map[string]collabCacheEntry),
 	client: &http.Client{Timeout: 5 * time.Second},
+}
+
+// rateLimited is the endpoint's 429. wait is its Retry-After header.
+type rateLimited struct{ wait string }
+
+func (*rateLimited) Error() string { return "collab-token endpoint returned HTTP 429" }
+
+// WaitAdvice returns what to tell the agent when err, from Get, is the app's
+// rate limit.
+func WaitAdvice(err error) (string, bool) {
+	var limited *rateLimited
+	if !errors.As(err, &limited) {
+		return "", false
+	}
+	seconds, parseErr := strconv.Atoi(strings.TrimSpace(limited.wait))
+	if parseErr != nil || seconds < 1 {
+		seconds = 60
+	}
+	return fmt.Sprintf("The liz-whiteboard app is rate limiting this server's credential requests. Retry in %d seconds.", seconds), true
 }
 
 // collabTokenResponse mirrors the JSON body returned by /api/collab-token.
@@ -249,6 +270,9 @@ func fetchCollabToken(ctx context.Context, userID string) (string, int, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return "", 0, &rateLimited{wait: resp.Header.Get("Retry-After")}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", 0, fmt.Errorf("collab-token endpoint returned HTTP %d", resp.StatusCode)
 	}

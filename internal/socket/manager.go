@@ -85,6 +85,9 @@ func (a AckResult) Code() string {
 // Message returns the ack's error message string, if present.
 func (a AckResult) Message() string {
 	s, _ := a["message"].(string)
+	if a.Code() == "RATE_LIMITED" {
+		s = strings.TrimSuffix(s, ".") + ". Wait a few seconds and retry."
+	}
 	return s
 }
 
@@ -316,6 +319,9 @@ func GetConnection(ctx context.Context, namespace, resourceID, userID string) (*
 		mu.Unlock()
 
 		sock, err := createSocket(ctx, namespace, resourceID, userID)
+		if advice, limited := collabtoken.WaitAdvice(err); limited {
+			return nil, mcperr.New(mcperr.ConnectionError, advice)
+		}
 		if err != nil {
 			return nil, connectionError()
 		}

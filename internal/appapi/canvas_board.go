@@ -129,9 +129,7 @@ type canvasBoardResponse struct {
 func post(ctx context.Context, userID string, body map[string]any, notFoundMessage string) (map[string]any, error) {
 	token, err := getToken(ctx, userID)
 	if err != nil {
-		return nil, mcperr.New(mcperr.ConnectionError,
-			"Could not obtain a collaboration credential from the liz-whiteboard app. "+
-				"Check that the app is running and that MCP_CLIENT_SECRET matches the app's.")
+		return nil, credentialError(err)
 	}
 
 	payload, err := json.Marshal(body)
@@ -183,6 +181,9 @@ func statusError(status int, url, notFoundMessage string) error {
 			"You need the EDITOR role or higher on this project to create, rename, or delete a canvas board, or the board does not exist.")
 	case http.StatusNotFound:
 		return mcperr.New(mcperr.NotFound, notFoundMessage)
+	case http.StatusTooManyRequests:
+		return mcperr.New(mcperr.ConnectionError,
+			"The liz-whiteboard app is rate limiting canvas board requests. Wait 60 seconds and retry.")
 	default:
 		return mcperr.New(mcperr.ConnectionError,
 			fmt.Sprintf("The liz-whiteboard app at %s returned HTTP %d for a canvas board request.", url, status))

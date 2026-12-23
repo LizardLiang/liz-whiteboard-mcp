@@ -123,6 +123,21 @@ func TestUploadHandler_BudgetFullIs503AndEntryStaysPending(t *testing.T) {
 	assert.ErrorIs(t, err, uploadstore.ErrNotReady, "a refused PUT leaves the entry pending")
 }
 
+func TestUploadHandler_OwnShareFullIs503AndSaysWhatToDo(t *testing.T) {
+	store := uploadstore.New()
+	for i := 0; i < 4; i++ {
+		id, _, err := store.Create("u", "b")
+		require.NoError(t, err)
+		require.NoError(t, store.BeginPut(id))
+	}
+	id, _, _ := store.Create("u", "b")
+
+	rec := doUpload(uploadHandler(store), http.MethodPut, id, []byte("IMG"))
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.Equal(t, "you have too many uploads in progress; call add_canvas_image for one you have sent, or wait, then PUT this file again\n", rec.Body.String())
+	assert.NotEmpty(t, rec.Header().Get("Retry-After"))
+}
+
 func TestUploadHandler_DeclaredOversizeIsRefusedBeforeClaiming(t *testing.T) {
 	store := uploadstore.New()
 	id, _, _ := store.Create("u", "b")

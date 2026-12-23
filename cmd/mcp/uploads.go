@@ -64,6 +64,9 @@ func uploadHandler(store *uploadstore.Store) http.Handler {
 			switch {
 			case errors.Is(err, uploadstore.ErrAlreadyPut):
 				http.Error(w, "this upload already has a file", http.StatusConflict)
+			case errors.Is(err, uploadstore.ErrUserBudget):
+				w.Header().Set("Retry-After", "30")
+				http.Error(w, "you have too many uploads in progress; call add_canvas_image for one you have sent, or wait, then PUT this file again", http.StatusServiceUnavailable)
 			case errors.Is(err, uploadstore.ErrBudget):
 				w.Header().Set("Retry-After", "30")
 				http.Error(w, "the server is holding too many uploads right now; retry in a minute", http.StatusServiceUnavailable)

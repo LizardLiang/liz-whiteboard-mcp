@@ -33,7 +33,7 @@ func TestGet_Fetches(t *testing.T) {
 		var body map[string]string
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 		assert.Equal(t, "mcp-server", body["client_id"])
-		assert.Equal(t, "test-secret", body["client_secret"])
+		assert.Equal(t, "test-secret-test-secret-test-secret", body["client_secret"])
 		assert.Equal(t, "user-abc", body["user_id"])
 
 		w.Header().Set("Content-Type", "application/json")
@@ -43,7 +43,7 @@ func TestGet_Fetches(t *testing.T) {
 
 	t.Setenv("COLLAB_TOKEN_URL", srv.URL)
 	t.Setenv("MCP_CLIENT_ID", "mcp-server")
-	t.Setenv("MCP_CLIENT_SECRET", "test-secret")
+	t.Setenv("MCP_CLIENT_SECRET", "test-secret-test-secret-test-secret")
 
 	// Point the package's HTTP client at our test server.
 	collabState.client = srv.Client()
@@ -68,7 +68,7 @@ func TestGet_CacheHit(t *testing.T) {
 
 	t.Setenv("COLLAB_TOKEN_URL", srv.URL)
 	t.Setenv("MCP_CLIENT_ID", "mcp-server")
-	t.Setenv("MCP_CLIENT_SECRET", "test-secret")
+	t.Setenv("MCP_CLIENT_SECRET", "test-secret-test-secret-test-secret")
 	collabState.client = srv.Client()
 
 	_, err := Get(context.Background(), "user-cached")
@@ -103,7 +103,7 @@ func TestGet_CacheExpiry(t *testing.T) {
 
 	t.Setenv("COLLAB_TOKEN_URL", srv.URL)
 	t.Setenv("MCP_CLIENT_ID", "mcp-server")
-	t.Setenv("MCP_CLIENT_SECRET", "test-secret")
+	t.Setenv("MCP_CLIENT_SECRET", "test-secret-test-secret-test-secret")
 	collabState.client = srv.Client()
 
 	token, err := Get(context.Background(), "user-expired")
@@ -125,7 +125,7 @@ func TestGet_ServerError(t *testing.T) {
 
 	t.Setenv("COLLAB_TOKEN_URL", srv.URL)
 	t.Setenv("MCP_CLIENT_ID", "mcp-server")
-	t.Setenv("MCP_CLIENT_SECRET", "wrong-secret")
+	t.Setenv("MCP_CLIENT_SECRET", "wrong-secret-wrong-secret-wrong-secret")
 	collabState.client = srv.Client()
 
 	_, err := Get(context.Background(), "user-err")
@@ -154,7 +154,7 @@ func TestGet_PerUserIsolation(t *testing.T) {
 
 	t.Setenv("COLLAB_TOKEN_URL", srv.URL)
 	t.Setenv("MCP_CLIENT_ID", "mcp-server")
-	t.Setenv("MCP_CLIENT_SECRET", "test-secret")
+	t.Setenv("MCP_CLIENT_SECRET", "test-secret-test-secret-test-secret")
 	collabState.client = srv.Client()
 
 	tokenA, err := Get(context.Background(), "user-a")
@@ -191,7 +191,7 @@ func TestFlush(t *testing.T) {
 
 	t.Setenv("COLLAB_TOKEN_URL", srv.URL)
 	t.Setenv("MCP_CLIENT_ID", "mcp-server")
-	t.Setenv("MCP_CLIENT_SECRET", "test-secret")
+	t.Setenv("MCP_CLIENT_SECRET", "test-secret-test-secret-test-secret")
 	collabState.client = srv.Client()
 
 	// Flush forces a new fetch even though cache was populated.
@@ -226,7 +226,7 @@ func TestGet_Singleflight(t *testing.T) {
 
 	t.Setenv("COLLAB_TOKEN_URL", srv.URL)
 	t.Setenv("MCP_CLIENT_ID", "mcp-server")
-	t.Setenv("MCP_CLIENT_SECRET", "test-secret")
+	t.Setenv("MCP_CLIENT_SECRET", "test-secret-test-secret-test-secret")
 	collabState.client = srv.Client()
 
 	var wg sync.WaitGroup

@@ -292,3 +292,49 @@ func TestFinishPut_KeepsExactSizeCopy(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, cap(got))
 }
+
+// R6-3: two users cannot take every byte slot between them.
+func TestBudget_TwoUsersCannotShutOutAThird(t *testing.T) {
+	s, _ := newTestStore()
+	for _, user := range []string{"first", "second"} {
+		for i := 0; i < MaxPerUser; i++ {
+			id, _, err := s.Create(user, "b")
+			require.NoError(t, err)
+			// Half are still being received, half hold a full file.
+			if err := s.BeginPut(id); err == nil && i%2 == 0 {
+				require.NoError(t, s.FinishPut(id, make([]byte, MaxBytes)))
+			}
+		}
+	}
+
+	id, _, err := s.Create("third", "b")
+	require.NoError(t, err)
+	assert.NoError(t, s.BeginPut(id))
+}
+
+func TestBudget_OneUserHoldsAtMostItsShare(t *testing.T) {
+	s, c := newTestStore()
+	var ids []string
+	for i := 0; i < 5; i++ {
+		id, _, err := s.Create("u", "b")
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+	for i := 0; i < 4; i++ {
+		require.NoError(t, s.BeginPut(ids[i]))
+	}
+	c.t = c.t.Add(PendingTTL - time.Second)
+	assert.ErrorIs(t, s.BeginPut(ids[4]), ErrUserBudget)
+
+	// A file that arrived counts its real size, and the refused upload is
+	// still there to be sent again.
+	require.NoError(t, s.FinishPut(ids[0], []byte("tiny")))
+	require.NoError(t, s.FinishPut(ids[1], []byte("tiny")))
+	c.t = c.t.Add(PendingTTL - time.Second)
+	assert.NoError(t, s.BeginPut(ids[4]))
+	for i := 0; i < 2; i++ {
+		got, err := s.Take(ids[i], "u", "b")
+		require.NoError(t, err)
+		assert.Equal(t, "tiny", string(got), "nothing was dropped to make the room")
+	}
+}

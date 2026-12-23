@@ -56,9 +56,7 @@ type assetErrorBody struct {
 func UploadCanvasAsset(ctx context.Context, userID, boardID string, data []byte, filename string) (*CanvasAsset, error) {
 	token, err := getToken(ctx, userID)
 	if err != nil {
-		return nil, mcperr.New(mcperr.ConnectionError,
-			"Could not obtain a collaboration credential from the liz-whiteboard app. "+
-				"Check that the app is running and that MCP_CLIENT_SECRET matches the app's.")
+		return nil, credentialError(err)
 	}
 
 	if filename == "" {

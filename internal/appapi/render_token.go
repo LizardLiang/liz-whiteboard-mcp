@@ -46,9 +46,7 @@ func renderTokenURL() string {
 func MintRenderToken(ctx context.Context, userID, kind, boardID, notFoundMessage string) (RenderToken, error) {
 	token, err := getToken(ctx, userID)
 	if err != nil {
-		return RenderToken{}, mcperr.New(mcperr.ConnectionError,
-			"Could not obtain a collaboration credential from the liz-whiteboard app. "+
-				"Check that the app is running and that MCP_CLIENT_SECRET matches the app's.")
+		return RenderToken{}, credentialError(err)
 	}
 
 	payload, err := json.Marshal(map[string]string{"kind": kind, "boardId": boardID})
