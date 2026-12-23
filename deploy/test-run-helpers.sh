@@ -2735,7 +2735,7 @@ t28_mut 's["proxy"]["ports"][0]["host_ip"]="0.0.0.0"'
 T28_SOURCE="$T28_CFG" ALLOW_LAN_PROXY=1 t28_ok "any host address from .env or the shell is accepted when ALLOW_LAN_PROXY=1 (the LAN gate's own opt-in)"
 ALLOW_LAN_PROXY=1 t28_no "[R32-S1] but not one that an override or an include adds" "services.proxy.ports differs from the shipped source"
 T28_SOURCE="$T28_CFG" t28_no "[R32-S1] and without the opt-in the same .env address is refused" "only a loopback address is allowed"
-r32_ports="services.proxy.ports differs from the shipped source: set CADDY_PORT and CADDY_HOST_IP in .env or the shell (a port set in an override or COMPOSE_FILE file is refused)"
+r32_ports="services.proxy.ports differs from the shipped source: set CADDY_PORT and CADDY_HOST_IP in .env or the shell (a port that an override or COMPOSE_FILE file adds or changes is refused)"
 t28_mut 's["proxy"]["ports"][0]["published"]="18081"'
 t28_no "[R32-S1] a moved port is refused (8080 would be free for another account)" "$r32_ports"
 case "$T28_OUT" in *"add exactly that key"*) r="[advice that cannot work]" ;; *) r=no-advice ;; esac
@@ -2748,7 +2748,7 @@ t28_no "[R32-S1] an added port is refused" "$r32_ports"
 t28_mut 's["proxy"]["ports"]=[]'
 t28_no "[R32-S1] an emptied port list is refused" "$r32_ports"
 t28_mut 's["app"]["environment"]["OAUTH_ACCESS_TOKEN_TTL"]="3600"'
-t28_no "[R32-N1] a fixed value is not said to be settable in .env" "services.app.environment.OAUTH_ACCESS_TOKEN_TTL differs from the shipped source: no variable sets it, change it in docker-compose.yml"
+t28_no "[R32-N1] a fixed value is not said to be settable in .env" "services.app.environment.OAUTH_ACCESS_TOKEN_TTL differs from the shipped source: no variable sets it: remove it from the override or COMPOSE_FILE file that changes it"
 t28_mut 's["app"]["labels"]={"a":"b"}'
 t28_no "[R32-N1] a setting the list does not name still says how to allow it" "add exactly that key and value to deploy/trust-config.py"
 t28_mut 's["proxy"]["network_mode"]="host"; del s["proxy"]["networks"]'
@@ -3525,6 +3525,16 @@ eq "containers still running after the stop: --stop exits 1 and says so" "$rc:$r
 case "$out" in *"stopped (done"*) r="[said stopped]" ;; *) r=honest ;; esac
 eq "and does not say stopped" "$r" honest
 
+reset_live; : >"$STUB_UP_LOG"
+run_sup STUB_MODE=probe RUN_PROBE_WAIT=30 -- -d >"$STUB_DIR/sig.out" 2>&1 &
+sig_pid=$!
+wait_for_sup; wait_for_file "$STUB_UP_LOG"; sleep 3 # `up -d` has returned: the supervisor waits for the probe
+r32_stop; wait "$sig_pid" 2>/dev/null
+r32_says "[run] stopped (done 130)"
+eq "a stop while the supervisor waits for the edge probe exits 0 and says stopped" "$rc:$r" 0:says
+eq "and those containers are stopped too" "$(state_of aaa111) $(state_of bbb222)" "exited exited"
+reset_live
+
 echo "== [R32-1] the owed stop names the project that was to be stopped"
 r32_killed() { # an attached run whose run.sh and supervisor are both killed, with no project record
   reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid" "$STATE/stop-pending"
@@ -3552,6 +3562,15 @@ r32_stop COMPOSE_PROJECT_NAME=
 r32_says "names none"
 eq "and the next --stop refuses instead of judging a guessed project" "$rc:$r" 1:says
 rm -f "$STATE/stop-pending" "$STATE/config.yml"
+r32_killed
+rm -f "$STATE/config.yml"
+r32_stop STUB_MODE=loopback COMPOSE_PROJECT_NAME=
+r32_says "that name is a guess"
+eq "a missing config and no record: the recovery does not report the guessed project as the stop" "$rc:$r" 1:says
+r32_stop COMPOSE_PROJECT_NAME=
+r32_says "names none"
+eq "and the next --stop refuses" "$rc:$r" 1:says
+rm -f "$STATE/stop-pending"
 
 echo "== [R32-S2] compose's words reach the terminal without control characters"
 r32_clean() { case "$out" in *$'\033'* | *$'\302\233'*) r=unsafe ;; *"$1"*) r=safe ;; *) r="[$out]" ;; esac; }

@@ -10,8 +10,10 @@
 # and the value each setting may take. Every other key or value refuses, however
 # harmless it looks, and so does any setting a future compose release adds.
 #
-# To extend it (an extra service, a mount, a label, a port): add the key and its exact
-# value to the table named below, and nothing wider. A changed docker-compose.yml needs
+# To extend it (an extra service, a mount, a label): add the key and its exact
+# value to the table named below, and nothing wider. The proxy's ports are not extended here: the
+# whole list must equal the shipped file's (CADDY_PORT and CADDY_HOST_IP change it).
+# A changed docker-compose.yml needs
 # the same edit; deploy/test-run-helpers.sh resolves the shipped file and runs it
 # through this gate when Docker is available.
 #   SERVICES            the service names, and per service the setting names it may have
@@ -28,8 +30,9 @@
 #   PROJECT         the project name compose resolved (COMPOSE_PROJECT_NAME or liz-whiteboard-stack)
 #   TRUST_SOURCE    shipped compose JSON resolved with the shell and .env.
 #
-# Output: one tab-separated fact per line for the walk that follows (context, bind, device)
-# and `refuse<TAB>reason` for disallowed settings, `fail<TAB>reason` for tool failures,
+# Output: one tab-separated fact per line for the walk that follows (context, bind, device),
+# `refuse<TAB>reason` for disallowed settings, `differs<TAB>reason` for values that are not the
+# shipped source's (this file cannot allow those), `fail<TAB>reason` for tool failures,
 # and a final `ok` when the gate completes.
 import ipaddress
 import json
@@ -226,7 +229,7 @@ def service_environment(name, env, issuer):
         expected = SOURCE["services"][name]["environment"][key]
         # A literal of ENV is fixed in docker-compose.yml: no variable reaches it.
         fixed = isinstance(kind, str) and kind not in ("urls", SECRET)
-        fix = "no variable sets it, change it in docker-compose.yml" if fixed else "set it in .env or the shell"
+        fix = "no variable sets it: remove it from the override or COMPOSE_FILE file that changes it (to change the stack's own value, edit docker-compose.yml and deploy/trust-config.py)" if fixed else "set it in .env or the shell"
         if not source_value(where, value, expected, key if kind == SECRET else None, fix):
             continue
         if not isinstance(value, str):
@@ -294,7 +297,7 @@ def service_ports(ports):
     # The whole list: a moved or added port frees the published one for another local account, or
     # shows a number read from a file of yours.
     source_value("services.proxy.ports", entries, SOURCE["services"]["proxy"].get("ports"),
-                 fix="set CADDY_PORT and CADDY_HOST_IP in .env or the shell (a port set in an override or COMPOSE_FILE file is refused)")
+                 fix="set CADDY_PORT and CADDY_HOST_IP in .env or the shell (a port that an override or COMPOSE_FILE file adds or changes is refused)")
     for index, entry in enumerate(entries):
         where = "services.proxy.ports[{}]".format(index)
         entry = norm(entry)

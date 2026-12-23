@@ -154,8 +154,8 @@ services:
   proxy: # single public origin
     restart: unless-stopped
     image: caddy:2
-    # The host address and port, from .env or the shell only: a ports entry in an
-    # override or COMPOSE_FILE file is refused by deploy/run.sh. Changing the port
+    # The host address and port, from .env or the shell only: deploy/run.sh refuses a
+    # ports list that an override or COMPOSE_FILE file changes. Changing the port
     # also changes PUBLIC_ORIGIN and the edge nginx (README, "Published port").
     ports:
       - "${CADDY_HOST_IP:-127.0.0.1}:${CADDY_PORT:-8080}:8080"

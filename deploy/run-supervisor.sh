@@ -25,6 +25,8 @@ PROBE_PID=""
 WATCH_SLEEP=""
 INTERRUPTED=0
 STOP_UNRECORDED=0
+UP_STARTED=0
+CONFIG_NAMED=0
 
 # 0 while `up` runs: its pid alive, not a zombie, and started when `up` did (once
 # bash has reaped `up`, its pid may belong to another process).
@@ -173,6 +175,19 @@ probe_when_up() { # <probe url>
   echo "[run] edge probe skipped: $1 did not answer within $PROBE_DEADLINE seconds"
 }
 
+# A stop request ends the containers too, not only `up`: a detached `up` that is stopped while it
+# still waits (a health check), or one that already returned, leaves them running.
+stop_project() {
+  local rc=0 out
+  echo "[run] stop requested: stopping the project's containers"
+  out="$(dk_stop compose "${COMPOSE_FILE_ARGS[@]}" -p "$PROJECT" --profile "*" stop 2>&1)" || rc=$?
+  [ -z "$out" ] || printable <<<"$out"
+  [ "$rc" -ne 0 ] || return 0
+  echo "[run] ERROR: the project $PROJECT was not stopped ($(failure_note "$rc" "")): docker compose -p $PROJECT stop" >&2
+  owe_stop "$PROJECT"
+  return 1
+}
+
 # Every way out of the supervisor ends the probe, the watch sleep and an `up`
 # still running, removes the files only this run needed (the resolved config can
 # hold secrets from the shell), writes the status and frees the lock.
@@ -198,6 +213,14 @@ finish() {
     signal_up KILL
   fi
   UP_PID=""
+  # After the probe wait, before the config goes: a stop asked for at any point up to here counts.
+  if [[ "$UP_STARTED" -eq 1 && "$INTERRUPTED" -eq 1 ]]; then
+    if stop_project; then
+      [[ "$rc" -ne 0 ]] || rc=130
+    else
+      rc=1
+    fi
+  fi
   rm -f -- "$CONFIG" "$UP_PID_FILE"
   # A status that cannot be written new (disk full) is overwritten in place; when
   # even that fails the run looks killed, and the next run.sh recovers it.
@@ -260,6 +283,7 @@ if [ "$MODE" = recover ] && [ ! -e "$CONFIG" ] && [ ! -L "$CONFIG" ]; then
 elif why="$(config_trusted)"; then
   parse_stack_config "$(cat -- "$CONFIG")"
   COMPOSE_FILE_ARGS=(-f "$CONFIG" --project-directory "$REPO_DIR")
+  CONFIG_NAMED=1
 else
   echo "[run] ERROR: the saved compose config $CONFIG is not owned by you or root with mode 600: $why" >&2
   [ "$MODE" = recover ] || exit 1
@@ -268,15 +292,15 @@ else
 fi
 
 # The project whose stop is owed until a stop succeeds (stop_pending_check). A trusted config's name
-# wins. With no trusted config, no record and no COMPOSE_PROJECT_NAME the name is a guess, so the
-# marker names none and the next run.sh or --stop refuses. When it cannot be written, a failed
+# wins. With no trusted config (untrusted or missing), no record and no COMPOSE_PROJECT_NAME the
+# name is a guess, so the marker names none and the next run.sh or --stop refuses. When it cannot be written, a failed
 # recovery leaves the status `running`, so the next run.sh or --stop recovers again.
 owe_stop() { # <project name, or ? when unknown>
   fresh_write "$STATE_DIR/stop-pending" "$1" || STOP_UNRECORDED=1
 }
 if [ "$MODE" = recover ]; then
   owed="${PROJECT:-$PINNED_PROJECT}"
-  [ "$CONFIG_UNTRUSTED" -ne 1 ] || [[ "$recorded" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || [ -n "${COMPOSE_PROJECT_NAME:-}" ] || owed="?"
+  [ "$CONFIG_NAMED" -eq 1 ] || [[ "$recorded" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || [ -n "${COMPOSE_PROJECT_NAME:-}" ] || owed="?"
   owe_stop "$owed"
 fi
 
@@ -356,6 +380,10 @@ if [ "$MODE" = recover ]; then
     echo "[run] ERROR: \`docker ${stop[*]} stop\` failed ($(failure_note "$rc" "")): stop the project by hand" >&2
     exit 1
   fi
+  if [ "$owed" = "?" ]; then
+    echo "[run] ERROR: the recovery stopped project $PROJECT, but that name is a guess (no saved config, record or COMPOSE_PROJECT_NAME): check docker compose ls, stop the project of $REPO_DIR, then remove $STATE_DIR/stop-pending" >&2
+    exit 1
+  fi
   rm -f "$STATE_DIR/stop-pending" || exit 1
   echo "[run] recovery: the project is judged and stopped (containers and volumes kept); start it again with deploy/run.sh"
   exit 0
@@ -399,6 +427,7 @@ UP_WRITER_PID="${!:-}" # the writer's pid where bash sets $! for it (4.4 and lat
 [[ "$UP_WRITER_PID" != "$PREV_BG" ]] || UP_WRITER_PID=""
 LIZ_RUN_TOKEN="$TOKEN" "${UP[@]}" </dev/null >&7 2>&1 7>&- &
 UP_PID=$!
+UP_STARTED=1
 exec 7>&-
 UP_START="$(proc_start "$UP_PID")" || UP_START=-
 fresh_write "$UP_PID_FILE" "$UP_PID $UP_START $TOKEN"
@@ -463,18 +492,4 @@ if [[ "$UP_RC" -ne 0 && "$INTERRUPTED" -eq 0 ]]; then
 fi
 LIVE_ORPHAN_GRACE_UNTIL=""
 live_exposure_gate || exit 1
-if [[ "$INTERRUPTED" -eq 1 ]]; then
-  # A detached `up` that is stopped while it still waits (a health check) leaves what it started
-  # running, so the project is stopped here.
-  echo "[run] stop requested: stopping the project's containers"
-  rc=0
-  out="$(dk_stop compose "${COMPOSE_FILE_ARGS[@]}" -p "$PROJECT" --profile "*" stop 2>&1)" || rc=$?
-  [ -z "$out" ] || printable <<<"$out"
-  if [ "$rc" -ne 0 ]; then
-    echo "[run] ERROR: the project $PROJECT was not stopped ($(failure_note "$rc" "")): docker compose -p $PROJECT stop" >&2
-    owe_stop "$PROJECT"
-    exit 1
-  fi
-fi
-[[ "$INTERRUPTED" -eq 0 || "$UP_RC" -ne 0 ]] || UP_RC=130
 exit "$UP_RC"
