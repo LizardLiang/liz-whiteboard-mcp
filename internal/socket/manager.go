@@ -360,6 +360,12 @@ func GetConnection(ctx context.Context, namespace, resourceID, userID string) (*
 	return v.(*sio.Socket), nil
 }
 
+// dial and send are what SocketEmitWithAckNS goes through; tests replace them.
+var (
+	dial = GetConnection
+	send = emitAck
+)
+
 // ackOutcome carries the result of a single emit-with-ack callback.
 type ackOutcome struct {
 	args []any
@@ -427,12 +433,12 @@ func SocketEmitWithAck(ctx context.Context, whiteboardID, userID, event string, 
 // It is used to: (a) scope the connection to this user, (b) obtain a per-user
 // collab-audience JWT from the AS.
 func SocketEmitWithAckNS(ctx context.Context, namespace, resourceID, userID, event string, payload any) (AckResult, error) {
-	sock, err := GetConnection(ctx, namespace, resourceID, userID)
+	sock, err := dial(ctx, namespace, resourceID, userID)
 	if err != nil {
 		return nil, err
 	}
 
-	ack, err := emitAck(sock, event, payload, ackTimeout)
+	ack, err := send(sock, event, payload, ackTimeout)
 	if err == nil {
 		return ack, nil
 	}
@@ -448,7 +454,7 @@ func SocketEmitWithAckNS(ctx context.Context, namespace, resourceID, userID, eve
 	fmt.Fprintf(os.Stderr,
 		"[liz-whiteboard MCP] Socket disconnected on %s emit (user %s). "+
 			"Attempting one reconnect (FR-021)...\n", event, userID)
-	sock, rerr := GetConnection(ctx, namespace, resourceID, userID)
+	sock, rerr := dial(ctx, namespace, resourceID, userID)
 	if rerr != nil {
 		var refused *mcperr.McpError
 		if errors.As(rerr, &refused) && refused.Wait {
@@ -456,7 +462,7 @@ func SocketEmitWithAckNS(ctx context.Context, namespace, resourceID, userID, eve
 		}
 		return nil, mcperr.New(mcperr.SessionExpired, mcperr.MsgSessionExpired)
 	}
-	ack, rerr = emitAck(sock, event, payload, ackTimeout)
+	ack, rerr = send(sock, event, payload, ackTimeout)
 	if rerr != nil {
 		return nil, mcperr.New(mcperr.SessionExpired, mcperr.MsgSessionExpired)
 	}

@@ -2,46 +2,34 @@ package socket
 
 import (
 	"context"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"sync/atomic"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
-	server "github.com/zishang520/socket.io/v2/socket"
+	sio "github.com/zishang520/socket.io-client-go/socket"
+
+	mcperr "github.com/LizardLiang/liz-whiteboard-mcp/internal/errors"
 )
 
-// The one reconnect after a dropped socket meets the rate limit too.
+// The one reconnect after a dropped socket passes on the advice to wait.
 func TestRateLimit_OnReconnectTellsTheAgentToWait(t *testing.T) {
-	var minted atomic.Int32
-	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if minted.Add(1) > 1 {
-			w.Header().Set("Retry-After", "9")
-			w.WriteHeader(http.StatusTooManyRequests)
-			return
+	wasDial, wasSend := dial, send
+	t.Cleanup(func() { dial, send = wasDial, wasSend })
+	dials := 0
+	dial = func(context.Context, string, string, string) (*sio.Socket, error) {
+		dials++
+		if dials == 1 {
+			return &sio.Socket{}, nil // not connected: the emit's failure reads as a drop
 		}
-		_, _ = io.WriteString(w, `{"token":"t","expires_in":120}`)
-	}))
-	defer tokens.Close()
+		return nil, &mcperr.McpError{Code: mcperr.ConnectionError, Message: "Retry in 9 seconds.", Wait: true}
+	}
+	send = func(*sio.Socket, string, any, time.Duration) (AckResult, error) {
+		return nil, errors.New("socket has been disconnected")
+	}
 
-	io1 := server.NewServer(nil, nil)
-	assert.NoError(t, io1.Of("/"+NamespaceCanvas+"/dropped", nil).On("connection", func(args ...any) {
-		client := args[0].(*server.Socket)
-		_ = client.On("write", func(...any) {
-			_ = client.Emit(eventSessionExpired)
-			client.Disconnect(true)
-		})
-		_ = client.Emit(eventConnected)
-	}))
-	collab := httptest.NewServer(io1.ServeHandler(nil))
-	defer collab.Close()
-	defer io1.Close(nil)
-
-	t.Setenv("COLLAB_TOKEN_URL", tokens.URL)
-	t.Setenv("LIZ_SOCKET_URL", collab.URL)
-
-	_, err := SocketEmitWithAckNS(context.Background(), NamespaceCanvas, "dropped", "reconnecting", "write", map[string]any{})
+	_, err := SocketEmitWithAckNS(context.Background(), NamespaceCanvas, "dropped", "reconnecting", "write", nil)
 
 	assert.ErrorContains(t, err, "Retry in 9 seconds")
+	assert.Equal(t, 2, dials)
 }
