@@ -24,6 +24,7 @@ UP_START=""
 PROBE_PID=""
 WATCH_SLEEP=""
 INTERRUPTED=0
+UP_SIGNAL_OWED=0
 STOP_UNRECORDED=0
 UP_STARTED=0
 CONFIG_NAMED=0
@@ -48,11 +49,25 @@ signal_up() { # <signal name without SIG>
   kill -"$1" "$UP_PID" 2>/dev/null
   return 0
 }
-# The stop request.
+# The stop request: SIGTERM, or the file run.sh and --stop write (ask_stop). The trap only sets flags
+# (no command substitution); stop_poll, called by the main flow, ends `up`. A trap that bash fails to
+# run loses nothing: the file is found within a second.
 stop_up() {
   INTERRUPTED=1
-  signal_up TERM
+  UP_SIGNAL_OWED=1
   [[ -z "$WATCH_SLEEP" ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null
+  return 0
+}
+stop_poll() {
+  local asked=""
+  if [[ "$INTERRUPTED" -eq 0 ]]; then
+    { read -r asked <"$STATE_DIR/stop-request"; } 2>/dev/null
+    [[ "$asked" != "$TOKEN" ]] || { INTERRUPTED=1; UP_SIGNAL_OWED=1; }
+  fi
+  if [[ "$UP_SIGNAL_OWED" -eq 1 && -n "$UP_PID" ]]; then
+    UP_SIGNAL_OWED=0
+    signal_up TERM
+  fi
   return 0
 }
 trap stop_up TERM
@@ -196,7 +211,13 @@ finish() {
   local rc=$?
   if [[ -n "$PROBE_PID" ]] && kill -0 "$PROBE_PID" 2>/dev/null; then
     if [[ "$rc" -eq 0 ]]; then
-      await_pid "$PROBE_PID" "$PROBE_WAIT"
+      local waited=0
+      while proc_alive "$PROBE_PID" && ((waited < PROBE_WAIT)); do
+        stop_poll
+        [[ "$INTERRUPTED" -eq 0 ]] || break
+        sleep 1
+        waited=$((waited + 1))
+      done
     fi
     if kill -0 "$PROBE_PID" 2>/dev/null; then
       [[ "$rc" -ne 0 ]] || echo "[run] edge probe not finished: ask Caddy through the public URL later with: curl -s $PROBE_URL (it answers ok or shared)"
@@ -206,6 +227,7 @@ finish() {
   PROBE_PID=""
   [[ -z "$WATCH_SLEEP" ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null
   WATCH_SLEEP=""
+  stop_poll
   # An `up` still running is ended before the run is reported done and the lock
   # freed: the next run must not start a second `up` beside it.
   if up_running; then
@@ -222,7 +244,7 @@ finish() {
       rc=1
     fi
   fi
-  rm -f -- "$CONFIG" "$UP_PID_FILE"
+  rm -f -- "$CONFIG" "$UP_PID_FILE" "$STATE_DIR/stop-request"
   # A status that cannot be written new (disk full) is overwritten in place; when
   # even that fails the run looks killed, and the next run.sh recovers it.
   if [[ "$STOP_UNRECORDED" -eq 1 && "$rc" -ne 0 ]]; then
@@ -395,6 +417,7 @@ PROBE_URL="${4:-}"
 RECREATE=()
 [ "${5:-0}" != 1 ] || RECREATE=(--force-recreate)
 UP_ARGS=("${@:6}")
+stop_poll
 if [[ "$INTERRUPTED" -eq 1 ]]; then
   echo "[run] stopped before docker compose up started"
   exit 130
@@ -432,7 +455,7 @@ UP_STARTED=1
 exec 7>&-
 UP_START="$(proc_start "$UP_PID")" || UP_START=-
 fresh_write "$UP_PID_FILE" "$UP_PID $UP_START $TOKEN"
-[[ "$INTERRUPTED" -eq 0 ]] || signal_up TERM # a stop request between `up &` and here
+stop_poll # a stop request between `up &` and here
 
 # An offence ends `up` before the offenders are stopped: a running `up` starts a
 # container again. `up` gets RUN_UP_STOP_WAIT seconds to end after SIGTERM, then
@@ -458,6 +481,7 @@ watch_nap() { # <seconds>
     [[ "$INTERRUPTED" -eq 0 ]] || kill -TERM "$WATCH_SLEEP" 2>/dev/null # a stop request between `sleep &` and here
     wait "$WATCH_SLEEP" 2>/dev/null # a trapped signal ends the wait at once
     WATCH_SLEEP=""
+    stop_poll
     cap_logs
     [[ "$INTERRUPTED" -eq 0 ]] || { sleep 1; return 0; }
   done
@@ -482,6 +506,7 @@ while :; do
   up_running || break # still running: a trapped signal ended the wait, not `up`
 done
 UP_PID=""
+stop_poll # `up` may have ended by itself after the stop was asked for
 # The writer ends once everything that held up's output has ended.
 [[ -z "$UP_WRITER_PID" ]] || await_pid "$UP_WRITER_PID" "$UP_WRITER_WAIT"
 cap_logs

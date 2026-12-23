@@ -1242,7 +1242,8 @@ send_stop() {
     echo "[run] WARNING: the supervisor's identity could not be verified, so the stop request was not sent: use bash deploy/run.sh --stop" >&2
   return 0
 }
-on_signal() { STOP_WANTED=1; }
+# It also ends a nap under way (nap): a signal that lands during its read can lose the read's timeout.
+on_signal() { [[ "$STOP_WANTED" -eq 1 ]] || { STOP_WANTED=1; [[ "${NAP_FD_OK:-}" != 1 ]] || printf '\n' 2>/dev/null >&8; }; }
 FOLLOW_TICK=send_stop
 # The reader of run.sh's output is gone: nothing more is printed, and nothing else
 # changes (the supervisor and the stack are not told).
@@ -1267,6 +1268,16 @@ echo "[run] supervisor pid ${SUP_PID:-?} in $SUP_MODE, log $LOG (stop it with: b
 send_stop
 rc=0
 follow_supervisor "$TOKEN" || rc=$?
+# The status file is the result: a signal can spoil what the function returned.
+status_read
+if [[ "$STATUS_TOKEN" == "$TOKEN" ]]; then
+  if [[ "$STATUS_WORD" == done ]]; then
+    rc="$STATUS_RC"
+    [[ "$rc" =~ ^[0-9]+$ ]] || rc=1
+  elif [[ "$rc" -eq 0 ]]; then
+    rc=255
+  fi
+fi
 if [[ "$rc" -eq 255 ]]; then
   # Killed (SIGKILL, the OOM killer): a recovery supervisor ends its up, runs the
   # final check and stops the project.
@@ -1280,5 +1291,11 @@ if [[ "$rc" -eq 255 ]]; then
     echo "[run] ERROR: no recovery started (the lock: ${LOCK_RESULT:-?}): check what is running with docker compose ps, and run bash deploy/run.sh --stop" >&2
   fi
   exit 1
+fi
+# A run that was told to stop never ends 0: the supervisor may have finished before the request
+# reached it, so the containers are looked at here.
+if [[ "$rc" -eq 0 && "$STOP_WANTED" -eq 1 ]]; then
+  rc=130
+  stop_report || rc=1
 fi
 exit "$rc"

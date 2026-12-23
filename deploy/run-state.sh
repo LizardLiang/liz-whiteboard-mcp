@@ -448,7 +448,10 @@ proc_start() { # <pid>
 # process of another user counts as running where /proc shows it.
 proc_alive() { # <pid>
   local stat st
-  if [ -d "/proc/$1" ] && stat="$(cat "/proc/$1/stat" 2>/dev/null)" && [ -n "$stat" ]; then
+  stat=""
+  # Read by the shell itself, with no `$(...)`: run.sh calls this while it follows a run, and bash 5.2
+  # can fail to run a trap for a signal that lands while it parses a command substitution.
+  if [ -d "/proc/$1" ] && { IFS= read -r -d '' stat <"/proc/$1/stat" || [ -n "$stat" ]; } 2>/dev/null; then
     st="${stat##*) }"
     st="${st%% *}"
     # An explicit status: a bare `return` in a function a trap runs gives the
@@ -638,7 +641,9 @@ write_status() { # <text>
 # back to sleep where read -t cannot (bash 3.2) or the pipe cannot be opened.
 # A trap handler that runs while a nap is under way must not use the read
 # builtin: bash then clears the nap's timeout and the nap never ends (seen with
-# bash 5.2). The handlers of run.sh only set a variable.
+# bash 5.2). The timeout can also be lost when a signal lands during the read, so
+# the stop handler of run.sh writes a line into the pipe, which ends the read, and
+# every later nap is a `sleep` (STOP_WANTED).
 NAP_FD_OK=""
 nap() { # <seconds>
   local rc=0
@@ -646,9 +651,10 @@ nap() { # <seconds>
     NAP_FD_OK=0
     { exec 8<> <(:); } 2>/dev/null && NAP_FD_OK=1
   fi
-  if [ "$NAP_FD_OK" = 1 ]; then
+  if [ "$NAP_FD_OK" = 1 ] && [ "${STOP_WANTED:-0}" != 1 ]; then
     read -r -t "$1" -u 8 _ 2>/dev/null || rc=$?
-    [ "$rc" -le 128 ] || return 0
+    # 0: woken by a line; over 128: the time is up.
+    if [ "$rc" -eq 0 ] || [ "$rc" -gt 128 ]; then return 0; fi
     NAP_FD_OK=0
   fi
   sleep "$1" 2>/dev/null || sleep 1
@@ -820,13 +826,21 @@ follow_supervisor() { # <token>
   done
 }
 
-# Sends the supervisor of <token> one stop request (SIGTERM), only when the lock
+# Asks the supervisor of <token> (pid LOCK_PID, verified by the caller) to stop: a file that names the
+# token, which the supervisor looks for every second, and SIGTERM, which only makes it look at once.
+# Bash can lose a trapped signal; a request for another token is ignored.
+ask_stop() { # <token>
+  fresh_write "$STATE_DIR/stop-request" "$1" || echo "[run] WARNING: cannot write $STATE_DIR/stop-request: the stop request is a signal only" >&2
+  kill -TERM "$LOCK_PID" 2>/dev/null
+}
+
+# Sends the supervisor of <token> one stop request (ask_stop), only when the lock
 # says it is that supervisor and its identity holds (lock_inspect: live).
 # Returns 1 when it could not be verified (nothing is signalled).
 signal_supervisor() { # <token>
   lock_inspect
   [ "$LOCK_STATE" = live ] && [ "$LOCK_TOKEN" = "$1" ] && [ "$LOCK_ROLE" != launcher ] || return 1
-  kill -TERM "$LOCK_PID" 2>/dev/null
+  ask_stop "$1"
 }
 
 # A new log for the next supervisor; the previous one is kept as supervisor.log.1
@@ -887,7 +901,7 @@ stop_run() { # <seconds to wait>
       fi
       token="$LOCK_TOKEN"
       echo "[run] asking supervisor $LOCK_PID to stop the stack (log $STATE_DIR/supervisor.log)"
-      kill -TERM "$LOCK_PID" 2>/dev/null
+      ask_stop "$token"
       for ((i = 0; i < $1; i++)); do
         status_read
         if [ "$STATUS_WORD" = done ] && [ "$STATUS_TOKEN" = "$token" ]; then

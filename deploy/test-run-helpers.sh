@@ -3591,6 +3591,83 @@ r32_clean "exit status 1: a?"
 eq "docker's message in a failure note" "$r" safe
 reset_live
 
+echo "== [R33] a stop reaches the supervisor when its signal is lost, and run.sh never ends 0 after one"
+cp -p "$RUN_DIR/deploy/run-supervisor.sh" "$RUN_ROOT/sup.bak"
+cp -p "$RUN_DIR/deploy/run-state.sh" "$RUN_ROOT/state.bak"
+r33_copy() { # <sed expression>...: the supervisor of the next run, from the shipped one
+  local e
+  local -a args=()
+  for e in "$@"; do args+=(-e "$e"); done
+  sed "${args[@]}" "$RUN_ROOT/sup.bak" >"$RUN_DIR/deploy/run-supervisor.sh"
+}
+# The trap misses the first TERM, or every TERM.
+r33_first="s|^trap stop_up TERM\$|trap 'if [ -n \"\${R33_LOST:-}\" ]; then stop_up; fi; R33_LOST=1' TERM|"
+r33_all='s|^trap stop_up TERM$|trap : TERM|'
+r33_quick() { eq "$1" "$([ "$(watch_secs)" -lt 6 ] && echo yes || echo "no ($(watch_secs) s)")" yes; }
+r33_copy "$r33_first"
+eq "the test's supervisor misses its first signal" "$(grep -c 'R33_LOST=1' "$RUN_DIR/deploy/run-supervisor.sh")" 1
+r33_attached() {
+  reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid"
+  run_sup STUB_MODE=loopback STUB_UP_SECS=30 >"$STUB_DIR/sig.out" 2>&1 &
+  sig_pid=$!
+  wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1
+}
+r33_attached
+watch_start; kill -TERM "$sig_pid"; wait "$sig_pid" 2>/dev/null; rc=$?
+r33_quick "TERM to run.sh, the forwarded signal lost: the run ends within seconds"
+eq "run.sh does not exit 0" "$([ "$rc" -ne 0 ] && echo yes || echo "no ($rc)")" yes
+eq "and the containers are stopped" "$(state_of aaa111) $(state_of bbb222)" "exited exited"
+r33_attached
+watch_start; r32_stop; wait "$sig_pid" 2>/dev/null
+r33_quick "--stop, its signal lost: ends within seconds"
+r32_says "[run] stopped (done "
+eq "and says stopped" "$rc:$r" 0:says
+eq "with the containers stopped" "$(state_of aaa111) $(state_of bbb222)" "exited exited"
+# `up -d` returns 0 after the stop was asked for: no signal reaches it or the trap.
+r33_detached() {
+  reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid"
+  run_sup STUB_MODE=loopback STUB_DETACHED_SECS=4 -- -d >"$STUB_DIR/sig.out" 2>&1 &
+  sig_pid=$!
+  wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1
+  kill -TERM "$sig_pid"; wait "$sig_pid" 2>/dev/null; rc=$?
+  out="$(cat "$STUB_DIR/sig.out")"
+}
+r33_copy "$r33_all" '/^signal_up() {/a return 0'
+r33_detached
+eq "up -d returns 0 after a stop was asked for: run.sh does not" "$rc" 130
+eq "and the containers are stopped" "$(state_of aaa111) $(state_of bbb222)" "exited exited"
+# A supervisor that never learns of the stop: run.sh looks at the containers itself.
+r33_copy "$r33_all" '/^stop_poll() {$/a return 0'
+r33_detached
+r32_says "containers of project p still run"
+eq "the supervisor never learns of the stop: run.sh exits 1 and says the containers run" "$rc:$r" 1:says
+case "$out" in *"[run] stopped ("*) r=says-stopped ;; *) r=silent ;; esac
+eq "and does not say stopped" "$r" silent
+cp -p "$RUN_ROOT/sup.bak" "$RUN_DIR/deploy/run-supervisor.sh"
+# A signal that spoils what follow_supervisor returns: the status file decides.
+sed 's|return "$STATUS_RC"|return 0|' "$RUN_ROOT/state.bak" >"$RUN_DIR/deploy/run-state.sh"
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; : >"$STUB_UP_LOG"
+out="$(run_sup STUB_MODE=loopback RUN_ORPHAN_GRACE=0 -- -d 2>&1)"; rc=$?
+eq "a refused run whose follow returns 0: run.sh still exits 1" "$rc" 1
+cp -p "$RUN_ROOT/state.bak" "$RUN_DIR/deploy/run-state.sh"
+reset_live
+# A signal during nap's read can lose its timeout, so run.sh's handler ends the read.
+r="$(timeout 40 bash -c '
+  . "$1/run-state.sh"
+  eval "$(grep "^on_signal()" "$1/run.sh")"
+  STOP_WANTED=0; NAP_FD_OK=""; nap 0.1
+  trap on_signal TERM
+  (sleep 1; kill -TERM $$) &
+  SECONDS=0; nap 30
+  [ "$SECONDS" -lt 5 ] && echo woken || echo "after $SECONDS s"
+' _ "$RUN_DIR/deploy" 2>&1)"
+eq "a stop ends the nap under way, whatever its timeout" "$r" woken
+if [ -r /proc/self/stat ]; then
+  r="$( (set -x; proc_alive $$) 2>&1)"
+  case "$r" in *"cat /proc/"*) r=forks ;; *proc_alive*) r=builtin ;; esac
+  eq "proc_alive reads /proc without a command substitution" "$r" builtin
+fi
+
 echo "== R25: run.sh names an app checkout that cannot stage the keys [R25-4]"
 cp "$RUN_ROOT/liz-whiteboard/entrypoint.sh" "$RUN_ROOT/entry.bak"
 printf '#!/bin/sh\nexec bun run serve\n' >"$RUN_ROOT/liz-whiteboard/entrypoint.sh"
