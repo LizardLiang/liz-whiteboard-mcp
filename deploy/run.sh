@@ -1226,7 +1226,7 @@ if ! new_log; then
   echo "[run] ERROR: cannot create $STATE_DIR/supervisor.log" >&2
   exit 1
 fi
-# A signal may land at any point below: it only records the stop request, which
+# A signal may land at any point below: it records the stop request (and ends a nap), which
 # is sent once the supervisor has its own handler (it writes `running` then), and
 # only to a supervisor whose identity holds (signal_supervisor). The handler
 # itself reads nothing: a read builtin run by a trap clears the timeout of the

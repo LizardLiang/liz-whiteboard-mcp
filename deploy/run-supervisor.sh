@@ -51,7 +51,8 @@ signal_up() { # <signal name without SIG>
 }
 # The stop request: SIGTERM, or the file run.sh and --stop write (ask_stop). The trap only sets flags
 # (no command substitution); stop_poll, called by the main flow, ends `up`. A trap that bash fails to
-# run loses nothing: the file is found within a second.
+# run loses nothing: the file is found at the next look (every second while the supervisor waits,
+# after the docker call under way otherwise).
 stop_up() {
   INTERRUPTED=1
   UP_SIGNAL_OWED=1

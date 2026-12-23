@@ -449,13 +449,14 @@ proc_start() { # <pid>
 proc_alive() { # <pid>
   local stat st
   stat=""
-  # Read by the shell itself, with no `$(...)`: run.sh calls this while it follows a run, and bash 5.2
-  # can fail to run a trap for a signal that lands while it parses a command substitution.
+  # Where /proc exists the shell reads it itself, with no `$(...)`: run.sh calls this while it follows
+  # a run, and bash 5.2 can fail to run a trap for a signal that lands while it parses a command
+  # substitution. Without /proc, `ps` is asked in one.
   if [ -d "/proc/$1" ] && { IFS= read -r -d '' stat <"/proc/$1/stat" || [ -n "$stat" ]; } 2>/dev/null; then
     st="${stat##*) }"
     st="${st%% *}"
     # An explicit status: a bare `return` in a function a trap runs gives the
-    # status from before the trap (signal_up runs from the TERM trap).
+    # status from before the trap (signal_up also runs from the EXIT trap).
     if [ "$st" != Z ] && [ "$st" != X ]; then return 0; fi
     return 1
   fi
@@ -827,10 +828,12 @@ follow_supervisor() { # <token>
 }
 
 # Asks the supervisor of <token> (pid LOCK_PID, verified by the caller) to stop: a file that names the
-# token, which the supervisor looks for every second, and SIGTERM, which only makes it look at once.
-# Bash can lose a trapped signal; a request for another token is ignored.
+# token, which the supervisor looks for between its steps (every second while it waits), and SIGTERM,
+# which only makes it look sooner. Bash can lose a trapped signal; a request for another token is
+# ignored.
 ask_stop() { # <token>
-  fresh_write "$STATE_DIR/stop-request" "$1" || echo "[run] WARNING: cannot write $STATE_DIR/stop-request: the stop request is a signal only" >&2
+  # A write that failed because another stop request made the file first is no failure.
+  fresh_write "$STATE_DIR/stop-request" "$1" || [ "$(cat "$STATE_DIR/stop-request" 2>/dev/null)" = "$1" ] || echo "[run] WARNING: cannot write $STATE_DIR/stop-request: the stop request is a signal only" >&2
   kill -TERM "$LOCK_PID" 2>/dev/null
 }
 
