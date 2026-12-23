@@ -28,8 +28,8 @@ func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // A session keeps the context of the request that started it, so the version
 // must come from the token of the request being handled.
 func TestTokenVersionOfTheCurrentRequestReachesTheTool(t *testing.T) {
-	server := mcp.NewServer(&mcp.Implementation{Name: "t", Version: "1"}, nil)
-	server.AddReceivingMiddleware(bindTokenVersion)
+	// The server as it is built for real, so a middleware left out of it fails.
+	server := NewServer(&mcp.Implementation{Name: "t", Version: "1"}, ToolsetSet{})
 	var seen []string
 	mcp.AddTool(server, &mcp.Tool{Name: "seen"},
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {

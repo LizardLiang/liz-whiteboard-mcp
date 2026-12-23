@@ -282,7 +282,8 @@ const (
 //  5. exp not in the past, within expiryLeeway (token not expired).
 //  6. nbf not in the future, within notBeforeLeeway (token valid yet, if present).
 //
-// A password reset is checked by RequireCurrentTokenVersion (tokenversion.go).
+// A password reset and a revoke are checked by RequireCurrentTokenVersion
+// (tokenversion.go).
 //
 // On any failure the error wraps sdkauth.ErrInvalidToken → middleware emits 401.
 func NewJWKSVerifier(issuer, audience, jwksURL string) sdkauth.TokenVerifier {
@@ -353,7 +354,7 @@ func NewJWKSVerifier(issuer, audience, jwksURL string) sdkauth.TokenVerifier {
 			return nil, fmt.Errorf("%w: missing exp claim", sdkauth.ErrInvalidToken)
 		}
 
-		version, err := tokenVersionClaim(claims)
+		stamp, err := stampClaims(claims)
 		if err != nil {
 			return nil, err
 		}
@@ -361,7 +362,7 @@ func NewJWKSVerifier(issuer, audience, jwksURL string) sdkauth.TokenVerifier {
 		return &sdkauth.TokenInfo{
 			UserID: sub,
 			Scopes: scopes,
-			Extra:  map[string]any{TokenVersionKey: version},
+			Extra:  stamp,
 			// The go-sdk's RequireBearerToken rejects a token once Expiration is
 			// past, with no leeway of its own. Adding expiryLeeway here makes
 			// the RFC 7519 §4.1.4 leeway real end to end.

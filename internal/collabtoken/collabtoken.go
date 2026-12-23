@@ -89,20 +89,55 @@ func TokenVersion(ctx context.Context) (int64, bool) {
 	return version, ok
 }
 
-// cacheKey keeps one cached token per user and access token version. A user id
-// holds no NUL, so Flush finds every version of a user by prefix.
-func cacheKey(ctx context.Context, userID string) string {
-	if version, ok := TokenVersion(ctx); ok {
-		return userID + "\x00" + strconv.FormatInt(version, 10)
+type appKey struct{}
+
+// App is what the access token a request is acting on says about the app it was
+// issued to. Key is empty for a token that names no app; IssuedAt then tells the
+// AS how old it is. The AS refuses to mint for an app the user has revoked.
+type App struct {
+	Key      string
+	Version  int64
+	IssuedAt int64
+}
+
+// WithApp records the app of the access token a request is acting on.
+func WithApp(ctx context.Context, app App) context.Context {
+	return context.WithValue(ctx, appKey{}, app)
+}
+
+// AppScope keeps apart what was made for different apps: nothing made with one
+// app's token may serve another's, or it would outlive a revoke of the first.
+// Empty when no app was recorded.
+func AppScope(ctx context.Context) string {
+	app, ok := ctx.Value(appKey{}).(App)
+	switch {
+	case !ok:
+		return ""
+	case app.Key != "":
+		return app.Key + "\x00" + strconv.FormatInt(app.Version, 10)
+	default:
+		return "\x00" + strconv.FormatInt(app.IssuedAt, 10)
 	}
-	return userID
+}
+
+// cacheKey keeps one cached token per user, access token version and app. A user
+// id holds no NUL, so Flush finds every entry of a user by prefix.
+func cacheKey(ctx context.Context, userID string) string {
+	key := userID
+	if version, ok := TokenVersion(ctx); ok {
+		key += "\x00" + strconv.FormatInt(version, 10)
+	}
+	if scope := AppScope(ctx); scope != "" {
+		key += "\x00" + scope
+	}
+	return key
 }
 
 // Get returns a valid collab-audience JWT for the given userId.
 // On cache hit (≥30s remaining), returns the cached token.
 // On miss, fetches from the AS and caches the result. Concurrent callers for
-// the same userID and token version are coalesced via singleflight so only one
-// AS request fires.
+// the same userID, token version and app are coalesced via singleflight so only
+// one AS request fires.
 func Get(ctx context.Context, userID string) (string, error) {
 	key := cacheKey(ctx, userID)
 	collabState.mu.Lock()
@@ -175,6 +210,14 @@ func fetchCollabToken(ctx context.Context, userID string) (string, int, error) {
 	// An AS from before token versions ignores the field.
 	if version, ok := TokenVersion(ctx); ok {
 		fields["token_version"] = version
+	}
+	if app, ok := ctx.Value(appKey{}).(App); ok {
+		if app.Key != "" {
+			fields["app_key"] = app.Key
+			fields["app_version"] = app.Version
+		} else if app.IssuedAt != 0 {
+			fields["token_iat"] = app.IssuedAt
+		}
 	}
 	body, err := json.Marshal(fields)
 	if err != nil {

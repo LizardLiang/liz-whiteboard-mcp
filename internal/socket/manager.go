@@ -117,6 +117,9 @@ type socketKey struct {
 	// version is the access token version the socket was dialled for, so no
 	// request uses a socket opened before a password reset for one after it.
 	version int64
+	// app is collabtoken.AppScope: a socket serves only the app it was dialled
+	// for, so revoking one app leaves no other app on its socket.
+	app string
 }
 
 // dialKey is the singleflight key for this pool key. It must discriminate
@@ -127,13 +130,17 @@ func (k socketKey) dialKey() string {
 	if k.version != 0 {
 		key += ":" + strconv.FormatInt(k.version, 10)
 	}
+	if k.app != "" {
+		key += ":" + k.app
+	}
 	return key
 }
 
 // poolKey is the key of the socket this request may use.
 func poolKey(ctx context.Context, namespace, resourceID, userID string) socketKey {
 	version, _ := collabtoken.TokenVersion(ctx)
-	return socketKey{namespace: namespace, resourceID: resourceID, userID: userID, version: version}
+	return socketKey{namespace: namespace, resourceID: resourceID, userID: userID,
+		version: version, app: collabtoken.AppScope(ctx)}
 }
 
 // Events of the collaboration protocol, written once. The server defines
@@ -264,7 +271,7 @@ func dropOnServerError(key socketKey, sock *sio.Socket) {
 // namespace must be NamespaceWhiteboard or NamespaceCanvas; resourceID is the
 // Whiteboard id or the CanvasBoard id respectively.
 //
-// W2: concurrent callers for the same (namespace, resource, user, token version)
+// W2: concurrent callers for the same (namespace, resource, user, token version, app)
 // are coalesced via singleflight so that only one dial happens and no socket leaks.
 func GetConnection(ctx context.Context, namespace, resourceID, userID string) (*sio.Socket, error) {
 	key := poolKey(ctx, namespace, resourceID, userID)
