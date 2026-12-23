@@ -584,7 +584,7 @@ trust_attachments_dir() {
 # that does (where it would be made). A link whose chain cannot be resolved is
 # refused. Links inside the trees are read too (a few rounds).
 trust_follow_links() {
-  local e t round=0 new_trees="" t2 links tf
+  local e t round=0 new_trees="" t2 links tf err
   while IFS= read -r e; do
     [ -L "$e" ] || continue
     t="$(readlink -f -- "$e" 2>/dev/null)" || t=""
@@ -598,7 +598,9 @@ trust_follow_links() {
   new_trees="$TRUST_TREES"
   while [ "$round" -lt 6 ] && [ -n "${new_trees//$'\n'/}" ]; do
     round=$((round + 1))
-    links="$(trust_find_trees "$new_trees" -type l -exec sh -c 'for l; do readlink -f -- "$l" || echo "BROKEN:$l"; done' sh '{}' + 2>/dev/null)" || TRUST_PROBLEMS+="cannot read everything it must judge"$'\n'
+    err="$(mktemp 2>/dev/null)" || { TRUST_PROBLEMS+="cannot make a temporary file"$'\n'; return 0; }
+    links="$(trust_find_trees "$new_trees" -type l -exec sh -c 'for l; do readlink -f -- "$l" || echo "BROKEN:$l"; done' sh '{}' + 2>"$err")" || TRUST_PROBLEMS+="$(sed -n 1p "$err"): this check cannot read everything it must judge"$'\n'
+    rm -f "$err"
     new_trees=""
     while IFS= read -r t; do
       [ -n "$t" ] || continue
@@ -770,8 +772,11 @@ trust_children() { # <pid>
 # never stopped (sudo suspends itself when its child stops). Its descendants are frozen top down,
 # so none starts another, then the run gets TERM and the frozen ones are killed. A run that ignores
 # TERM lives on: what it starts is ended again every few seconds until it refuses (its marker is gone).
-trust_watchdog() { # <pid of the run> <seconds> [marker, removed when the time is up]
+# The children the run had before the judgement (<caller's pids>) are left alone: after a wrapper
+# `exec`s run.sh, what the wrapper started is a child of run.sh.
+trust_watchdog() { # <pid of the run> <seconds> [marker, removed when the time is up] [caller's pids]
   local me="$1" left="$2" total="$2" marker="${3:-}" dogpid="${BASHPID:-}" c i
+  local callers=" ${4:-} "
   local -a frozen
   # bash 3.2 has no BASHPID: the parent of an exec'd shell is this one.
   [ -n "$dogpid" ] || dogpid="$(exec sh -c 'echo "$PPID"')"
@@ -782,7 +787,8 @@ trust_watchdog() { # <pid of the run> <seconds> [marker, removed when the time i
     frozen+=("$1")
     for k in $(trust_children "$1"); do trust_freeze "$k"; done
   }
-  trap '' HUP
+  # PIPE: the reader of the refusal may be gone, and the time limit must still hold.
+  trap '' HUP PIPE
   while [ "$left" -gt 0 ]; do
     trust_running "$me" || { [ -z "$marker" ] || rm -f -- "$marker"; exit 0; }
     sleep 1
@@ -790,10 +796,12 @@ trust_watchdog() { # <pid of the run> <seconds> [marker, removed when the time i
   done
   [ -z "$marker" ] || rm -f -- "$marker"
   trust_running "$me" || exit 0
-  echo "[run] ERROR: the trust check did not finish within $total seconds (a file system or name service that does not answer?): this run is refused" >&2
+  echo "[run] ERROR: the trust check did not finish within $total seconds (a file system or name service that does not answer?): this run is refused" >&2 || true
   while trust_running "$me"; do
     frozen=()
-    for c in $(trust_children "$me"); do trust_freeze "$c"; done
+    for c in $(trust_children "$me"); do
+      case "$callers" in *" $c "*) ;; *) trust_freeze "$c" ;; esac
+    done
     kill -TERM "$me" 2>/dev/null || true
     for c in ${frozen[@]+"${frozen[@]}"}; do kill -KILL "$c" 2>/dev/null || true; done
     # The run's own exit cleanup gets time before anything it started is ended.
@@ -808,12 +816,13 @@ trust_watchdog() { # <pid of the run> <seconds> [marker, removed when the time i
 # directories above. Fills TRUST_PROBLEMS (one line per refused path, the first few
 # in full) and returns 1 when any.
 trust_judge() {
-  local l n=0 shown=0 hits anc me="${BASHPID:-$$}" secs="${RUN_WALK_SECS:-120}" dog marker
+  local l n=0 shown=0 hits anc me="${BASHPID:-$$}" secs="${RUN_WALK_SECS:-120}" dog marker callers
   if ! [[ "$secs" =~ ^[0-9]+$ ]] || [ "$secs" -lt 1 ]; then secs=120; fi
   secs=$((10#$secs))
   # The watchdog removes this file when the time is up: a run that ignores its TERM still refuses.
   marker="$(mktemp)" || { TRUST_PROBLEMS="cannot make a temporary file"$'\n'; return 1; }
-  trust_watchdog "$me" "$secs" "$marker" &
+  callers="$(trust_children "$me" | tr '\n' ' ')" || true
+  trust_watchdog "$me" "$secs" "$marker" "$callers" &
   dog=$!
   TRUST_PROBLEMS=""
   trust_follow_links
@@ -854,10 +863,11 @@ trust_refuse() {
 }
 
 # The refusal of the content gate: what the allow-list does not name, and how to go on.
-trust_refuse_gate() { # <one reason per line>
+trust_refuse_gate() { # <one reason per line> <1: a reason deploy/trust-config.py could be extended for>
   echo "[run] ERROR: the compose config holds settings the allow-list does not name, so it is not run:" >&2
   printf '%s' "$1" | sed 's/^/[run]   /' >&2
-  echo "[run] This run builds and starts what the resolved config says with this user's rights, and the config may include text another account can write (an include, an extends or COMPOSE_FILE target), so only the shipped stack is accepted: its services, their settings and their values (README, \"The content gate\"). Remove the setting from the compose file, override or include that adds it. To run it on purpose, add exactly that key and value to deploy/trust-config.py." >&2
+  echo "[run] This run builds and starts what the resolved config says with this user's rights, and the config may include text another account can write (an include, an extends or COMPOSE_FILE target), so only the shipped stack is accepted: its services, their settings and their values (README, \"The content gate\"). Remove the setting from the compose file, override or include that adds it." >&2
+  [ "$2" != 1 ] || echo "[run] To run a setting or value on purpose, add exactly that key and value to deploy/trust-config.py (a line that says \"differs from the shipped source\" or names a secret cannot be allowed there)." >&2
 }
 
 # Pass 1, before the first `source`: the repository root, deploy/, its scripts, the compose file names, .env and the two key files.
@@ -881,7 +891,7 @@ trust_phase1() {
 # Pass 2 judges the saved resolved config as JSON, or the checkout and compose
 # file names when a stop cannot read the config.
 trust_phase2() { # <resolved compose JSON>
-  local kind a b pre gate="" fail="" answered=0 ok=1
+  local kind a b pre gate="" fail="" answered=0 ok=1 extend=0
   TRUST_ENTRIES=$'\n' TRUST_TREES=$'\n' TRUST_PRUNE=$'\n' TRUST_ANC_ONLY=$'\n'
   TRUST_PROBLEMS=""
   trust_add_entry "$REPO_DIR"
@@ -895,7 +905,8 @@ trust_phase2() { # <resolved compose JSON>
       case "$kind" in
         ok) answered=1 ;;
         fail) fail+="$a"$'\n' ;;
-        refuse) gate+="$a"$'\n' ;;
+        refuse) gate+="$a"$'\n'; extend=1 ;;
+        differs) gate+="$a"$'\n' ;;
         context) trust_add_context "$a" "$b" ;;
         bind) trust_add_entry "$a" ;;
         device) trust_data_dir "$a" ;;
@@ -909,7 +920,7 @@ trust_phase2() { # <resolved compose JSON>
     echo "[run] ERROR: the compose config could not be judged, so it is not run:" >&2
     printf '%s' "$fail" | trust_printable | sed 's/^/[run]   /' >&2
   fi
-  [ -z "$gate" ] || trust_refuse_gate "$gate"
+  [ -z "$gate" ] || trust_refuse_gate "$gate" "$extend"
   [ "$ok" -eq 1 ] || trust_refuse
   [ "$ok" -eq 1 ] && [ -z "$gate" ] && [ -z "$fail" ]
 }
@@ -1096,8 +1107,7 @@ OAUTH_SIGNING_KEY_KID=as-key" append || exit 1
   unset CLIENT_SECRET
   echo "[run] wrote MCP_CLIENT_SECRET + OAUTH_SIGNING_KEY_KID to .env"
 fi
-# Optional TTL overrides (set in .env to override the defaults):
-#   OAUTH_ACCESS_TOKEN_TTL=3600      # access token TTL in seconds (default 3600 = 1 hr)
+# Optional TTL override (set in .env; the access token TTL is fixed in docker-compose.yml):
 #   OAUTH_REFRESH_TOKEN_TTL=604800   # refresh token TTL in seconds (default 604800 = 7 days)
 
 trust_attachments_dir || exit 1

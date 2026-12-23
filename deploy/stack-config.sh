@@ -4,11 +4,20 @@
 # the values `docker compose config` resolved, and the comparison with the
 # network Docker already has.
 
-# Where docker-compose.yml publishes Caddy when `docker compose config` shows no
-# port for the proxy service. The one place these defaults are written.
+# Where Caddy listens when `docker compose config` shows no port for the proxy
+# service (network_mode: host): Caddy's own port in deploy/Caddyfile, so CADDY_PORT,
+# which moves the published port only, does not move these.
 STACK_DEFAULT_PROJECT=liz-whiteboard-stack
 CADDY_DEFAULT_HOST_IP=127.0.0.1
 CADDY_DEFAULT_PORT=8080
+
+# Text another account may have chosen (compose's or docker's messages, container output) reaches
+# the terminal and the logs without control characters: C0 but tab and newline, DEL and UTF-8
+# encoded C1 become '?'. run.sh's trust check has its own copy, trust_printable, because it runs
+# before anything is sourced.
+printable() {
+  LC_ALL=C sed $'s/\302[\200-\237]/?/g' | LC_ALL=C tr '\000-\010\013-\037\177' '?'
+}
 
 ip_to_int() { # <dotted IPv4>
   local IFS=.
@@ -120,7 +129,7 @@ stack_compose_config() {
   rm -f "$err_file"
   eval "${saved_int:-trap - INT}"; eval "${saved_term:-trap - TERM}"
   echo "[run] ERROR: \`docker compose --profile '*' config --no-env-resolution\` did not give a readable config, so the ports it publishes cannot be judged:" >&2
-  printf '%s\n' "${err:-(no error output, and no services in the config)}" | LC_ALL=C sed $'s/\302[\200-\237]/?/g' | LC_ALL=C tr '\000-\010\013-\037\177' '?' >&2
+  printf '%s\n' "${err:-(no error output, and no services in the config)}" | printable >&2
   case "$err" in
     *"unknown flag: --no-env-resolution"*)
       echo "[run] this Docker Compose ($(docker compose version --short 2>/dev/null || echo unknown)) lacks --no-env-resolution: it needs Compose v2.35.0 or newer" >&2 ;;

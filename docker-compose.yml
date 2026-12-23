@@ -154,8 +154,11 @@ services:
   proxy: # single public origin
     restart: unless-stopped
     image: caddy:2
+    # The host address and port, from .env or the shell only: a ports entry in an
+    # override or COMPOSE_FILE file is refused by deploy/run.sh. Changing the port
+    # also changes PUBLIC_ORIGIN and the edge nginx (README, "Published port").
     ports:
-      - "127.0.0.1:8080:8080"
+      - "${CADDY_HOST_IP:-127.0.0.1}:${CADDY_PORT:-8080}:8080"
     # A fixed address, the one the app trusts (TRUSTED_PROXY_IPS on the app).
     # The last usable address of the default subnet: Docker hands out the other
     # containers' addresses from the bottom, so none of them can take it first.
@@ -179,7 +182,7 @@ services:
       - mcp
 
 # Fixed subnet and gateway so the address Caddy sees the edge nginx from is known:
-# a request to the published 127.0.0.1:8080 reaches Caddy from this gateway, and
+# a request to the published port (default 127.0.0.1:8080) reaches Caddy from this gateway, and
 # deploy/Caddyfile trusts only that address. Override all three (and nothing
 # else is needed) when 10.89.0.0/24 is taken: STACK_SUBNET=10.90.0.0/24
 # STACK_GATEWAY=10.90.0.1 STACK_PROXY_IP=10.90.0.254 (the proxy's own address,

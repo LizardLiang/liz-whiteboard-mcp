@@ -476,7 +476,7 @@ proc_has_token() { # <pid> <token>
 # cannot show an environment (no /proc): then its start time alone identifies it.
 proc_env_token() { # <pid> <token>
   [ -r "/proc/$1/environ" ] || return 0
-  tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null | grep -qxF "LIZ_RUN_TOKEN=$2"
+  tr '\0' '\n' 2>/dev/null <"/proc/$1/environ" | grep -qxF "LIZ_RUN_TOKEN=$2"
 }
 
 # Writes the owner record of the lock, "<role> <pid> <token> <start>", replacing
@@ -891,16 +891,14 @@ stop_run() { # <seconds to wait>
       for ((i = 0; i < $1; i++)); do
         status_read
         if [ "$STATUS_WORD" = done ] && [ "$STATUS_TOKEN" = "$token" ]; then
-          echo "[run] stopped (done $STATUS_RC)"
-          stop_pending_check
+          stop_report
           return $?
         fi
         lock_inspect
         if [ "$LOCK_STATE" != live ] || [ "$LOCK_TOKEN" != "$token" ]; then
           status_read
           if [ "$STATUS_WORD" = done ] && [ "$STATUS_TOKEN" = "$token" ]; then
-            echo "[run] stopped (done $STATUS_RC)"
-            stop_pending_check
+            stop_report
             return $?
           fi
           break
@@ -937,7 +935,26 @@ stop_run() { # <seconds to wait>
   return 0
 }
 
-# A recovery that did not stop its project leaves $STATE_DIR/stop-pending, which names it. 0 when
+# What --stop says once the supervisor is done: "stopped" only when the project the run recorded has
+# no running container.
+stop_report() {
+  local project="" running call=docker
+  stop_pending_check || return 1
+  { IFS= read -r project <"$STATE_DIR/project"; } 2>/dev/null
+  [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || project="${COMPOSE_PROJECT_NAME:-$STACK_DEFAULT_PROJECT}"
+  ! declare -F dk >/dev/null || call=dk
+  if ! running="$("$call" ps -q --filter "label=com.docker.compose.project=$project")"; then
+    echo "[run] ERROR: the supervisor ended (done $STATUS_RC), but docker cannot say whether project $project still runs: docker compose -p $project stop" >&2
+    return 1
+  fi
+  if [ -n "$running" ]; then
+    echo "[run] ERROR: the supervisor ended (done $STATUS_RC), but containers of project $project still run: docker compose -p $project stop" >&2
+    return 1
+  fi
+  echo "[run] stopped (done $STATUS_RC)"
+}
+
+# A recovery or a stop request that did not stop its project leaves $STATE_DIR/stop-pending, which names it. 0 when
 # nothing is owed: no marker, or that project has no running container (the marker is removed).
 stop_pending_check() {
   local marker="$STATE_DIR/stop-pending" project="" running call=docker
@@ -946,16 +963,16 @@ stop_pending_check() {
     { IFS= read -r project <"$marker"; } 2>/dev/null
   fi
   if ! [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
-    echo "[run] ERROR: the last recovery did not stop its project and $marker names none: check docker compose ls, stop it, then remove that file" >&2
+    echo "[run] ERROR: the last stop or recovery did not stop its project and $marker names none: check docker compose ls, stop it, then remove that file" >&2
     return 1
   fi
   ! declare -F dk >/dev/null || call=dk
   if ! running="$("$call" ps -q --filter "label=com.docker.compose.project=$project")"; then
-    echo "[run] ERROR: the last recovery did not stop project $project and docker cannot say whether it still runs: docker compose -p $project stop" >&2
+    echo "[run] ERROR: the last stop or recovery did not stop project $project and docker cannot say whether it still runs: docker compose -p $project stop" >&2
     return 1
   fi
   if [ -n "$running" ]; then
-    echo "[run] ERROR: the last recovery did not stop project $project, whose containers still run: docker compose -p $project stop" >&2
+    echo "[run] ERROR: the last stop or recovery did not stop project $project, whose containers still run: docker compose -p $project stop" >&2
     return 1
   fi
   rm -f -- "$marker"

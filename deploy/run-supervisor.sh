@@ -223,9 +223,6 @@ PINNED_PROJECT="${COMPOSE_PROJECT_NAME:-$STACK_DEFAULT_PROJECT}"
 if [ "$MODE" = recover ]; then
   recorded="$(cat "$STATE_DIR/project" 2>/dev/null)"
   if [[ "$recorded" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then PINNED_PROJECT="$recorded"; fi
-  # Owed until the project is stopped (stop_pending_check). When it cannot be written, a failed
-  # recovery leaves the status `running`, so the next run.sh or --stop recovers again.
-  fresh_write "$STATE_DIR/stop-pending" "$PINNED_PROJECT" || STOP_UNRECORDED=1
 fi
 if ! write_status "running $TOKEN"; then
   echo "[run] ERROR: cannot write $STATE_DIR/status (disk full?)" >&2
@@ -270,6 +267,19 @@ else
   PROJECT="$PINNED_PROJECT"
 fi
 
+# The project whose stop is owed until a stop succeeds (stop_pending_check). A trusted config's name
+# wins. With no trusted config, no record and no COMPOSE_PROJECT_NAME the name is a guess, so the
+# marker names none and the next run.sh or --stop refuses. When it cannot be written, a failed
+# recovery leaves the status `running`, so the next run.sh or --stop recovers again.
+owe_stop() { # <project name, or ? when unknown>
+  fresh_write "$STATE_DIR/stop-pending" "$1" || STOP_UNRECORDED=1
+}
+if [ "$MODE" = recover ]; then
+  owed="${PROJECT:-$PINNED_PROJECT}"
+  [ "$CONFIG_UNTRUSTED" -ne 1 ] || [[ "$recorded" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || [ -n "${COMPOSE_PROJECT_NAME:-}" ] || owed="?"
+  owe_stop "$owed"
+fi
+
 # The project of this run, for a recovery started from a shell without its COMPOSE_PROJECT_NAME.
 if [ "$MODE" = run ] && [ -n "$PROJECT" ]; then
   fresh_write "$STATE_DIR/project" "$PROJECT" || echo "[run] WARNING: cannot write $STATE_DIR/project"
@@ -289,7 +299,7 @@ procs_with_token() { # <token>
   [ -r "/proc/$$/environ" ] || return 0
   for d in /proc/[0-9]*; do
     [ "${d#/proc/}" != "$$" ] || continue
-    tr '\0' '\n' <"$d/environ" 2>/dev/null | grep -qxF "LIZ_RUN_TOKEN=$1" && echo "${d#/proc/}"
+    tr '\0' '\n' 2>/dev/null <"$d/environ" | grep -qxF "LIZ_RUN_TOKEN=$1" && echo "${d#/proc/}"
   done
   return 0
 }
@@ -331,6 +341,7 @@ if [ "$MODE" = recover ]; then
   fi
   if [ "$CONFIG_UNTRUSTED" -eq 1 ]; then
     echo "[run] ERROR: recovery refuses to judge or stop the project: its saved config is untrusted and compose is not asked again (another config could name other files). The docker compose up of the last run was ended. Stop the project by hand, then run deploy/run.sh: docker compose -p $PROJECT stop" >&2
+    [ "$owed" != "?" ] || echo "[run] the name $PROJECT is a guess (no record of the last run's project): check docker compose ls for the project of $REPO_DIR" >&2
     exit 1
   fi
   LIVE_ORPHAN_GRACE_UNTIL=""
@@ -340,7 +351,7 @@ if [ "$MODE" = recover ]; then
   [ -z "${PROJECT:-}" ] || stop=(compose ${COMPOSE_FILE_ARGS[@]+"${COMPOSE_FILE_ARGS[@]}"} -p "$PROJECT" --profile "*")
   rc=0
   out="$(dk_stop "${stop[@]}" stop 2>&1)" || rc=$?
-  [ -z "$out" ] || printf '%s\n' "$out"
+  [ -z "$out" ] || printable <<<"$out"
   if [ "$rc" -ne 0 ]; then
     echo "[run] ERROR: \`docker ${stop[*]} stop\` failed ($(failure_note "$rc" "")): stop the project by hand" >&2
     exit 1
@@ -446,11 +457,24 @@ UP_PID=""
 cap_logs
 if [[ "$UP_RC" -ne 0 && "$INTERRUPTED" -eq 0 ]]; then
   echo "[run] docker compose up ended with status $UP_RC; the last lines of $UP_LOG:"
-  # Control characters (terminal escapes from a build or a container) are dropped:
+  # Control characters (terminal escapes from a build or a container) are replaced:
   # run.sh shows these lines on the terminal.
-  tail -n "$UP_FAIL_TAIL_LINES" "$UP_LOG" 2>/dev/null | tr -d '\000-\010\013-\037\177' | sed 's/^/[up] /'
+  tail -n "$UP_FAIL_TAIL_LINES" "$UP_LOG" 2>/dev/null | tr -d '\r' | printable | sed 's/^/[up] /'
 fi
 LIVE_ORPHAN_GRACE_UNTIL=""
 live_exposure_gate || exit 1
+if [[ "$INTERRUPTED" -eq 1 ]]; then
+  # A detached `up` that is stopped while it still waits (a health check) leaves what it started
+  # running, so the project is stopped here.
+  echo "[run] stop requested: stopping the project's containers"
+  rc=0
+  out="$(dk_stop compose "${COMPOSE_FILE_ARGS[@]}" -p "$PROJECT" --profile "*" stop 2>&1)" || rc=$?
+  [ -z "$out" ] || printable <<<"$out"
+  if [ "$rc" -ne 0 ]; then
+    echo "[run] ERROR: the project $PROJECT was not stopped ($(failure_note "$rc" "")): docker compose -p $PROJECT stop" >&2
+    owe_stop "$PROJECT"
+    exit 1
+  fi
+fi
 [[ "$INTERRUPTED" -eq 0 || "$UP_RC" -ne 0 ]] || UP_RC=130
 exit "$UP_RC"

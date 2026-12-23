@@ -52,11 +52,12 @@ PORT_LIMIT = 65536
 GIB = 1024 ** 3
 FACTS = []
 BAD = []
+DIFFERS = []
 
 
-def bad(why):
+def bad(why, into=BAD):
     # A refusal is printed to the terminal and the log: it carries no secret of 4 characters or more.
-    BAD.append(re.sub(r"[\x00-\x1f\x7f-\x9f]", lambda m: "\\x{:02x}".format(ord(m[0])), redact(why)))
+    into.append(re.sub(r"[\x00-\x1f\x7f-\x9f]", lambda m: "\\x{:02x}".format(ord(m[0])), redact(why)))
 
 
 def redact(text):
@@ -198,13 +199,15 @@ if ALLOW_NET:
         _names.add("network_mode")
 
 
-def source_value(where, value, expected, secret=None):
+def source_value(where, value, expected, secret=None, fix="set it in .env or the shell"):
+    # A difference from the shipped source goes to DIFFERS: adding the value to this file cannot
+    # make it pass, so run.sh does not offer that for these.
     if norm(value) == norm(expected):
         return True
     if secret:
-        bad(where + " is not the value compose resolves for " + secret + " (a secret may be set only from its own variable)")
+        bad(where + " is not the value compose resolves for " + secret + " (a secret may be set only from its own variable)", DIFFERS)
     else:
-        bad(where + " differs from the shipped source: set it in .env or the shell")
+        bad(where + " differs from the shipped source: " + fix, DIFFERS)
     return False
 
 
@@ -221,7 +224,10 @@ def service_environment(name, env, issuer):
         if kind is None:
             continue
         expected = SOURCE["services"][name]["environment"][key]
-        if not source_value(where, value, expected, key if kind == SECRET else None):
+        # A literal of ENV is fixed in docker-compose.yml: no variable reaches it.
+        fixed = isinstance(kind, str) and kind not in ("urls", SECRET)
+        fix = "no variable sets it, change it in docker-compose.yml" if fixed else "set it in .env or the shell"
+        if not source_value(where, value, expected, key if kind == SECRET else None, fix):
             continue
         if not isinstance(value, str):
             bad(where + " is not text")
@@ -285,6 +291,10 @@ def service_ports(ports):
     entries = sequence("services.proxy.ports", ports)
     if len(entries) > MAX_PORTS:
         bad("services.proxy.ports lists more than 8 ports")
+    # The whole list: a moved or added port frees the published one for another local account, or
+    # shows a number read from a file of yours.
+    source_value("services.proxy.ports", entries, SOURCE["services"]["proxy"].get("ports"),
+                 fix="set CADDY_PORT and CADDY_HOST_IP in .env or the shell (a port set in an override or COMPOSE_FILE file is refused)")
     for index, entry in enumerate(entries):
         where = "services.proxy.ports[{}]".format(index)
         entry = norm(entry)
@@ -507,6 +517,8 @@ except (TypeError, ValueError, KeyError, AttributeError, IndexError) as exc:
     bad("invalid resolved compose config: " + str(exc))
 for why in BAD:
     print("refuse\t" + why)
+for why in DIFFERS:
+    print("differs\t" + why)
 for fact in FACTS:
     print("\t".join(fact))
 print("ok")

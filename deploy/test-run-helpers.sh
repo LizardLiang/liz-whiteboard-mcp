@@ -633,6 +633,7 @@ case "$*" in
     echo "git_info=${BUILDX_GIT_INFO-unset} dirty=${BUILDX_GIT_CHECK_DIRTY-unset}" >"$D/up.env"
     echo $$ >"$D/up.pid"
     echo "stub: compose up is running"
+    [ -z "$STUB_UP_SAYS" ] || { printf 'up says \033[2J\302\233 end\n'; exit 1; }
     # The web container moves to 0.0.0.0 STUB_UP_LATE seconds after up starts (only the poll can see it in time).
     if [ -n "$STUB_UP_LATE" ]; then
       ( sleep "$STUB_UP_LATE"; awk '{ sub(/127\.0\.0\.1\|4944/, "0.0.0.0|4944"); print }' "$D/live.txt" >"$D/live.late" && mv "$D/live.late" "$D/live.txt" ) &
@@ -678,7 +679,13 @@ case "$*" in
       *) exec sleep "${STUB_UP_SECS:-20}" ;;
     esac
     ;;
-  "compose -f "*" -p p --profile * stop" | "compose -p p --profile * stop") echo "$*" >"$D/stop.args"; echo "STOPPED" >>"$STUB_UP_LOG" ;;
+  "compose -f "*" -p p --profile * stop" | "compose -p p --profile * stop")
+    echo "$*" >"$D/stop.args"
+    [ -z "$STUB_STOP_SAYS" ] || printf 'stop says \033[2J\302\233 end\n'
+    [ -z "$STUB_PROJECT_STOP_FAILS" ] || exit 1
+    echo "STOPPED" >>"$STUB_UP_LOG"
+    [ -n "$STUB_STOP_KEEPS" ] || [ ! -f "$D/live.txt" ] || { awk '$3 == "running" || $3 == "paused" { $3 = "exited" } { print }' "$D/live.txt" >"$D/live.stop" && mv "$D/live.stop" "$D/live.txt"; }
+    ;;
   "ps -q --filter label=com.docker.compose.project=p")
     awk '$3 == "running" {print $1}' "$D/live.txt" ;;
   "ps -a -q --filter label=com.docker.compose.project=p")
@@ -798,8 +805,8 @@ case "$out" in *"remove the env_file from the compose file"*) r="[wrong remedy f
 eq "an env_file error that is not a missing file gets no remove-the-env_file hint" "$r" no-create-hint
 run_with_mode envfile
 eq "a missing env_file fails the read: run.sh exits 1" "$rc" 1
-case "$out" in *"env file /srv/nope.env not found"*"remove the env_file from the compose file (the content gate refuses every env_file)"*) r=says-create ;; *) r="[$out]" ;; esac
-eq "and the message says to remove the env_file" "$r" says-create
+case "$out" in *"env file /srv/nope.env not found"*"remove the env_file from the compose file (the content gate refuses every env_file)"*) r=says-remove ;; *) r="[$out]" ;; esac
+eq "and the message says to remove the env_file" "$r" says-remove
 case "$out" in *"needs Compose v2.35.0"*) r="[version hint]" ;; *) r=no-version-hint ;; esac
 eq "without a version hint" "$r" no-version-hint
 eq "and never reaches up" "$(cat "$STUB_UP_LOG")" ""
@@ -1395,10 +1402,10 @@ eq "and the status is done 1" "$(status_rc)" "done 1"
 rm -f "$STUB_DIR/slowps"
 echo "-- a flood of SIGTERM at run.sh during the poll: the gate still runs [R22-S8]"
 set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"
-: >"$STUB_UP_LOG"
+: >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid"
 run_sup STUB_MODE=loopback STUB_UP_SECS=30 RUN_ORPHAN_GRACE=0 >"$STUB_DIR/sig.out" 2>&1 &
 sig_pid=$!
-wait_for_sup
+wait_for_sup; wait_for_file "$STUB_DIR/up.pid" # a stop before `up` started is another case (exit 130)
 for _ in $(seq 1 600); do kill -TERM "$sig_pid" 2>/dev/null || break; sleep 0.005; done
 wait "$sig_pid" 2>/dev/null; rc=$?
 eq "about 200 SIGTERM a second at run.sh: it exits 1, after the gate" "$rc" 1
@@ -1637,7 +1644,7 @@ eq "and the project stopped" "$(log_count '^STOPPED$')" 1
 case "$(cat "$STUB_DIR/stop.args")" in "compose -f "*"/config.yml --project-directory "*" -p p --profile * stop") r=saved-file ;; *) r="[$(cat "$STUB_DIR/stop.args" 2>&1)]" ;; esac
 eq "and the recovery stops it from the saved config" "$r" saved-file
 echo "-- [R31-P2 R31-N12] missing config recovers the recorded project"
-reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid"
+reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid" "$STUB_DIR/stop.args"
 run_sup STUB_MODE=loopback STUB_UP_SECS=60 >"$STUB_DIR/sig.out" 2>&1 &
 sig_pid=$!
 wait_for_sup; wait_for_file "$STUB_DIR/up.pid"
@@ -1645,7 +1652,7 @@ sup_pid="$(lock_sup_pid)"
 kill -KILL "$sig_pid" "$sup_pid"; wait "$sig_pid" 2>/dev/null
 rm -f "$STATE/config.yml"
 sed -i 's/^name: p$/name: other/' "$STUB_DIR/loopback.yml"
-out="$(run_stub STUB_MODE=loopback -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+out="$(run_stub STUB_MODE=loopback COMPOSE_PROJECT_NAME= -- bash deploy/run.sh --stop 2>&1)"; rc=$?
 sed -i 's/^name: other$/name: p/' "$STUB_DIR/loopback.yml"
 eq "missing config recovery succeeds" "$rc" 0
 eq "recovery stops pinned project" "$(cat "$STUB_DIR/stop.args")" "compose -p p --profile * stop"
@@ -2725,7 +2732,25 @@ T28_SOURCE="$T28_CFG"
 t28_ok "another port, a loopback IPv6 address and another subnet are parameters: accepted"
 T28_SOURCE=""
 t28_mut 's["proxy"]["ports"][0]["host_ip"]="0.0.0.0"'
-ALLOW_LAN_PROXY=1 t28_ok "any host address is accepted when ALLOW_LAN_PROXY=1 (the LAN gate's own opt-in)"
+T28_SOURCE="$T28_CFG" ALLOW_LAN_PROXY=1 t28_ok "any host address from .env or the shell is accepted when ALLOW_LAN_PROXY=1 (the LAN gate's own opt-in)"
+ALLOW_LAN_PROXY=1 t28_no "[R32-S1] but not one that an override or an include adds" "services.proxy.ports differs from the shipped source"
+T28_SOURCE="$T28_CFG" t28_no "[R32-S1] and without the opt-in the same .env address is refused" "only a loopback address is allowed"
+r32_ports="services.proxy.ports differs from the shipped source: set CADDY_PORT and CADDY_HOST_IP in .env or the shell (a port set in an override or COMPOSE_FILE file is refused)"
+t28_mut 's["proxy"]["ports"][0]["published"]="18081"'
+t28_no "[R32-S1] a moved port is refused (8080 would be free for another account)" "$r32_ports"
+case "$T28_OUT" in *"add exactly that key"*) r="[advice that cannot work]" ;; *) r=no-advice ;; esac
+eq "[R32-N1] without the advice to edit trust-config.py" "$r" no-advice
+T28_SOURCE="$T28_CFG" t28_ok "[R32-S1] the same port set in .env or the shell is accepted"
+t28_mut 's["proxy"]["ports"][0]["published"]="4711"; s["proxy"]["ports"][0]["host_ip"]="127.5.6.7"'
+t28_no "[R32-S1] a number planted in the port and the loopback address is refused" "$r32_ports"
+t28_mut 's["proxy"]["ports"].append(dict(s["proxy"]["ports"][0], published="4712"))'
+t28_no "[R32-S1] an added port is refused" "$r32_ports"
+t28_mut 's["proxy"]["ports"]=[]'
+t28_no "[R32-S1] an emptied port list is refused" "$r32_ports"
+t28_mut 's["app"]["environment"]["OAUTH_ACCESS_TOKEN_TTL"]="3600"'
+t28_no "[R32-N1] a fixed value is not said to be settable in .env" "services.app.environment.OAUTH_ACCESS_TOKEN_TTL differs from the shipped source: no variable sets it, change it in docker-compose.yml"
+t28_mut 's["app"]["labels"]={"a":"b"}'
+t28_no "[R32-N1] a setting the list does not name still says how to allow it" "add exactly that key and value to deploy/trust-config.py"
 t28_mut 's["proxy"]["network_mode"]="host"; del s["proxy"]["networks"]'
 ALLOW_LAN_PROXY=1 t28_ok "network_mode: host is accepted when ALLOW_LAN_PROXY=1"
 t28_mut 's["proxy"]["network_mode"]="host"; del s["proxy"]["networks"]; del s["proxy"]["ports"]'
@@ -2839,6 +2864,8 @@ eq "gate escapes C0 and C1" "$T28_RC:$r" 1:safe
 r31_out="$(TRUST_PROBLEMS=$'bad\033\302\205 name\n' trust_refuse 2>&1)"
 case "$r31_out" in *$'\033'*|*$'\302\205'*) r=unsafe ;; *) r=safe ;; esac
 eq "walk escapes C0 and C1" "$r" safe
+r32_bytes() { printf 'a\tb\001\007\033[2J\r\177\302\200\302\237 \303\251\nc'; }
+eq "[R32-N3] printable and the copy the trust check has before anything is sourced filter alike" "$(r32_bytes | printable)" "$(r32_bytes | trust_printable)"
 (
   FAILS=0
   docker() { printf 'bad\033\302\205 error\n' >&2; return 1; }
@@ -2926,6 +2953,60 @@ for r31_path in "${r31_paths[@]}"; do
 done
 rm -rf "$r31_bin"
 unset -f kill
+echo "-- [R32-N2] a child that keeps starting others is frozen before the run is ended"
+bash -c 'bash -c "for ((i = 0; i < 1000; i++)); do sleep 4711.33 & sleep 0.01; done"; :' >/dev/null 2>&1 &
+r30_run=$!
+: >"$r30_log"
+trust_watchdog "$r30_run" 2 >"$r30_log" 2>&1 &
+r30_dog=$!
+wait "$r30_run" 2>/dev/null
+wait "$r30_dog" 2>/dev/null
+sleep 1
+eq "nothing it started survives" "$(pgrep -fc '^sleep 4711\.33$' || true)" 0
+pkill -KILL -f '^sleep 4711\.33$' 2>/dev/null || true
+echo "-- [R32-P2] a process the caller started before run.sh is not the watchdog's to end"
+r32_sh="$(mktemp)"
+cat >"$r32_sh" <<'SH'
+eval "$(sed -n '/^# ---- BEGIN TRUST/,/^# ---- END TRUST/p' "$1")"
+trust_follow_links() { sleep 30; }
+trust_find_offenders() { :; }
+trust_find_acls() { :; }
+TRUST_ENTRIES="" TRUST_TREES="" TRUST_ANC_ONLY=""
+RUN_WALK_SECS=1 trust_judge
+SH
+bash -c 'sleep 733.41 >/dev/null 2>&1 & exec bash "$1" "$2"' _ "$r32_sh" "$PWD/run.sh" >/dev/null 2>&1 &
+r30_run=$!
+wait "$r30_run" 2>/dev/null; r30_rc=$?
+eq "the run that overruns is ended" "$r30_rc" 143
+eq "the wrapper's process lives on" "$(pgrep -fc '^sleep 733\.41$' || true)" 1
+pkill -KILL -f '^sleep 733\.41$' 2>/dev/null || true
+rm -f "$r32_sh"
+echo "-- [R32-P3] the time limit holds when the reader of the output is gone"
+r32_out="$(python3 -I - "$PWD/run.sh" <<'PY'
+import os, signal, subprocess, sys
+r, w = os.pipe()
+os.close(r)
+p = subprocess.Popen(["bash", "-c", """
+eval "$(sed -n '/^# ---- BEGIN TRUST/,/^# ---- END TRUST/p' "$1")"
+trust_watchdog "$$" 2 &
+sleep 30
+""", "_", sys.argv[1]], stdout=subprocess.DEVNULL, stderr=w, start_new_session=True)
+try:
+    p.wait(timeout=15)
+    print("term" if p.returncode == -signal.SIGTERM else "rc %s" % p.returncode)
+except subprocess.TimeoutExpired:
+    print("hung")
+try:
+    os.killpg(p.pid, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+p.wait()
+PY
+)"
+eq "the run is still ended" "$r32_out" term
+echo "-- [R32-P5] recovery reads other users' environments without noise"
+r32_out="$(bash -c 'eval "$(sed -n "/^procs_with_token()/,/^}/p" "$1")"; procs_with_token x' _ "$PWD/run-supervisor.sh" 2>&1)"
+eq "no Permission denied lines (only a user who is not root can see any)" "$r32_out" ""
 rm -f "$r30_log"
 echo "== [R31-2] a waiting parent never observes a stopped run"
 r31_stopped="$(python3 -I - "$PWD/run.sh" <<'PY'
@@ -2982,15 +3063,14 @@ eq "the output of a timed-out run reaches its end while the run is not yet reape
 echo "== [R31-P3] the verdict follows the watchdog, not a clock"
 r31_out="$(bash -c '
 eval "$(sed -n "/^# ---- BEGIN TRUST/,/^# ---- END TRUST/p" "$1")"
-# A clock of whole seconds reads a walk that crossed a second boundary as one that took a second.
-trust_clock() { if [ -e "$2.seen" ]; then echo 100; else : >"$2.seen"; echo 0; fi; }
-trust_follow_links() { :; }
+# A clock read over this walk would say it took 100 seconds.
+trust_follow_links() { SECONDS=$((SECONDS + 100)); }
 trust_find_offenders() { :; }
 trust_find_acls() { :; }
 TRUST_ENTRIES="" TRUST_TREES="" TRUST_ANC_ONLY=""
 RUN_WALK_SECS=1 trust_judge
 printf "%s:%s" "$?" "$TRUST_PROBLEMS"
-' _ "$PWD/run.sh" "$(mktemp -u)" 2>&1)"
+' _ "$PWD/run.sh" 2>&1)"
 eq "a walk that ends before the watchdog fires is accepted with a limit of 1 second" "$r31_out" "0:"
 echo "== [R31-P3] ignored TERM and failed link enumeration refuse"
 watch_start
@@ -3010,6 +3090,9 @@ eq "ignored TERM check finishes promptly" "$([ "$(watch_secs)" -lt 5 ] && echo y
 r31_out="$( ( TRUST_ENTRIES="" TRUST_TREES=/tmp; trust_find_trees() { return 1; }; trust_follow_links; printf '%s' "$TRUST_PROBLEMS" ) )"
 case "$r31_out" in *"cannot read everything it must judge"*) r=refused ;; *) r="$r31_out" ;; esac
 eq "failed link enumeration records a problem" "$r" refused
+r31_out="$( ( TRUST_ENTRIES="" TRUST_TREES=/tmp; trust_find_trees() { echo "find: '/srv/x/y': Permission denied" >&2; return 1; }; trust_follow_links 2>/dev/null; printf '%s' "$TRUST_PROBLEMS" ) )"
+case "$r31_out" in *"/srv/x/y"*"cannot read everything it must judge"*) r=names ;; *) r="[$r31_out]" ;; esac
+eq "[R32-N4] and names the path that could not be read" "$r" names
 echo "== R30: deploy/test-fixtures/resolved-config.json is what compose resolves from docker-compose.yml today, and the gate accepts it"
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   (
@@ -3069,6 +3152,10 @@ YML
   r30_gate="$(real_gate)"
   case "$r30_gate" in *"OAUTH_ISSUER differs from the shipped source"*) r30_v=refused ;; *) r30_v="[$r30_gate]" ;; esac
   eq "included issuer change refuses" "$r30_v" refused
+  printf 'services: {proxy: {ports: !override ["127.0.0.1:18081:8080"]}}\n' >"$r30_d/outside/o.yml"
+  r30_gate="$(real_gate)"
+  case "$r30_gate" in *"services.proxy.ports differs from the shipped source: set CADDY_PORT"*) r30_v=refused ;; *) r30_v="[$r30_gate]" ;; esac
+  eq "[R32-S1] a COMPOSE_FILE file cannot move the published port" "$r30_v" refused
   unset COMPOSE_FILE
   cat >"$r30_d/repo/.env" <<'ENV'
 RESEND_FROM='Dollar $ ${X} "quoted" \ café'
@@ -3077,10 +3164,14 @@ PUBLIC_ORIGIN=https://one.example.test
 STACK_SUBNET=10.93.0.0/24
 STACK_GATEWAY=10.93.0.1
 STACK_PROXY_IP=10.93.0.254
+CADDY_PORT=18081
+CADDY_HOST_IP=::1
 ENV
   r30_gate="$(real_gate)"
   case "$r30_gate" in *refuse*|*fail*) r30_v="[$r30_gate]" ;; *ok) r30_v=accepted ;; *) r30_v="[$r30_gate]" ;; esac
   eq "documented .env values resolve identically" "$r30_v" accepted
+  r30_v="$(cd "$r30_d/repo" && docker compose config --format json | python3 -I -c 'import json, sys; p = json.load(sys.stdin)["services"]["proxy"]["ports"]; print(",".join("{} {}".format(e["host_ip"], e["published"]) for e in p))')"
+  eq "[R32-S1] CADDY_PORT and CADDY_HOST_IP in .env move the published port" "$r30_v" "::1 18081"
   rm -rf "$r30_d"
   exit "$FAILS"
   )
@@ -3403,6 +3494,83 @@ R27_SECS="$(cat run.sh run-supervisor.sh run-state.sh stack-config.sh edge-probe
 eq "no deadline in deploy/ reads \$SECONDS but mono_seconds (its fallback)" "$R27_SECS" 1
 rm -f "$R27_UP"
 unset R27_UP R27_WANT R27_SECS MONO_NOW MONO_BASE MONO_UPTIME_FILE
+
+echo "== [R32-P1] --stop while run.sh -d is still starting stops the containers, or says they run"
+r32_starting() { # [VAR=value ...]: run.sh -d whose `up` still waits, containers running
+  reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid"
+  run_sup STUB_MODE=loopback STUB_DETACHED_SECS=60 "$@" -- -d >"$STUB_DIR/sig.out" 2>&1 &
+  sig_pid=$!
+  wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1
+}
+r32_stop() { out="$(run_stub "$@" -- timeout 90 bash deploy/run.sh --stop 2>&1)"; rc=$?; }
+r32_says() { case "$out" in *"$1"*) r=says ;; *) r="[$out]" ;; esac; }
+r32_starting
+r32_stop; wait "$sig_pid" 2>/dev/null
+r32_says "[run] stopped (done " # the number is up's own: 130 from compose, 143 from the stand-in
+eq "a stop during a detached start-up exits 0 and says stopped" "$rc:$r" 0:says
+eq "and the containers are stopped" "$(state_of aaa111) $(state_of bbb222)" "exited exited"
+eq "with a compose stop of the project" "$(log_count '^STOPPED$')" 1
+r32_starting STUB_PROJECT_STOP_FAILS=1
+r32_stop; wait "$sig_pid" 2>/dev/null
+r32_says "docker compose -p p stop"
+eq "a stop whose compose stop fails exits 1 and names the command" "$rc:$r" 1:says
+r32_stop
+eq "and the next --stop still refuses" "$rc" 1
+: >"$STUB_DIR/live.txt"; r32_stop
+eq "until nothing runs" "$rc" 0
+r32_starting STUB_STOP_KEEPS=1
+r32_stop; wait "$sig_pid" 2>/dev/null
+r32_says "containers of project p still run"
+eq "containers still running after the stop: --stop exits 1 and says so" "$rc:$r" 1:says
+case "$out" in *"stopped (done"*) r="[said stopped]" ;; *) r=honest ;; esac
+eq "and does not say stopped" "$r" honest
+
+echo "== [R32-1] the owed stop names the project that was to be stopped"
+r32_killed() { # an attached run whose run.sh and supervisor are both killed, with no project record
+  reset_live; : >"$STUB_UP_LOG"; rm -f "$STUB_DIR/up.pid" "$STATE/stop-pending"
+  run_sup STUB_MODE=loopback STUB_UP_SECS=60 >"$STUB_DIR/sig.out" 2>&1 &
+  sig_pid=$!
+  wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1
+  kill -KILL "$sig_pid" "$(lock_sup_pid)"; wait "$sig_pid" 2>/dev/null
+  rm -f "$STATE/project"
+}
+r32_killed
+r32_stop STUB_MODE=loopback COMPOSE_PROJECT_NAME= STUB_PROJECT_STOP_FAILS=1
+eq "a recovery whose stop fails, without a record or the project name in the shell: exits 1" "$rc" 1
+eq "the marker holds the trusted config's name" "$(cat "$STATE/stop-pending" 2>/dev/null)" p
+reset_live
+r32_stop COMPOSE_PROJECT_NAME=
+r32_says "docker compose -p p stop"
+eq "so the next --stop refuses while that project runs" "$rc:$r" 1:says
+: >"$STUB_DIR/live.txt"; r32_stop COMPOSE_PROJECT_NAME=
+r32_killed
+chmod 644 "$STATE/config.yml"
+r32_stop STUB_MODE=loopback COMPOSE_PROJECT_NAME=
+r32_says "is a guess"
+eq "an untrusted config and no record: the recovery says the name is a guess" "$rc:$r" 1:says
+r32_stop COMPOSE_PROJECT_NAME=
+r32_says "names none"
+eq "and the next --stop refuses instead of judging a guessed project" "$rc:$r" 1:says
+rm -f "$STATE/stop-pending" "$STATE/config.yml"
+
+echo "== [R32-S2] compose's words reach the terminal without control characters"
+r32_clean() { case "$out" in *$'\033'* | *$'\302\233'*) r=unsafe ;; *"$1"*) r=safe ;; *) r="[$out]" ;; esac; }
+r32_killed
+r32_stop STUB_MODE=loopback STUB_STOP_SAYS=1
+r32_clean "stop says"
+eq "the stop output of a recovery" "$r" safe
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; : >"$STUB_UP_LOG"
+out="$(run_sup STUB_MODE=loopback STUB_STOP_SAYS=1 RUN_ORPHAN_GRACE=0 -- -d 2>&1)"
+r32_clean "stop says"
+eq "the stop output of the live exposure check" "$r" safe
+reset_live
+out="$(run_sup STUB_MODE=loopback STUB_UP_SAYS=1 2>&1)"
+r32_clean "[up] up says"
+eq "the last lines of up.log, C1 included" "$r" safe
+out="$(failure_note 1 $'a\033\302\233b')"
+r32_clean "exit status 1: a?"
+eq "docker's message in a failure note" "$r" safe
+reset_live
 
 echo "== R25: run.sh names an app checkout that cannot stage the keys [R25-4]"
 cp "$RUN_ROOT/liz-whiteboard/entrypoint.sh" "$RUN_ROOT/entry.bak"

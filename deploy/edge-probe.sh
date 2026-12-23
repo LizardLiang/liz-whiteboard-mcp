@@ -656,7 +656,7 @@ live_exposure_find() {
 # What a failed call says: the exit status always, Docker's own message when it
 # printed one.
 failure_note() { # <exit status> <message>
-  echo "exit status $1${2:+: $2}"
+  echo "exit status $1${2:+: $(printable <<<"$2")}"
 }
 
 # One round of neutralising: restart policy `no` first (so a daemon restart or a
@@ -758,7 +758,7 @@ live_exposure_gate() {
   # Its output is captured like every other call's: the Docker CLI exits on a write error.
   rc=0
   out="$(dk_stop "${stop[@]}" stop 2>&1)" || rc=$?
-  [ -z "$out" ] || printf '%s\n' "$out" >&2
+  [ -z "$out" ] || printable <<<"$out" >&2
   [ "$rc" -eq 0 ] || echo "[run] ERROR: \`docker ${stop[*]} stop\` failed ($(failure_note "$rc" "")): stop the project by hand" >&2
   echo "[run] Fix docker-compose.yml so nothing listens beyond 127.0.0.1 and run deploy/run.sh again, or set ALLOW_LAN_PROXY=1 for a throwaway stack." >&2
   return 1
