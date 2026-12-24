@@ -679,6 +679,8 @@ case "$*" in
       sleep 1
       awk -v svc="$STUB_UP_REMOVES" '$6 != svc' "$D/live.txt" >"$D/live.tmp" && mv "$D/live.tmp" "$D/live.txt"
     fi
+    # An `up` that returns 0 with the web container created and not started.
+    [ -z "$STUB_UP_UNSTARTED" ] || setfield aaa111 3 created
     # An attached `up` stays until it gets SIGTERM; a detached one returns at once, or
     # after STUB_DETACHED_SECS (`up -d --wait` waiting for a healthcheck).
     case " $* " in
@@ -695,6 +697,20 @@ case "$*" in
     ;;
   "ps -q --filter label=com.docker.compose.project=p")
     awk '$3 == "running" {print $1}' "$D/live.txt" ;;
+  # The containers started from this checkout; STUB_FOREIGN is one started from another directory.
+  "ps -q --filter label=com.docker.compose.project=p --filter label=com.docker.compose.project.working_dir=$(pwd -P)")
+    awk -v other="$STUB_FOREIGN" '$3 == "running" && $1 != other { print $1 }' "$D/live.txt" ;;
+  "ps --format {{.Names}} --filter label=com.docker.compose.project=p --filter label=com.docker.compose.project.working_dir=$(pwd -P)")
+    awk -v other="$STUB_FOREIGN" '$3 == "running" && $1 != other { sub(/^\//, "", $2); print $2 }' "$D/live.txt" ;;
+  # Created and never started; rm removes them.
+  "ps -a -q --filter label=com.docker.compose.project=p --filter label=com.docker.compose.oneoff=False --filter status=created")
+    awk '$3 == "created" { print $1 }' "$D/live.txt" ;;
+  "rm "*)
+    shift
+    for id in "$@"; do
+      echo "RM $id" >>"$STUB_UP_LOG"
+      awk -v id="$id" '$1 != id' "$D/live.txt" >"$D/live.tmp" && mv "$D/live.tmp" "$D/live.txt"
+    done ;;
   # What run.sh -d notes before `up`, and compares when the update is cancelled: the daemon's clock,
   # the project's containers with their start times (started.<id>), and the events (events.txt).
   "info -f {{.SystemTime}}")
@@ -965,7 +981,7 @@ check_refused "a paused container [R18-S1]" paused no p_default "|4944/8080/tcp"
 check_refused "an exited container with restart always [R18-S2]" exited always p_default "0.0.0.0|4944/8080/tcp"
 check_refused "an exited container with restart unless-stopped" exited unless-stopped p_default "0.0.0.0|4944/8080/tcp"
 check_refused "an exited container with restart on-failure" exited on-failure p_default "0.0.0.0|4944/8080/tcp"
-check_refused "a created container with restart always" created always p_default "0.0.0.0|4944/8080/tcp"
+STUB_UP_UNSTARTED=1 check_refused "a container up created and did not start, with restart always" running always p_default "0.0.0.0|4944/8080/tcp"
 check_refused "docker run -P" running unless-stopped p_default "publishall"
 set_live paused no p_default "|4944/8080/tcp"; run_with_mode loopback
 eq "a paused offender is unpaused before it is stopped" "$(grep -n -e '^UNPAUSE aaa111$' -e '^STOP aaa111$' "$STUB_UP_LOG" | cut -d: -f2 | tr '\n' ',')" "UNPAUSE aaa111,STOP aaa111,"
@@ -1481,9 +1497,10 @@ eq "the listener is stopped" "$(log_count '^STOP aaa111$')" 1
 eq "and the project is stopped" "$(log_count '^STOPPED$')" 1
 
 echo "-- run.sh --stop, a second run, a stale pid file"
+: >"$STUB_DIR/live.txt"
+out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
 reset_live
-out="$(cd "$RUN_DIR" && bash deploy/run.sh --stop 2>&1)"; rc=$?
-case "$out" in *"no supervisor is running"*) r=says-none ;; *) r="[$out]" ;; esac
+case "$out" in *"no supervisor is running"*"nothing of project p is running"*) r=says-none ;; *) r="[$out]" ;; esac
 eq "--stop with nothing running says so (exit $rc)" "$r$rc" says-none0
 : >"$STUB_UP_LOG"
 run_sup STUB_MODE=loopback STUB_UP_SECS=30 >"$STUB_DIR/sig.out" 2>&1 &
@@ -1689,7 +1706,7 @@ wait_for_sup; wait_for_file "$STUB_DIR/up.pid"; sleep 1
 sup_pid="$(lock_sup_pid)"; up_pid="$(cat "$STUB_DIR/up.pid")"
 kill -KILL "$sig_pid" "$sup_pid"; wait "$sig_pid" 2>/dev/null
 chmod 644 "$STATE/config.yml"
-out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+out="$(run_stub STUB_STOP_FAILS=1 -- bash deploy/run.sh --stop 2>&1)"; rc=$?
 case "$out" in *"not owned by you or root with mode 600"*"recovery refuses to judge or stop the project"*"docker compose -p p stop"*) r=refused ;; *) r="[$out]" ;; esac
 eq "--stop after the supervisor was killed, with a config.yml of mode 644: the recovery refuses and names the command with -p" "$r" refused
 eq "and exits non-zero (exit $rc)" "$([ "$rc" -ne 0 ] && echo nz)" nz
@@ -1700,7 +1717,7 @@ eq "the orphaned up is still ended" "$alive" gone
 eq "and compose stopped nothing" "$(log_count '^STOPPED$')" 0
 echo "-- [R31-5] an unsuccessful recovery remains pending"
 printf 'web p-web-1 running\n' >"$STUB_DIR/live.txt"
-out="$(run_stub -- bash deploy/run.sh --stop 2>&1)"; rc=$?
+out="$(run_stub STUB_STOP_FAILS=1 -- bash deploy/run.sh --stop 2>&1)"; rc=$?
 eq "second stop still refuses" "$rc" 1
 case "$out" in *"docker compose -p p stop"*) r=names ;; *) r="$out" ;; esac
 eq "second stop names the command" "$r" names
@@ -3544,15 +3561,18 @@ eq "a stop during a detached start-up exits 0 and says stopped" "$rc:$r" 0:says
 eq "and the containers are stopped" "$(state_of aaa111) $(state_of bbb222)" "exited exited"
 eq "with a compose stop of the project" "$(log_count '^STOPPED$')" 1
 r32_starting STUB_PROJECT_STOP_FAILS=1
-r32_stop; wait "$sig_pid" 2>/dev/null
+r32_stop STUB_STOP_FAILS=1; wait "$sig_pid" 2>/dev/null
 r32_says "docker compose -p p stop"
-eq "a stop whose compose stop fails exits 1 and names the command" "$rc:$r" 1:says
-r32_stop
-eq "and the next --stop still refuses" "$rc" 1
+eq "a stop whose compose stop and docker stop fail exits 1 and names the command" "$rc:$r" 1:says
+r32_stop STUB_STOP_FAILS=1
+eq "and the next --stop that cannot either does too" "$rc" 1
 : >"$STUB_DIR/live.txt"; r32_stop
 eq "until nothing runs" "$rc" 0
 r32_starting STUB_STOP_KEEPS=1
 r32_stop; wait "$sig_pid" 2>/dev/null
+eq "containers a compose stop leaves running are stopped by --stop" "$rc:$(state_of aaa111) $(state_of bbb222)" "0:exited exited"
+r32_starting STUB_STOP_KEEPS=1
+r32_stop STUB_STOP_FAILS=1; wait "$sig_pid" 2>/dev/null
 r32_says "containers of project p still run"
 eq "containers still running after the stop: --stop exits 1 and says so" "$rc:$r" 1:says
 case "$out" in *"stopped (done"*) r="[said stopped]" ;; *) r=honest ;; esac
@@ -3578,14 +3598,15 @@ r32_killed() { # an attached run whose run.sh and supervisor are both killed, wi
   rm -f "$STATE/project"
 }
 r32_killed
-r32_stop STUB_MODE=loopback COMPOSE_PROJECT_NAME= STUB_PROJECT_STOP_FAILS=1
+r32_stop STUB_MODE=loopback COMPOSE_PROJECT_NAME= STUB_PROJECT_STOP_FAILS=1 STUB_STOP_FAILS=1
 eq "a recovery whose stop fails, without a record or the project name in the shell: exits 1" "$rc" 1
 eq "the marker holds the trusted config's name" "$(cat "$STATE/stop-pending" 2>/dev/null)" p
 reset_live
-r32_stop COMPOSE_PROJECT_NAME=
+r32_stop COMPOSE_PROJECT_NAME= STUB_STOP_FAILS=1
 r32_says "docker compose -p p stop"
-eq "so the next --stop refuses while that project runs" "$rc:$r" 1:says
-: >"$STUB_DIR/live.txt"; r32_stop COMPOSE_PROJECT_NAME=
+eq "so the next --stop names it while it cannot be stopped" "$rc:$r" 1:says
+r32_stop COMPOSE_PROJECT_NAME=
+eq "and stops it, not the shell's project, when it can" "$rc:$(state_of aaa111) $(state_of bbb222)" "0:exited exited"
 r32_killed
 chmod 644 "$STATE/config.yml"
 r32_stop STUB_MODE=loopback COMPOSE_PROJECT_NAME=
@@ -3671,13 +3692,15 @@ r33_copy "$r33_all" '/^signal_up() {/a return 0'
 r33_detached
 eq "up -d returns 0 after a stop was asked for: run.sh does not" "$rc" 130
 eq "and the containers are stopped" "$(state_of aaa111) $(state_of bbb222)" "exited exited"
-# A supervisor that never learns of the stop: run.sh looks at the containers itself.
+# [R34-5] The update ends before the supervisor learns of the cancel: there is nothing left to
+# cancel, and run.sh says that the new version is up instead of an error.
 r33_copy "$r33_all" '/^stop_poll() {$/a return 0'
 r33_detached
-r32_says "containers of project p still run"
-eq "the supervisor never learns of the stop: run.sh exits 1 and says the containers run" "$rc:$r" 1:says
-case "$out" in *"[run] stopped ("*) r=says-stopped ;; *) r=silent ;; esac
-eq "and does not say stopped" "$r" silent
+r32_says "the update had already finished before it could be cancelled: the new version is up"
+eq "a cancel that comes after the update finished: exit 130, said" "$rc:$r" 130:says
+eq "and the new version runs" "$(state_of aaa111) $(state_of bbb222)" "running running"
+case "$out" in *"[run] stopped"*) r=says-stopped ;; *) r=silent ;; esac
+eq "and it does not say stopped" "$r" silent
 cp -p "$RUN_ROOT/sup.bak" "$RUN_DIR/deploy/run-supervisor.sh"
 # A signal that spoils what follow_supervisor returns: the status file decides.
 sed 's|return "$STATUS_RC"|return 0|' "$RUN_ROOT/state.bak" >"$RUN_DIR/deploy/run-state.sh"
@@ -3806,7 +3829,7 @@ reset_live; : >"$STUB_UP_LOG"
 run_sup STUB_MODE=loopback STUB_INFO_SLEEP=4 -- -d >"$STUB_DIR/sig.out" 2>&1 &
 sig_pid=$!
 wait_for_sup; sleep 1; r33u_cancel
-r32_says "cancelled before docker compose up started: no container was changed"
+r32_says "cancelled before docker compose up started: it changed no container"
 eq "a cancel before up: exit 130, said" "$rc:$r" 130:says
 eq "up never ran and nothing was stopped" "$(cat "$STUB_UP_LOG")" ""
 # What runs is kept only while it passes the exposure check: the update is done, the probe waits.
@@ -3824,19 +3847,131 @@ eq "up_detached knows the detached forms and no other" "$r" ""
 
 echo "== [R33-3 N1] recovery does not say stopped while a container runs, and names what to stop"
 r32_killed
-r32_stop STUB_MODE=loopback STUB_STOP_KEEPS=1
+r32_stop STUB_MODE=loopback STUB_STOP_KEEPS=1 STUB_STOP_FAILS=1
 r32_says "Stop them with: docker stop p-web-1 p-db-1"
 eq "a recovery whose stop leaves containers running: exit 1, naming them" "$rc:$r" 1:says
 case "$out" in *"the project is judged and stopped"*) r="[said stopped]" ;; *) r=honest ;; esac
 eq "and does not say stopped" "$r" honest
-r32_stop
+r32_stop STUB_STOP_FAILS=1
 r32_says "Stop them with: docker stop p-web-1 p-db-1"
-eq "the next --stop refuses too, with the same advice" "$rc:$r" 1:says
-: >"$STUB_DIR/live.txt"; r32_stop
-eq "until nothing runs" "$rc" 0
+eq "the next --stop that cannot stop them says so too, with the same advice" "$rc:$r" 1:says
+r32_stop
+eq "and the next that can does" "$rc:$(state_of aaa111) $(state_of bbb222)" "0:exited exited"
+eq "and nothing is owed any more" "$([ -e "$STATE/stop-pending" ] && echo owed || echo none)" none
+
+echo "== --stop always stops the site, whatever started it"
+r35_stopped() { # <name>
+  eq "$1: exit 0, the containers are stopped" "$rc:$(state_of aaa111) $(state_of bbb222)" "0:exited exited"
+  r32_says "[run] stopped: no container of project p runs"
+  eq "$1: and it says so" "$r" says
+}
 reset_live; r32_stop
-r32_says "containers of project p run, and --stop has no run to stop them: p-web-1 p-db-1."
-eq "--stop with no run, containers up: it says they run" "$rc:$r" 0:says
+r35_stopped "no run, containers up"
+reset_live; r33u_start; r33u_cancel; r32_stop
+r35_stopped "after a cancelled update that kept the site"
+reset_live; r32_stop RUN_STATE_DIR="$RUN_ROOT/no-such-state"
+r35_stopped "no state directory"
+eq "no state directory: and none is made" "$([ -e "$RUN_ROOT/no-such-state" ] && echo made || echo none)" none
+reset_live; r32_stop STUB_MUTATE='s["proxy"]["privileged"] = True'
+r35_stopped "a configuration that is refused"
+reset_live; r32_stop STUB_STOP_FAILS=1
+r32_says "still run, docker stop failed"
+eq "docker cannot stop them: exit 1, said" "$rc:$r" 1:says
+reset_live; r32_stop STUB_FOREIGN=bbb222
+r32_says "containers of project p still run that were not started from $RUN_DIR"
+eq "a container of the same project name from another directory is left alone and named: exit 1" "$rc:$r:$(state_of aaa111) $(state_of bbb222)" "1:says:exited running"
+mkdir -m 777 "$RUN_ROOT/open-state"; chmod 777 "$RUN_ROOT/open-state"
+reset_live; r32_stop RUN_STATE_DIR="$RUN_ROOT/open-state"
+eq "a refused state directory: the site is stopped, exit 1" "$rc:$(state_of aaa111) $(state_of bbb222)" "1:exited exited"
+rm -rf "$RUN_ROOT/open-state"
+
+echo "== [R34-1] containers an ended up created and never started"
+r35_created() { reset_live; printf 'ccc333 /p-web-2 created unless-stopped p_default web net:p_default\n' >>"$STUB_DIR/live.txt"; }
+r35_created; : >"$STUB_UP_LOG"
+run_with_mode loopback
+eq "they are removed before up, and nothing else is" "$rc:$(grep -E '^(RM|UP-RAN)' "$STUB_UP_LOG" | cut -d' ' -f1,2 | tr '\n' ' ')" "0:RM ccc333 UP-RAN compose "
+r35_created; r33u_start; printf 'ddd444 /p-db-2 created unless-stopped p_default db net:p_default\n' >>"$STUB_DIR/live.txt"; r33u_cancel
+eq "a cancel that stops the project removes the half-made container" "$(log_count '^STOPPED$'):$(state_of ddd444)" "1:"
+reset_live; : >"$STUB_UP_LOG"
+out="$(run_sup STUB_MODE=loopback STUB_UP_UNSTARTED=1 -- -d 2>&1)"; rc=$?
+r32_says "was never started"
+eq "an up that returns 0 with a container not started: exit 1, said" "$rc:$r" 1:says
+reset_live
+
+echo "== [R34-3 R34-5] what a cancel says is what docker says"
+r35_early() { # [VAR=value ...]: a cancel before up
+  : >"$STUB_UP_LOG"
+  run_sup STUB_MODE=loopback STUB_INFO_SLEEP=4 "$@" -- -d >"$STUB_DIR/sig.out" 2>&1 &
+  sig_pid=$!
+  wait_for_sup; sleep 1; r33u_cancel
+}
+reset_live; r35_early; r32_says "it changed no container, and what was running still runs"
+eq "a cancel before up, site up" "$rc:$r" 130:says
+: >"$STUB_DIR/live.txt"; r35_early; r32_says "it changed no container, and nothing of project p is running"
+eq "a cancel before up, nothing running" "$rc:$r" 130:says
+set_live running unless-stopped p_default "0.0.0.0|4944/8080/tcp"; r35_early
+eq "[N1] a cancel before up still stops a site open beyond loopback" "$rc:$(log_count '^STOP aaa111$')" 1:1
+reset_live
+
+echo "== [R34-2] a changed Caddyfile changes a setting of the proxy, so compose replaces it"
+r35_sum() { # the checksum run.sh hands to compose
+  sed 's|^case "\$\*" in$|echo "${CADDYFILE_SUM-unset} ${CADDY_HOST_IP2-unset}" >>"$STUB_DIR/sums"; &|' "$STUB_DIR/docker" >"$STUB_DIR/docker.new"
+  cp -p "$STUB_DIR/docker" "$STUB_DIR/docker.bak"; cat "$STUB_DIR/docker.new" >"$STUB_DIR/docker"; rm -f "$STUB_DIR/sums"
+  ( run_stub STUB_MODE=loopback "$@" -- bash deploy/run.sh --stop ) >/dev/null 2>&1
+  cat "$STUB_DIR/docker.bak" >"$STUB_DIR/docker"
+  sort -u "$STUB_DIR/sums"
+}
+printf 'one\n' >"$RUN_DIR/deploy/Caddyfile"
+r35_got="$(r35_sum CADDY_HOST_IP=127.0.0.1)"
+eq "the checksum of the file is exported" "${r35_got%% *}" "$(openssl dgst -sha256 "$RUN_DIR/deploy/Caddyfile" | sed 's/^.*[ =]//')"
+printf 'two\n' >"$RUN_DIR/deploy/Caddyfile"
+r35_new="$(r35_sum CADDY_HOST_IP=127.0.0.1)"
+eq "and another text gives another one" "$([ "$r35_new" != "$r35_got" ] && echo differs)" differs
+: >"$RUN_DIR/deploy/Caddyfile"
+
+echo "== [R34-S1] Caddy is on both loopback addresses, and a port someone else holds is refused"
+r35_want=unset; ! grep -q '^00000000000000000000000000000001 ' /proc/net/if_inet6 2>/dev/null || r35_want=::1
+eq "::1 is added by default, where the host has it" "$(r35_sum | cut -d' ' -f2)" "$r35_want"
+eq "not with a CADDY_HOST_IP in the shell" "$(r35_sum CADDY_HOST_IP=127.0.0.1 | cut -d' ' -f2)" unset
+cp -p "$RUN_DIR/.env" "$RUN_ROOT/env.bak"; printf 'CADDY_HOST_IP=127.0.0.1\n' >>"$RUN_DIR/.env"
+eq "nor with one in .env" "$(r35_sum | cut -d' ' -f2)" unset
+cp -p "$RUN_ROOT/env.bak" "$RUN_DIR/.env"
+if command -v python3 >/dev/null 2>&1; then
+  python3 -I -c 'import socket, time
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(5)
+print(s.getsockname()[1], flush=True); time.sleep(120)' >"$STUB_DIR/held" &
+  r35_holder=$!
+  for ((i = 0; i < 50; i++)); do [ -s "$STUB_DIR/held" ] && break; sleep 0.1; done
+  r35_port="$(cat "$STUB_DIR/held")"
+  cp "$STUB_DIR/loopback.yml" "$STUB_DIR/loopback.bak"
+  sed -i "s/published: \"8080\"/published: \"$r35_port\"/" "$STUB_DIR/loopback.yml"
+  reset_live; run_with_mode loopback
+  r32_says "another program already listens on 127.0.0.1:$r35_port"
+  eq "a port another program holds: exit 1, said, before up" "$rc:$r:$(cat "$STUB_UP_LOG")" "1:says:"
+  r35_gate() { ( dk() { echo "$R35_PORTS"; }; CADDY_PUBLISHED_PAIRS="127.0.0.1 $r35_port" port_taken_gate p >/dev/null 2>&1; echo $? ); }
+  eq "the running Caddy of this project is not another program" "$(R35_PORTS="127.0.0.1:$r35_port->8080/tcp" r35_gate)" 0
+  eq "one published on the other address only does not count" "$(R35_PORTS="[::1]:$r35_port->8080/tcp" r35_gate)" 1
+  cp "$STUB_DIR/loopback.bak" "$STUB_DIR/loopback.yml"
+  kill "$r35_holder" 2>/dev/null; wait "$r35_holder" 2>/dev/null
+else
+  echo "SKIP  a port another program holds (no python3)"
+fi
+
+echo "== a client secret both servers would refuse is refused before anything changes"
+cp "$STUB_DIR/loopback.yml" "$STUB_DIR/loopback.bak"
+r35_secret() { # <secret>
+  awk -v s="$1" '{ print } /^      REQUIRE_NOEXEC_ATTACHMENTS/ { print "      MCP_CLIENT_SECRET: " s }' "$STUB_DIR/loopback.bak" >"$STUB_DIR/loopback.yml"
+  reset_live; run_with_mode loopback
+}
+r35_secret 0123456789abcdefghijklmnopqrstu
+r32_says "MCP_CLIENT_SECRET is shorter than 32 characters"
+eq "31 characters: exit 1, said, before up" "$rc:$r:$(cat "$STUB_UP_LOG")" "1:says:"
+case "$out" in *0123456789abcdefghij*) r=printed ;; *) r=not-printed ;; esac
+eq "and the secret is not printed" "$r" not-printed
+r35_secret 0123456789abcdefghijklmnopqrstuv
+eq "32 characters pass" "$rc" 0
+cp "$STUB_DIR/loopback.bak" "$STUB_DIR/loopback.yml"
+reset_live
 
 echo "== [R33 N3] what compose says while it stops a cancelled or stopped run has no control characters"
 r32_starting STUB_STOP_SAYS=1
@@ -3859,6 +3994,13 @@ for r33_at in "http://[::1]:8080|127.0.0.1 8080" "http://127.0.0.1:8080|::1 8080
   case "$(r33p "$o" "$(probe_skip_reason "$o")" "${r33_at#*|}")" in *"at port 8080, but Caddy is published on "*" only."*) r=warns ;; *) r=silent ;; esac
   eq "$o with Caddy on ${r33_at#*|}, another address, warns" "$r" warns
 done
+# [R34-S2] A name is asked at 127.0.0.1 too: Caddy on another address only does not cover it.
+for r33_at in "127.5.6.7 8080" "::1 8080"; do
+  case "$(r33p http://localhost:8080 "$(probe_skip_reason http://localhost:8080)" "$r33_at")" in *"Caddy is published on "*" only."*) r=warns ;; *) r=silent ;; esac
+  eq "localhost with Caddy on $r33_at only warns" "$r" warns
+done
+eq "localhost with Caddy on both loopback addresses does not" "$(r33p http://localhost:8080 "$(probe_skip_reason http://localhost:8080)" "::1 8080
+127.0.0.1 8080")" ""
 eq "an address Caddy covers with every interface does not warn" "$(r33p http://127.0.0.1:8080 "$(probe_skip_reason http://127.0.0.1:8080)" "0.0.0.0 8080")$(r33p "http://[::1]:8080" "$(probe_skip_reason "http://[::1]:8080")" "* 8080")" ""
 case "$(r33p https://localhost "$(probe_skip_reason https://localhost)" "127.0.0.1 8080")" in *"at port 443"*) r=warns ;; *) r=silent ;; esac
 eq "https with no port is port 443" "$r" warns

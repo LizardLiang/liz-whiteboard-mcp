@@ -335,6 +335,25 @@ lan_publish_gate() {
   return 1
 }
 
+# Returns 1 (with the reason) when another program already answers on a loopback address and port
+# Caddy is to be published on. Docker refuses that on Linux, after it stopped the old containers;
+# Docker Desktop starts anyway, and the other program keeps receiving the sign-ins.
+port_taken_gate() { # <project>
+  local host port address ours
+  ours="$(dk ps --filter "label=com.docker.compose.project=$1" --format '{{.Ports}}' 2>/dev/null)" || return 0
+  while read -r host port; do
+    [ -n "$host" ] || continue
+    address="$(edge_published_address "$host")" || continue
+    [[ "$(edge_address_is_here "$address")" == *loopback* ]] || continue
+    host="${host//[\"\'\[\]]/}"
+    [[ "$ours" != *"$(edge_bracket_host "$host"):$port->"* ]] || continue
+    # shellcheck disable=SC2016
+    bounded 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null || continue
+    echo "[run] ERROR: another program already listens on $(edge_bracket_host "$host"):$port, where Caddy is to be published, and would receive sign-ins meant for this stack. Stop it, or set another port (CADDY_PORT in .env; README, \"Published port\"). Nothing was changed" >&2
+    return 1
+  done <<<"$(caddy_published_pairs)"
+}
+
 # "service network_mode: <mode> (why)" for every service on the host network or
 # sharing a container that is not a service of this config (`container:<name>`
 # is never one). Nothing when none.
@@ -856,7 +875,7 @@ probe_skip_reason() { # <public origin>
 # Words for a public origin that names this machine where Caddy is not published, or nothing. A
 # warning, not a refusal: an SSH tunnel or a proxy of yours may forward to it. Without one the
 # place is free, and another account on this host can listen there. An origin written as an address
-# is compared by address and port; one written as a name (localhost) by port only.
+# is compared by address and port; one written as a name (localhost) needs Caddy on 127.0.0.1.
 loopback_port_problem() { # <public origin> <its probe_skip_reason>
   local origin="${1%/}" port name address="" host published bound ports="" where=""
   case "$2" in *"names this machine"* | *"loopback address"* | *"unspecified address"*) ;; *) return 0 ;; esac
@@ -874,8 +893,11 @@ loopback_port_problem() { # <public origin> <its probe_skip_reason>
     ports="${ports:+$ports, }$published"
     where="${where:+$where, }$(edge_bracket_host "$host"):$published"
     [ "$published" = "$port" ] || continue
-    [ -n "$address" ] && [ "$host" != "*" ] || return 0
+    [ "$host" != "*" ] || return 0
     bound="$(edge_published_address "$host")" || continue
+    if [ -z "$address" ]; then
+      case "$bound" in 127.0.0.1 | 0.0.0.0) return 0 ;; *) continue ;; esac
+    fi
     case "$bound" in
       "$address") return 0 ;;
       0.0.0.0) [[ "$address" == *:* ]] || return 0 ;;

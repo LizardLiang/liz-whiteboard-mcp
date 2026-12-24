@@ -12,7 +12,7 @@
 #
 # To extend it (an extra service, a mount, a label): add the key and its exact
 # value to the table named below, and nothing wider. The proxy's ports are not extended here: the
-# whole list must equal the shipped file's (CADDY_PORT and CADDY_HOST_IP change it).
+# whole list must equal the shipped file's (CADDY_PORT, CADDY_HOST_IP and CADDY_HOST_IP2 change it).
 # A changed docker-compose.yml needs
 # the same edit; deploy/test-run-helpers.sh resolves the shipped file and runs it
 # through this gate when Docker is available.
@@ -159,6 +159,7 @@ HEALTH = {
 URL = re.compile(r"^https?://[A-Za-z0-9._\-\[\]:]+(/[A-Za-z0-9._~/\-]*)?$")
 KID = re.compile(r"^[A-Za-z0-9_.-]{0,128}$")
 TOKEN = re.compile(r"^[A-Za-z0-9_.\-]{0,32}$")
+SUM = re.compile(r"^([0-9a-f]{64})?$")
 DIGITS = re.compile(r"^[0-9]{1,10}$")
 ADDRS = re.compile(r"^[0-9A-Fa-f:./, ]*$")
 TEXT = re.compile(r"^[^\x00-\x1f\x7f]{0,512}$")
@@ -188,7 +189,7 @@ ENV = {
         "MCP_CLIENT_SECRET": SECRET, "MCP_LISTEN_ADDR": "0.0.0.0:3011", "MCP_RESOURCE_URI": ("origin", "/mcp"),
         "OAUTH_ISSUER": URL, "OAUTH_JWKS_URL": "http://app:3000/.well-known/jwks.json",
     },
-    "proxy": {"CADDY_LOG_LEVEL": TOKEN, "EDGE_TRUSTED_PROXY": ADDRS, "STACK_SUBNET": ADDRS},
+    "proxy": {"CADDYFILE_SUM": SUM, "CADDY_LOG_LEVEL": TOKEN, "EDGE_TRUSTED_PROXY": ADDRS, "STACK_SUBNET": ADDRS},
     "renderer": {},
 }
 SERVICES = {

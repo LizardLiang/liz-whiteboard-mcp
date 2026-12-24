@@ -954,6 +954,25 @@ if [[ "${1:-}" != "--stop" ]] && case "$buildkit_value" in 0 | f | false) true ;
 fi
 
 export ATTACHMENTS_HOST_DIR="${ATTACHMENTS_HOST_DIR:-$PWD/deploy/attachments}"
+# Compose replaces the proxy when a setting changes, not when the text of the mounted Caddyfile does:
+# its checksum is a setting, so an update brings a changed Caddyfile into use.
+CADDYFILE_SUM="$(openssl dgst -sha256 <deploy/Caddyfile 2>/dev/null | sed 's/^.*[ =]//')" || CADDYFILE_SUM=""
+[[ "$CADDYFILE_SUM" =~ ^[0-9a-f]{64}$ ]] || CADDYFILE_SUM=""
+export CADDYFILE_SUM
+# `localhost` is two addresses, and browsers try ::1 first: Caddy takes both, so that no other account
+# on this host can listen on the second one. Only where the host has it, and only by default: a
+# CADDY_HOST_IP or CADDY_HOST_IP2 of yours stands.
+host_has_ipv6_loopback() {
+  if [[ -r /proc/net/if_inet6 ]]; then
+    grep -q '^00000000000000000000000000000001 ' /proc/net/if_inet6
+  else
+    [[ "$(uname -s)" == Darwin ]] && ifconfig lo0 2>/dev/null | grep -q 'inet6 ::1 '
+  fi
+}
+if [[ -z "${CADDY_HOST_IP:-}${CADDY_HOST_IP2:-}" ]] &&
+  ! grep -qE '^[[:space:]]*(export[[:space:]]+)?CADDY_HOST_IP2?[[:space:]]*=' .env 2>/dev/null && host_has_ipv6_loopback; then
+  export CADDY_HOST_IP2=::1
+fi
 # A stop resolves the config without provisioning secrets, using a stand-in
 # MCP_CLIENT_SECRET when the shell and .env have none.
 resolve_stack_config() {
@@ -968,7 +987,12 @@ if [[ "${1:-}" == "--stop" && "$#" -eq 1 ]]; then
     TRUST_JSON=""
     echo "[run] WARNING: the compose config cannot be read: judged the checkout and the compose files by name, not what compose would build" >&2
   fi
-  trust_phase2 "$TRUST_JSON" || exit 1
+  # Stopping never needs a configuration that passes: without one, docker's labels say what to stop.
+  STOP_CONFIG_REFUSED=0
+  if ! trust_phase2 "$TRUST_JSON"; then
+    STOP_CONFIG_REFUSED=1
+    echo "[run] the configuration above is refused, so the stop does not use it" >&2
+  fi
 fi
 
 # The supervisor's log, status and lock (README, "The supervisor").
@@ -977,9 +1001,14 @@ if [[ "${1:-}" == "--stop" && "$#" -eq 1 ]]; then
   set +e
   if [[ ! -e "$STATE_ARG" && ! -L "$STATE_ARG" ]]; then
     echo "[run] no supervisor is running (no state in $STATE_ARG)"
-    exit 0
+    stop_containers "$(stack_project)"
+    exit $?
   fi
-  prepare_state_dir "$STATE_ARG" "$REPO_DIR" 0 || exit 1
+  if ! prepare_state_dir "$STATE_ARG" "$REPO_DIR" 0; then
+    STATE_DIR=""
+    stop_containers "$(stack_project)"
+    exit 1
+  fi
   knob STOP_WAIT RUN_STOP_WAIT 300 1 3600 warn
   stop_run "$STOP_WAIT"
   exit $?
@@ -1028,7 +1057,7 @@ trap cleanup_run EXIT
 RUN_DETACHED=0
 ! up_detached "$@" || RUN_DETACHED=1
 cancelled_early() {
-  echo "[run] update cancelled before anything was started: no container was changed, and what was running still runs" >&2
+  echo "[run] update cancelled before anything was started: it changed no container, and $(what_runs "${PROJECT:-$(stack_project)}")" >&2
   exit 130
 }
 [[ "$RUN_DETACHED" -eq 0 ]] || trap cancelled_early INT HUP
@@ -1184,6 +1213,13 @@ trust_phase2 "$TRUST_JSON" || exit 1
 # Read the values the way compose resolved them (STACK_CONFIG above; see parse_stack_config).
 require_key_staging "$STACK_CONFIG" || exit 1
 parse_stack_config "$STACK_CONFIG"
+# Both servers refuse a shorter one at start: said here, while the running version is still up.
+SECRET_LENGTH="$(config_env_value app MCP_CLIENT_SECRET "$STACK_CONFIG" | tr -d '\n' | wc -c | tr -d ' ')"
+if [[ "$SECRET_LENGTH" -gt 0 && "$SECRET_LENGTH" -lt 32 ]]; then
+  echo "[run] ERROR: MCP_CLIENT_SECRET is shorter than 32 characters, and the app and the MCP server refuse to start with it. Put a new one in .env (MCP_CLIENT_SECRET=<the output of: openssl rand -hex 32>), then run deploy/run.sh again. Nothing was changed" >&2
+  exit 1
+fi
+unset SECRET_LENGTH
 PROXY_PROBLEM="$(proxy_address_problem "$WANT_SUBNET" "$WANT_GATEWAY" "$WANT_APP_TRUSTED" "$WANT_PROXY_IP")"
 case "$PROXY_PROBLEM" in
   "ERROR "*) echo "[run] ERROR: ${PROXY_PROBLEM#ERROR }" >&2; exit 1 ;;
@@ -1192,6 +1228,7 @@ esac
 # Caddy published beyond loopback lets a LAN client choose its own rate-limit
 # key (X-Forwarded-For): refuse unless ALLOW_LAN_PROXY=1.
 lan_publish_gate || exit 1
+port_taken_gate "${PROJECT:-$(stack_project)}" || exit 1
 RECREATE=0
 NET_ID=""
 if [[ -n "$PROJECT" ]]; then
@@ -1314,6 +1351,10 @@ fi
 # reached it, so the containers are looked at here.
 if [[ "$rc" -eq 0 && "$STOP_WANTED" -eq 1 ]]; then
   rc=130
-  stop_report || rc=1
+  if [[ "$RUN_DETACHED" -eq 1 ]]; then
+    echo "[run] the update had already finished before it could be cancelled: the new version is up. To stop it: bash deploy/run.sh --stop"
+  else
+    stop_report || rc=1
+  fi
 fi
 exit "$rc"

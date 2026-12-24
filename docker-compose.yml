@@ -159,6 +159,9 @@ services:
     # also changes PUBLIC_ORIGIN and the edge nginx (README, "Published port").
     ports:
       - "${CADDY_HOST_IP:-127.0.0.1}:${CADDY_PORT:-8080}:8080"
+      # The other loopback address, ::1, set by deploy/run.sh where the host has it. Unset, this
+      # line equals the one above, and compose keeps one of them.
+      - "${CADDY_HOST_IP2:-${CADDY_HOST_IP:-127.0.0.1}}:${CADDY_PORT:-8080}:8080"
     # A fixed address, the one the app trusts (TRUSTED_PROXY_IPS on the app).
     # The last usable address of the default subnet: Docker hands out the other
     # containers' addresses from the bottom, so none of them can take it first.
@@ -175,6 +178,8 @@ services:
       # INFO by default. DEBUG makes `docker compose logs proxy` show the
       # remote_ip Caddy observes (README, "Edge nginx").
       CADDY_LOG_LEVEL: ${CADDY_LOG_LEVEL:-INFO}
+      # Set by deploy/run.sh: a changed Caddyfile replaces the proxy, which does not watch the file.
+      CADDYFILE_SUM: ${CADDYFILE_SUM:-}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
     depends_on:

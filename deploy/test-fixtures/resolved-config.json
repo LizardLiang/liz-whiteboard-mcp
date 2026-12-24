@@ -165,6 +165,7 @@
       },
       "entrypoint": null,
       "environment": {
+        "CADDYFILE_SUM": "",
         "CADDY_LOG_LEVEL": "INFO",
         "EDGE_TRUSTED_PROXY": "10.89.0.1/32",
         "STACK_SUBNET": "10.89.0.0/24"

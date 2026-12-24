@@ -929,7 +929,8 @@ lock_unknown_help() {
 
 # run.sh --stop: asks the supervisor that holds the lock to stop (it ends `up`,
 # runs the final check, and compose stops the stack); starts a recovery when its
-# supervisor died mid-run. Signals only a verified holder.
+# supervisor died mid-run; with no run, stops the containers (stop_leftovers).
+# Signals only a verified holder.
 stop_run() { # <seconds to wait>
   local i token rc
   lock_inspect
@@ -977,44 +978,104 @@ stop_run() { # <seconds to wait>
     esac
     return 1
   fi
-  if [ "$LOCK_RESULT" = recover ]; then
-    rc=0
-    recover_run "$token" || rc=$?
-    lock_release "$LAUNCH_TOKEN"
-    return "$rc"
-  fi
   rc=0
-  stop_pending_check || rc=$?
-  lock_release "$token"
-  [ "$rc" -eq 0 ] || return "$rc"
-  status_read
-  echo "[run] no supervisor is running (state in $STATE_DIR${STATUS_WORD:+; last status: $STATUS_WORD $STATUS_RC})"
-  # A stack left up by `up -d` or a cancelled update has no run to stop: say that it runs.
-  local project="" running call=docker
-  { IFS= read -r project <"$STATE_DIR/project"; } 2>/dev/null
-  [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || project="${COMPOSE_PROJECT_NAME:-$STACK_DEFAULT_PROJECT}"
-  ! declare -F dk >/dev/null || call=dk
-  if running="$("$call" ps -q --filter "label=com.docker.compose.project=$project" 2>/dev/null)" && [ -n "$running" ]; then
-    echo "[run] containers of project $project run, and --stop has no run to stop them: $(leftover_advice "$project")"
+  if [ "$LOCK_RESULT" = recover ]; then
+    if [ "${STOP_CONFIG_REFUSED:-0}" -eq 1 ]; then
+      # A recovery runs docker compose with the config; the containers are stopped without it.
+      echo "[run] ERROR: the last run ended without a result, and its recovery needs a configuration that passes: only its containers are stopped now. Fix what is listed above, then run --stop again" >&2
+      rc=1
+    else
+      recover_run "$token" || rc=$?
+      token="$LAUNCH_TOKEN"
+      [ "$rc" -ne 0 ] || { lock_release "$token"; return 0; }
+    fi
+  else
+    status_read
+    echo "[run] no supervisor is running (state in $STATE_DIR${STATUS_WORD:+; last status: $STATUS_WORD $STATUS_RC})"
   fi
-  return 0
+  # Whatever started them (`up -d`, a cancelled update, a run that died): the containers are stopped.
+  if stop_leftovers; then
+    [ "${STOP_CONFIG_REFUSED:-0}" -eq 1 ] || rc=0
+  else
+    rc=1
+  fi
+  lock_release "$token"
+  return "$rc"
 }
 
-# What --stop says once the supervisor is done: "stopped" only when the project the run recorded has
-# no running container.
-stop_report() {
-  local project="" running call=docker
-  stop_pending_check || return 1
-  { IFS= read -r project <"$STATE_DIR/project"; } 2>/dev/null
+# docker, with the time limit of edge-probe.sh when it is loaded.
+state_docker() { # <docker arguments>
+  if declare -F dk >/dev/null; then dk "$@"; else docker "$@"; fi
+}
+
+# The project of this checkout: the one the last run recorded, else COMPOSE_PROJECT_NAME, else the default.
+stack_project() {
+  local project=""
+  [ -z "${STATE_DIR:-}" ] || { IFS= read -r project <"$STATE_DIR/project"; } 2>/dev/null
   [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || project="${COMPOSE_PROJECT_NAME:-$STACK_DEFAULT_PROJECT}"
-  ! declare -F dk >/dev/null || call=dk
-  if ! running="$("$call" ps -q --filter "label=com.docker.compose.project=$project")"; then
-    echo "[run] ERROR: the supervisor ended (done $STATUS_RC), but docker cannot say whether project $project still runs: docker compose -p $project stop" >&2
+  echo "$project"
+}
+
+# What runs now, for a message: asked, never assumed.
+what_runs() { # <project>
+  local running
+  if ! running="$(state_docker ps -q --filter "label=com.docker.compose.project=$1" 2>/dev/null)"; then
+    echo "docker does not say what runs now (docker compose -p $1 ps)"
+  elif [ -n "$running" ]; then
+    echo "what was running still runs"
+  else
+    echo "nothing of project $1 is running"
+  fi
+}
+
+# Stops every running container of <project> that was started from this checkout, `docker compose
+# run` ones included, by docker's labels: no compose file, .env or saved config is read. Containers
+# of the same project name from another directory are named and left alone. 0 only when none runs.
+stop_containers() { # <project>
+  local own left rc=0 stop=state_docker
+  local -a mine=(--filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.project.working_dir=$REPO_DIR")
+  if ! own="$(state_docker ps -q "${mine[@]}")"; then
+    echo "[run] ERROR: docker cannot say whether project $1 runs: docker compose -p $1 stop" >&2
     return 1
   fi
-  if [ -n "$running" ]; then
-    echo "[run] ERROR: the supervisor ended (done $STATUS_RC), but containers of project $project still run (docker compose -p $project stop): $(leftover_advice "$project")" >&2
+  if [ -n "$own" ]; then
+    echo "[run] stopping the containers of project $1: $(state_docker ps --format '{{.Names}}' "${mine[@]}" 2>/dev/null | LC_ALL=C grep -xE '[A-Za-z0-9][A-Za-z0-9_.-]*' | tr '\n' ' ')"
+    ! declare -F dk_stop >/dev/null || stop=dk_stop
+    # shellcheck disable=SC2086
+    "$stop" stop $own >/dev/null || rc=$?
+  fi
+  if ! left="$(state_docker ps -q --filter "label=com.docker.compose.project=$1")"; then
+    echo "[run] ERROR: docker cannot say whether project $1 still runs: docker compose -p $1 stop" >&2
     return 1
+  fi
+  if [ -n "$left" ]; then
+    echo "[run] ERROR: containers of project $1 still run$([ "$rc" -eq 0 ] && echo " that were not started from $REPO_DIR" || echo ", docker stop failed"): $(leftover_advice "$1")" >&2
+    return 1
+  fi
+  if [ -n "$own" ]; then echo "[run] stopped: no container of project $1 runs (containers and volumes are kept)"; else echo "[run] nothing of project $1 is running"; fi
+}
+
+# Stops the project an earlier stop still owes (stop-pending), else this checkout's.
+stop_leftovers() {
+  local project="" marker="$STATE_DIR/stop-pending"
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
+    [ ! -f "$marker" ] || [ -L "$marker" ] || { IFS= read -r project <"$marker"; } 2>/dev/null
+    # A marker that names no project: stop_pending_check refuses and says what to do.
+    [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { stop_pending_check; return $?; }
+  else
+    project="$(stack_project)"
+  fi
+  stop_containers "$project" && stop_pending_check
+}
+
+# What --stop, and a run.sh told to stop, says once the supervisor is done: "stopped" only when
+# nothing of the project runs. What the supervisor left running is stopped here.
+stop_report() {
+  local running project
+  project="$(stack_project)"
+  if [ -e "$STATE_DIR/stop-pending" ] || [ -L "$STATE_DIR/stop-pending" ] ||
+    ! running="$(state_docker ps -q --filter "label=com.docker.compose.project=$project")" || [ -n "$running" ]; then
+    stop_leftovers || return 1
   fi
   echo "[run] stopped (done $STATUS_RC)"
 }

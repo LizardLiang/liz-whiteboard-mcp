@@ -218,10 +218,22 @@ stop_project() {
   echo "[run] stop requested: stopping the project's containers"
   out="$(dk_stop compose "${COMPOSE_FILE_ARGS[@]}" -p "$PROJECT" --profile "*" stop 2>&1)" || rc=$?
   [ -z "$out" ] || printable <<<"$out"
-  [ "$rc" -ne 0 ] || return 0
+  [ "$rc" -ne 0 ] || { drop_unstarted; return 0; }
   echo "[run] ERROR: the project $PROJECT was not stopped ($(failure_note "$rc" "")): docker compose -p $PROJECT stop" >&2
   owe_stop "$PROJECT"
   return 1
+}
+
+# Containers compose created and never started: an `up` that ends while it replaces a container leaves
+# the new one like that, and the next `up` then fails on it, or returns 0 without starting it.
+unstarted() {
+  dk ps -a -q --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.oneoff=False" --filter status=created
+}
+drop_unstarted() {
+  local ids
+  ids="$(unstarted)" && [[ -n "$ids" ]] || return 0
+  # shellcheck disable=SC2086
+  dk rm $ids >/dev/null || echo "[run] WARNING: containers of project $PROJECT that never started could not be removed: docker compose -p $PROJECT down, then run deploy/run.sh again"
 }
 
 # The project's containers (not `compose run` ones, which `up` never makes) as "<id> <state>
@@ -546,7 +558,7 @@ end_before_up() {
     # What was running is kept only as far as it still passes the exposure check.
     LIVE_ORPHAN_GRACE_UNTIL=""
     live_exposure_gate || exit 1
-    echo "[run] update cancelled before docker compose up started: no container was changed, and what was running still runs"
+    echo "[run] update cancelled before docker compose up started: it changed no container, and $(what_runs "$PROJECT")"
   fi
   exit 130
 }
@@ -574,6 +586,7 @@ if [ -z "$PROJECT" ]; then
   exit 1
 fi
 UP=(docker compose "${COMPOSE_FILE_ARGS[@]}" -p "$PROJECT" up --build --remove-orphans ${RECREATE[@]+"${RECREATE[@]}"} ${UP_ARGS[@]+"${UP_ARGS[@]}"})
+drop_unstarted # left by an earlier `up` that was killed or cancelled
 # Only `up -d` can be cancelled (run.sh stops an attached run): what runs before it is noted.
 if up_detached ${UP_ARGS[@]+"${UP_ARGS[@]}"}; then
   if SNAP_EVENTS="$(stack_events)" && SNAP_BEFORE="$(stack_snapshot)"; then SNAP_OK=1; fi
@@ -663,4 +676,9 @@ if [[ "$UP_RC" -ne 0 && "$INTERRUPTED" -eq 0 ]]; then
 fi
 LIVE_ORPHAN_GRACE_UNTIL=""
 live_exposure_gate || exit 1
+# compose can return 0 with a container it created and did not start.
+if [[ "$UP_RC" -eq 0 && "$INTERRUPTED" -eq 0 ]] && up_detached ${UP_ARGS[@]+"${UP_ARGS[@]}"} && [[ -n "$(unstarted)" ]]; then
+  echo "[run] ERROR: docker compose up returned, but a container of project $PROJECT was never started (docker compose -p $PROJECT ps -a): run deploy/run.sh again"
+  UP_RC=1
+fi
 exit "$UP_RC"
