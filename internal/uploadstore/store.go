@@ -56,9 +56,14 @@ const (
 	// UserByteBudget caps one user's part of ByteBudget, so that no one user,
 	// and no two together, can leave the others without room.
 	UserByteBudget = 4 * MaxBytes
+	// ReservedBytes is the part of ByteBudget only a user who holds no bytes yet
+	// can use, so that filling it takes a user for each file in it.
+	ReservedBytes = 8 * MaxBytes
 	// MaxEntries caps the entries held at once, across all users. It bounds
 	// the map; bytes are bounded by ByteBudget.
 	MaxEntries = 256
+	// ReservedEntries is the part of MaxEntries only a user with no entry can use.
+	ReservedEntries = MaxEntries / 2
 	// MaxPerUser caps the entries one user holds at once.
 	MaxPerUser = 8
 )
@@ -76,9 +81,11 @@ var (
 	ErrTooLarge = errors.New("upload too large")
 	// ErrEmpty: the file has no bytes.
 	ErrEmpty = errors.New("upload is empty")
-	// ErrFull: the store is at MaxEntries, or the user is at MaxPerUser.
+	// ErrFull: the store is at MaxEntries, or the user is at MaxPerUser, or has an
+	// entry while only ReservedEntries are left.
 	ErrFull = errors.New("too many pending uploads")
-	// ErrBudget: the files held and being received leave no room under ByteBudget.
+	// ErrBudget: the files held and being received leave no room under ByteBudget,
+	// or only the ReservedBytes, and the user holds some already.
 	ErrBudget = errors.New("upload memory is full")
 	// ErrUserBudget: the user's own files and uploads in progress leave no room
 	// under UserByteBudget.
@@ -166,7 +173,7 @@ func (s *Store) Create(userID, boardID string) (string, time.Time, error) {
 			owned++
 		}
 	}
-	if owned >= MaxPerUser {
+	if owned >= MaxPerUser || (owned > 0 && len(s.entries) >= MaxEntries-ReservedEntries) {
 		return "", time.Time{}, ErrFull
 	}
 	expires := s.now().Add(PendingTTL)
@@ -216,7 +223,8 @@ func (e *entry) release() {
 // BeginPut claims the entry for one PUT, before the body is read, so a second
 // PUT to the same id is refused with ErrAlreadyPut while the first is running.
 // It returns ErrUserBudget when MaxBytes more would pass the user's
-// UserByteBudget, and ErrBudget when it would pass ByteBudget; either leaves the
+// UserByteBudget, and ErrBudget when it would pass ByteBudget (or, for a user who
+// holds bytes already, use the ReservedBytes); either leaves the
 // entry pending with a fresh PendingTTL. Expired entries are swept first. Call
 // FinishPut or AbortPut afterwards.
 func (s *Store) BeginPut(id string) error {
@@ -235,7 +243,7 @@ func (s *Store) BeginPut(id string) error {
 	switch {
 	case owned+MaxBytes > UserByteBudget:
 		refused = ErrUserBudget
-	case total+MaxBytes > ByteBudget:
+	case total+MaxBytes > ByteBudget, owned > 0 && total+MaxBytes > ByteBudget-ReservedBytes:
 		refused = ErrBudget
 	}
 	if refused != nil {

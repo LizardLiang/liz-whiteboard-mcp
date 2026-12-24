@@ -312,6 +312,34 @@ func TestBudget_TwoUsersCannotShutOutAThird(t *testing.T) {
 	assert.NoError(t, s.BeginPut(id))
 }
 
+// R7-4: what is left when a few users hold much is for those who hold nothing.
+func TestBudget_EightUsersCannotShutOutAnother(t *testing.T) {
+	s, _ := newTestStore()
+	for u := 0; u < 8; u++ {
+		for i := 0; i < MaxPerUser; i++ {
+			id, _, err := s.Create(fmt.Sprintf("user-%d", u), "b")
+			require.NoError(t, err)
+			_ = s.BeginPut(id)
+		}
+	}
+
+	id, _, err := s.Create("another", "b")
+	require.NoError(t, err)
+	assert.NoError(t, s.BeginPut(id))
+}
+
+func TestCreate_FortyUsersCannotShutOutAnother(t *testing.T) {
+	s, _ := newTestStore()
+	for u := 0; u < 40; u++ {
+		for i := 0; i < MaxPerUser; i++ {
+			_, _, _ = s.Create(fmt.Sprintf("user-%d", u), "b")
+		}
+	}
+
+	_, _, err := s.Create("another", "b")
+	assert.NoError(t, err)
+}
+
 func TestBudget_OneUserHoldsAtMostItsShare(t *testing.T) {
 	s, c := newTestStore()
 	var ids []string

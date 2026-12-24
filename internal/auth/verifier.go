@@ -95,11 +95,16 @@ func NewStubVerifier() sdkauth.TokenVerifier {
 // jwksCacheTTL is how long we consider a fetched JWKS to be fresh.
 const jwksCacheTTL = 5 * time.Minute
 
-// jwksMissWait is how long after a fetch that did not bring the asked-for kid,
-// or that failed, no further fetch is made. Anyone can send a token with a
+// jwksMissWait is how long after a fetch that did not bring the asked-for kid
+// no further fetch is made. Anyone can send a token with a
 // made-up kid, so each must not cost the Authorization Server a request. A
 // rotated key is picked up by the first request after the wait.
 const jwksMissWait = 10 * time.Second
+
+// jwksFailWait is the same after a fetch that failed. It is short: the
+// Authorization Server may just be starting, and good tokens are refused until
+// a fetch succeeds.
+const jwksFailWait = time.Second
 
 // jwksFetch is one fetch that every request arriving meanwhile waits for.
 type jwksFetch struct {
@@ -151,7 +156,8 @@ type rawJWKSDocument struct {
 //
 //   - Cache hit and fresh: returned at once.
 //   - Cache miss or expired: wait for the running fetch, or start one, unless
-//     the last one failed or missed less than jwksMissWait ago.
+//     the last one missed less than jwksMissWait, or failed less than
+//     jwksFailWait, ago.
 //   - No fetch, or a fetch that failed, with a stale key for kid: the stale key
 //     (the JWKS endpoint may be down for a moment).
 //   - Otherwise ErrInvalidToken.
@@ -205,12 +211,15 @@ func (c *jwksCache) run(ctx context.Context, fetch *jwksFetch, kid string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastErr = fetch.err
-	if _, found := c.keys[kid]; fetch.err != nil || !found {
+	if fetch.err != nil {
+		c.waitUntil = c.now().Add(jwksFailWait)
+	} else if _, found := c.keys[kid]; !found {
 		c.waitUntil = c.now().Add(jwksMissWait)
 	}
 	c.fetching = nil
 	close(fetch.done)
 }
+
 // refresh downloads and parses the JWKS document, replacing the in-memory cache.
 func (c *jwksCache) refresh(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.jwksURL, nil)

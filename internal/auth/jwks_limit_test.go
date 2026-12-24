@@ -169,8 +169,9 @@ func TestJWKS_AFailedFetchIsNotRepeatedAtOnceAndKeepsTheOldKeys(t *testing.T) {
 	}
 	assert.EqualValues(t, 2, server.fetches.Load())
 
+	// R7-7: the server is back (or was only starting): one second is enough.
 	server.set(false, "k", "new")
-	*now = now.Add(10 * time.Second)
+	*now = now.Add(time.Second)
 	_, err = cache.getKey(ctx, "new")
 	assert.NoError(t, err)
 }
